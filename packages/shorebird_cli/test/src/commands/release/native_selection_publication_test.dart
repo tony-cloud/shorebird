@@ -79,7 +79,6 @@ void main() {
 
   setUpAll(() {
     registerFallbackValue(ReleasePlatform.android);
-    registerFallbackValue(Uri.parse('https://storage.invalid'));
     registerFallbackValue(
       nativeScopes('android', {'aarch64': nativeElf('aarch64')}).values.single,
     );
@@ -107,9 +106,13 @@ void main() {
       () => client.getReleaseSelectionScopes(appId: nativeAppId, releaseId: 1),
     ).thenAnswer((_) async => registrations);
     when(
-      () => manager.downloadFile(any(), outputPath: any(named: 'outputPath')),
+      () => manager.downloadPresignedArtifact(
+        any(),
+        expectedSize: any(named: 'expectedSize'),
+        outputPath: any(named: 'outputPath'),
+      ),
     ).thenAnswer((invocation) async {
-      final uri = invocation.positionalArguments.single as Uri;
+      final uri = Uri.parse(invocation.positionalArguments.single as String);
       return stored[int.parse(uri.pathSegments.single)]!.copySync(
         invocation.namedArguments[#outputPath] as String,
       );
@@ -164,7 +167,11 @@ void main() {
         ),
       ).called(3);
       verify(
-        () => manager.downloadFile(any(), outputPath: any(named: 'outputPath')),
+        () => manager.downloadPresignedArtifact(
+          any(),
+          expectedSize: any(named: 'expectedSize'),
+          outputPath: any(named: 'outputPath'),
+        ),
       ).called(4);
     },
   );

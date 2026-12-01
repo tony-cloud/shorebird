@@ -82,12 +82,13 @@ class NativeSelectionPublication {
         if (downloaded[artifact.id] case final file?) {
           return file;
         }
-        final file = await artifactManager.downloadFile(
-          Uri.parse(artifact.url),
+        final file = await artifactManager.downloadPresignedArtifact(
+          artifact.url,
+          expectedSize: artifact.size,
           outputPath: '${temp.path}/${artifact.id}',
         );
         if (file.lengthSync() != artifact.size ||
-            sha256.convert(file.readAsBytesSync()).toString() !=
+            (await sha256.bind(file.openRead()).first).toString() !=
                 artifact.hash) {
           throw const FormatException(
             'Stored native artifact hash/size mismatch',
@@ -141,8 +142,8 @@ class NativeSelectionPublication {
           if (aot.signing != signing) {
             throw const FormatException('Android AOT signing policy mismatch');
           }
-          final bytes = await retrieve(aot);
-          if (sha256.convert(bytes.readAsBytesSync()).toString() !=
+          final aotFile = await retrieve(aot);
+          if ((await sha256.bind(aotFile.openRead()).first).toString() !=
               scope.baseArtifactHash) {
             throw const FormatException(
               'Separate Android AOT differs from final AAB library',

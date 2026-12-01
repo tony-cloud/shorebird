@@ -244,6 +244,7 @@ void main() {
       progress = MockProgress();
       release = MockRelease();
       releaseArtifact = MockReleaseArtifact();
+      when(() => releaseArtifact.size).thenReturn(3);
       shorebirdEnv = MockShorebirdEnv();
       shorebirdValidator = MockShorebirdValidator();
       command = PreviewCommand()
@@ -529,8 +530,9 @@ void main() {
         when(() => releaseArtifact.id).thenReturn(androidArtifactId);
         when(() => argResults['platform']).thenReturn(releasePlatform.name);
         when(
-          () => artifactManager.downloadWithProgressUpdates(
+          () => artifactManager.downloadPresignedArtifact(
             any(),
+            expectedSize: any(named: 'expectedSize'),
             message: any(named: 'message'),
             outputPath: any(named: 'outputPath'),
           ),
@@ -981,8 +983,9 @@ channel: ${track.channel}
         final exception = Exception('oops');
         setUp(() {
           when(
-            () => artifactManager.downloadWithProgressUpdates(
+            () => artifactManager.downloadPresignedArtifact(
               any(),
+              expectedSize: any(named: 'expectedSize'),
               message: any(named: 'message'),
               outputPath: any(named: 'outputPath'),
             ),
@@ -1005,6 +1008,32 @@ channel: ${track.channel}
           ).called(1);
           // The partial .aab must not be mistaken for a cached download.
           expect(File(aabPath()).existsSync(), isFalse);
+        });
+
+        test('preserves an AAB cached by another download', () async {
+          const artifactBytes = [1, 2, 3];
+          when(
+            () => artifactManager.downloadPresignedArtifact(
+              releaseArtifactUrl,
+              expectedSize: artifactBytes.length,
+              message: any(named: 'message'),
+              outputPath: any(named: 'outputPath'),
+            ),
+          ).thenAnswer((invocation) async {
+            final target = File(
+              invocation.namedArguments[#outputPath] as String,
+            );
+            expect(target.existsSync(), isFalse);
+            target.writeAsBytesSync(artifactBytes);
+            throw exception;
+          });
+
+          await expectLater(
+            runWithOverrides(command.run),
+            throwsA(isA<ProcessExit>()),
+          );
+
+          expect(File(aabPath()).readAsBytesSync(), artifactBytes);
         });
       });
 
@@ -1758,8 +1787,9 @@ channel: ${track.channel}
         when(() => appleDevice.udid).thenReturn('12345678-1234567890ABCDEF');
         when(() => argResults['platform']).thenReturn(releasePlatform.name);
         when(
-          () => artifactManager.downloadWithProgressUpdates(
+          () => artifactManager.downloadPresignedArtifact(
             any(),
+            expectedSize: any(named: 'expectedSize'),
             message: any(named: 'message'),
             outputPath: any(named: 'outputPath'),
           ),
@@ -1840,8 +1870,9 @@ channel: ${track.channel}
         final exception = Exception('oops');
         setUp(() {
           when(
-            () => artifactManager.downloadWithProgressUpdates(
+            () => artifactManager.downloadPresignedArtifact(
               any(),
+              expectedSize: any(named: 'expectedSize'),
               message: any(named: 'message'),
               outputPath: any(named: 'outputPath'),
             ),
@@ -2445,6 +2476,7 @@ channel: ${DeploymentTrack.staging.channel}
         shorebirdProcess = MockShorebirdProcess();
         process = MockProcess();
         linuxReleaseArtifact = MockReleaseArtifact();
+        when(() => linuxReleaseArtifact.size).thenReturn(3);
 
         platform = platform.copyWith(operatingSystem: NativePlatform.linux);
 
@@ -2551,8 +2583,9 @@ channel: ${DeploymentTrack.staging.channel}
       group('when downloading release artifact fails', () {
         setUp(() {
           when(
-            () => artifactManager.downloadWithProgressUpdates(
+            () => artifactManager.downloadPresignedArtifact(
               any(),
+              expectedSize: any(named: 'expectedSize'),
               message: any(named: 'message'),
               outputPath: any(named: 'outputPath'),
             ),
@@ -2566,8 +2599,9 @@ channel: ${DeploymentTrack.staging.channel}
             throwsA(isA<ProcessExit>()),
           );
           verify(
-            () => artifactManager.downloadWithProgressUpdates(
-              Uri.parse(releaseArtifactUrl),
+            () => artifactManager.downloadPresignedArtifact(
+              releaseArtifactUrl,
+              expectedSize: 3,
               message: 'Downloading app',
             ),
           ).called(1);
@@ -2588,8 +2622,9 @@ channel: ${DeploymentTrack.staging.channel}
       group('when setting channel on app fails', () {
         setUp(() {
           when(
-            () => artifactManager.downloadWithProgressUpdates(
+            () => artifactManager.downloadPresignedArtifact(
               any(),
+              expectedSize: any(named: 'expectedSize'),
               message: any(named: 'message'),
               outputPath: any(named: 'outputPath'),
             ),
@@ -2614,8 +2649,9 @@ channel: ${DeploymentTrack.staging.channel}
       group('when preview artifact is not cached', () {
         setUp(() {
           when(
-            () => artifactManager.downloadWithProgressUpdates(
+            () => artifactManager.downloadPresignedArtifact(
               any(),
+              expectedSize: any(named: 'expectedSize'),
               message: any(named: 'message'),
               outputPath: any(named: 'outputPath'),
             ),
@@ -2637,8 +2673,9 @@ channel: ${DeploymentTrack.staging.channel}
           expect(result, equals(ExitCode.success.code));
 
           verify(
-            () => artifactManager.downloadWithProgressUpdates(
-              Uri.parse(releaseArtifactUrl),
+            () => artifactManager.downloadPresignedArtifact(
+              releaseArtifactUrl,
+              expectedSize: 3,
               message: 'Downloading app',
             ),
           ).called(1);
@@ -2677,8 +2714,9 @@ channel: ${DeploymentTrack.staging.channel}
           expect(result, equals(ExitCode.success.code));
 
           verifyNever(
-            () => artifactManager.downloadWithProgressUpdates(
+            () => artifactManager.downloadPresignedArtifact(
               any(),
+              expectedSize: any(named: 'expectedSize'),
               message: any(named: 'message'),
               outputPath: any(named: 'outputPath'),
             ),
@@ -2781,8 +2819,9 @@ channel: ${DeploymentTrack.staging.channel}
         when(() => releaseArtifact.id).thenReturn(macosArtifactId);
         when(() => argResults['platform']).thenReturn(releasePlatform.name);
         when(
-          () => artifactManager.downloadWithProgressUpdates(
+          () => artifactManager.downloadPresignedArtifact(
             any(),
+            expectedSize: any(named: 'expectedSize'),
             message: any(named: 'message'),
             outputPath: any(named: 'outputPath'),
           ),
@@ -2846,8 +2885,9 @@ channel: ${DeploymentTrack.staging.channel}
         final exception = Exception('oops');
         setUp(() {
           when(
-            () => artifactManager.downloadWithProgressUpdates(
+            () => artifactManager.downloadPresignedArtifact(
               any(),
+              expectedSize: any(named: 'expectedSize'),
               message: any(named: 'message'),
               outputPath: any(named: 'outputPath'),
             ),
@@ -3085,6 +3125,7 @@ channel: ${DeploymentTrack.staging.channel}
           );
         });
         windowsReleaseArtifact = MockReleaseArtifact();
+        when(() => windowsReleaseArtifact.size).thenReturn(3);
 
         final tempDir = Directory.systemTemp.createTempSync();
         releaseArtifactFile = File(p.join(tempDir.path, 'Release.zip'));
@@ -3189,8 +3230,9 @@ channel: ${DeploymentTrack.staging.channel}
       group('when downloading release artifact fails', () {
         setUp(() {
           when(
-            () => artifactManager.downloadWithProgressUpdates(
+            () => artifactManager.downloadPresignedArtifact(
               any(),
+              expectedSize: any(named: 'expectedSize'),
               message: any(named: 'message'),
               outputPath: any(named: 'outputPath'),
             ),
@@ -3204,8 +3246,9 @@ channel: ${DeploymentTrack.staging.channel}
             throwsA(isA<ProcessExit>()),
           );
           verify(
-            () => artifactManager.downloadWithProgressUpdates(
-              Uri.parse(releaseArtifactUrl),
+            () => artifactManager.downloadPresignedArtifact(
+              releaseArtifactUrl,
+              expectedSize: 3,
               message: 'Downloading app',
             ),
           ).called(1);
@@ -3226,8 +3269,9 @@ channel: ${DeploymentTrack.staging.channel}
       group('when setting channel on app fails', () {
         setUp(() {
           when(
-            () => artifactManager.downloadWithProgressUpdates(
+            () => artifactManager.downloadPresignedArtifact(
               any(),
+              expectedSize: any(named: 'expectedSize'),
               message: any(named: 'message'),
               outputPath: any(named: 'outputPath'),
             ),
@@ -3260,8 +3304,9 @@ channel: ${DeploymentTrack.staging.channel}
       group('when preview artifact is not cached', () {
         setUp(() {
           when(
-            () => artifactManager.downloadWithProgressUpdates(
+            () => artifactManager.downloadPresignedArtifact(
               any(),
+              expectedSize: any(named: 'expectedSize'),
               message: any(named: 'message'),
               outputPath: any(named: 'outputPath'),
             ),
@@ -3286,8 +3331,9 @@ channel: ${DeploymentTrack.staging.channel}
           expect(result, equals(ExitCode.success.code));
 
           verify(
-            () => artifactManager.downloadWithProgressUpdates(
-              Uri.parse(releaseArtifactUrl),
+            () => artifactManager.downloadPresignedArtifact(
+              releaseArtifactUrl,
+              expectedSize: 3,
               message: 'Downloading app',
             ),
           ).called(1);
@@ -3313,8 +3359,9 @@ channel: ${DeploymentTrack.staging.channel}
           expect(result, equals(ExitCode.success.code));
 
           verifyNever(
-            () => artifactManager.downloadWithProgressUpdates(
+            () => artifactManager.downloadPresignedArtifact(
               any(),
+              expectedSize: any(named: 'expectedSize'),
               message: any(named: 'message'),
               outputPath: any(named: 'outputPath'),
             ),
@@ -3406,14 +3453,18 @@ channel: ${DeploymentTrack.staging.channel}
         devicectl = MockDevicectl();
         iosDeploy = MockIOSDeploy();
         iosReleaseArtifact = MockReleaseArtifact();
+        when(() => iosReleaseArtifact.size).thenReturn(3);
         androidReleaseArtifact = MockReleaseArtifact();
+        when(() => androidReleaseArtifact.size).thenReturn(3);
         macosReleaseArtifact = MockReleaseArtifact();
+        when(() => macosReleaseArtifact.size).thenReturn(3);
 
         when(() => appleDevice.name).thenReturn('iPhone 12');
         when(() => appleDevice.udid).thenReturn('12345678-1234567890ABCDEF');
         when(
-          () => artifactManager.downloadWithProgressUpdates(
+          () => artifactManager.downloadPresignedArtifact(
             any(),
+            expectedSize: any(named: 'expectedSize'),
             message: any(named: 'message'),
             outputPath: any(named: 'outputPath'),
           ),
@@ -3580,7 +3631,7 @@ channel: ${DeploymentTrack.staging.channel}
       group('when the user chooses android at the prompt', () {
         const deviceId = '1234';
 
-        setUp(() {
+        setUp(() async {
           when(
             () => logger.chooseOne<String>(
               'Which platform would you like to preview?',
@@ -3642,7 +3693,7 @@ channel: ${DeploymentTrack.staging.channel}
             () => process.exitCode,
           ).thenAnswer((_) async => ExitCode.success.code);
 
-          unawaited(createAabFile(channel: null));
+          await createAabFile(channel: null);
         });
 
         test('exits with success and calls install and launch app', () async {

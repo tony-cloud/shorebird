@@ -234,18 +234,33 @@ void main() {
       );
     }
 
+    final authPost = isA<http.Request>().having(
+      (request) => request.method,
+      'method',
+      'POST',
+    );
+    final idTokenRequest = isA<http.Request>().having(
+      (request) => request.url.path,
+      'path',
+      '/idtoken',
+    );
+    final apiRequest = allOf(isNot(authPost), isNot(idTokenRequest));
+
+    http.StreamedResponse streamed(http.Response response) =>
+        http.StreamedResponse(
+          Stream.value(response.bodyBytes),
+          response.statusCode,
+          headers: response.headers,
+        );
+
     void answerRefreshWith(http.Response response) {
       when(
-        () => httpClient.post(
-          any(),
-          headers: any(named: 'headers'),
-          body: any(named: 'body'),
-        ),
-      ).thenAnswer((_) async => response);
+        () => httpClient.send(any(that: authPost)),
+      ).thenAnswer((_) async => streamed(response));
     }
 
     void answerApiRequests() {
-      when(() => httpClient.send(any())).thenAnswer(
+      when(() => httpClient.send(any(that: apiRequest))).thenAnswer(
         (_) async => http.StreamedResponse(const Stream.empty(), HttpStatus.ok),
       );
     }
@@ -399,16 +414,15 @@ void main() {
           () => auth.client.get(Uri.parse('https://example.com')),
         );
 
-        final captured = verify(
-          () => httpClient.post(
-            captureAny(),
-            headers: any(named: 'headers'),
-            body: captureAny(named: 'body'),
-          ),
-        ).captured;
-        expect(captured[0], equals(tokenEndpoint));
+        final captured =
+            verify(
+                  () => httpClient.send(captureAny(that: authPost)),
+                ).captured.single
+                as http.Request;
+        expect(captured.url, equals(tokenEndpoint));
+        expect(captured.followRedirects, isFalse);
         expect(
-          captured[1],
+          captured.bodyFields,
           equals({
             'grant_type': 'refresh_token',
             'refresh_token': refreshToken,
@@ -500,7 +514,7 @@ void main() {
             () => logger.warn(
               any(
                 that: contains(
-                  'are for auth-dev.shorebird.dev, not localhost',
+                  'do not match the configured auth origin',
                 ),
               ),
             ),
@@ -522,11 +536,71 @@ void main() {
       },
     );
 
-    test('uses stored credentials that name no token endpoint', () {
+    test('ignores stored credentials that name no token endpoint', () {
       storeCredentials(oauth2.Credentials(shorebirdAccessToken));
       auth = buildAuth();
-      expect(auth.isAuthenticated, isTrue);
+      expect(auth.isAuthenticated, isFalse);
+      verifyNever(() => httpClient.send(any()));
+      verify(
+        () => logger.warn(any(that: contains('shorebird login'))),
+      ).called(1);
     });
+
+    test(
+      'ignores a saved HTTP endpoint for the same HTTPS host and port',
+      () async {
+        when(() => shorebirdEnv.authServiceUri).thenReturn(
+          Uri.parse('https://auth.example.com:8080'),
+        );
+        final path = buildAuth().credentialsFilePath;
+        storeCredentials(
+          credentialsWith(
+            expired: true,
+            tokenEndpoint: Uri.parse('http://auth.example.com:8080/token'),
+          ),
+          path: path,
+        );
+
+        auth = buildAuth();
+
+        expect(auth.isAuthenticated, isFalse);
+        expect(await runWithOverrides(auth.hasValidCredentials), isFalse);
+        verifyNever(() => httpClient.send(any()));
+        expect(File(path).existsSync(), isTrue);
+      },
+    );
+
+    test(
+      'refuses a downgrade redirect when refreshing an HTTPS login',
+      () async {
+        when(() => shorebirdEnv.authServiceUri).thenReturn(devAuthServiceUri);
+        storeCredentials(
+          credentialsWith(expired: true, tokenEndpoint: devTokenEndpoint),
+          path: buildAuth().credentialsFilePath,
+        );
+        const location = 'http://other.example/token?secret=redirect-value';
+        answerRefreshWith(
+          http.Response(location, 307, headers: {'location': location}),
+        );
+        auth = buildAuth();
+
+        await expectLater(
+          runWithOverrides(auth.hasValidCredentials),
+          throwsA(
+            isA<FormatException>().having(
+              (error) => error.toString(),
+              'message',
+              allOf(contains('refused a redirect'), isNot(contains(location))),
+            ),
+          ),
+        );
+        final request =
+            verify(() => httpClient.send(captureAny())).captured.single
+                as http.Request;
+        expect(request.url, devTokenEndpoint);
+        expect(request.followRedirects, isFalse);
+      },
+    );
 
     group('when the auth service is not the default one', () {
       late String devCredentialsPath;
@@ -612,7 +686,7 @@ void main() {
               that: allOf(
                 contains(devCredentialsPath),
                 contains(
-                  'are for localhost, not auth-dev.shorebird.dev',
+                  'configured auth origin',
                 ),
                 contains('shorebird login'),
               ),
@@ -632,12 +706,8 @@ void main() {
 
       test('logout removes only its own login', () async {
         when(
-          () => httpClient.post(
-            any(),
-            headers: any(named: 'headers'),
-            body: any(named: 'body'),
-          ),
-        ).thenAnswer((_) async => http.Response('', HttpStatus.ok));
+          () => httpClient.send(any(that: authPost)),
+        ).thenAnswer((_) async => streamed(http.Response('', HttpStatus.ok)));
         storeCredentials(credentialsWith());
         File(legacyCredentialsPath).writeAsStringSync('{}');
         storeCredentials(accessCredentials, path: devCredentialsPath);
@@ -648,14 +718,12 @@ void main() {
         expect(File(devCredentialsPath).existsSync(), isFalse);
         expect(File(credentialsPath).existsSync(), isTrue);
         expect(File(legacyCredentialsPath).existsSync(), isTrue);
-        final revoked = verify(
-          () => httpClient.post(
-            captureAny(),
-            headers: any(named: 'headers'),
-            body: any(named: 'body'),
-          ),
-        ).captured;
-        expect((revoked.single as Uri).host, equals('auth-dev.shorebird.dev'));
+        final revoked =
+            verify(
+                  () => httpClient.send(captureAny(that: authPost)),
+                ).captured.single
+                as http.Request;
+        expect(revoked.url.host, equals('auth-dev.shorebird.dev'));
       });
     });
 
@@ -671,7 +739,9 @@ void main() {
           () => client.get(Uri.parse('https://example.com')),
         );
 
-        final captured = verify(() => httpClient.send(captureAny())).captured;
+        final captured = verify(
+          () => httpClient.send(captureAny(that: apiRequest)),
+        ).captured;
         expect(captured, hasLength(1));
         final request = captured.first as http.BaseRequest;
         expect(
@@ -679,11 +749,7 @@ void main() {
           equals('Bearer $shorebirdAccessToken'),
         );
         verifyNever(
-          () => httpClient.post(
-            any(),
-            headers: any(named: 'headers'),
-            body: any(named: 'body'),
-          ),
+          () => httpClient.send(any(that: authPost)),
         );
       });
 
@@ -697,7 +763,7 @@ void main() {
           required int status,
           Map<String, String> headers = const {},
         }) {
-          when(() => httpClient.send(any())).thenAnswer(
+          when(() => httpClient.send(any(that: apiRequest))).thenAnswer(
             (_) async => http.StreamedResponse(
               const Stream.empty(),
               status,
@@ -818,7 +884,7 @@ void main() {
         platform = platform.copyWith(
           environment: {shorebirdTokenEnvVar: 'sb_api_abc123'},
         );
-        when(() => httpClient.send(any())).thenAnswer(
+        when(() => httpClient.send(any(that: apiRequest))).thenAnswer(
           (_) async => http.StreamedResponse(
             const Stream.empty(),
             HttpStatus.unauthorized,
@@ -854,16 +920,15 @@ void main() {
 
           await sendRequest();
 
-          final refresh = verify(
-            () => httpClient.post(
-              captureAny(),
-              headers: any(named: 'headers'),
-              body: captureAny(named: 'body'),
-            ),
-          ).captured;
-          expect(refresh[0], equals(tokenEndpoint));
+          final refresh =
+              verify(
+                    () => httpClient.send(captureAny(that: authPost)),
+                  ).captured.single
+                  as http.Request;
+          expect(refresh.url, equals(tokenEndpoint));
+          expect(refresh.followRedirects, isFalse);
           expect(
-            refresh[1],
+            refresh.bodyFields,
             equals({
               'grant_type': 'refresh_token',
               'refresh_token': refreshToken,
@@ -872,7 +937,9 @@ void main() {
             }),
           );
           final request =
-              verify(() => httpClient.send(captureAny())).captured.single
+              verify(
+                    () => httpClient.send(captureAny(that: apiRequest)),
+                  ).captured.single
                   as http.BaseRequest;
           expect(
             request.headers['authorization'],
@@ -886,7 +953,7 @@ void main() {
 
         Future<void> expectExit(ExitCode code) async {
           await expectLater(sendRequest, exitsWithCode(code));
-          verifyNever(() => httpClient.send(any()));
+          verifyNever(() => httpClient.send(any(that: apiRequest)));
           expect(readStoredCredentials().refreshToken, equals(refreshToken));
         }
 
@@ -961,6 +1028,40 @@ void main() {
             );
           }
 
+          test('redacts credentials in a malformed token response', () async {
+            const responseAccessToken = 'sensitive-response-access-token';
+            const responseRefreshToken = 'sensitive-response-refresh-token';
+            final secret = anyOf(
+              contains(responseAccessToken),
+              contains(responseRefreshToken),
+            );
+            answerRefreshWith(
+              http.Response(
+                jsonEncode({
+                  'access_token': responseAccessToken,
+                  'refresh_token': responseRefreshToken,
+                }),
+                HttpStatus.ok,
+                headers: {'content-type': 'application/json'},
+              ),
+            );
+            await expectTransient(
+              'The Shorebird auth service sent an unexpected answer.',
+            );
+            verifyNever(() => logger.detail(any(that: secret)));
+            verifyNever(() => logger.err(any(that: secret)));
+            await expectLater(
+              runWithOverrides(auth.hasValidCredentials),
+              throwsA(
+                isA<FormatException>().having(
+                  (error) => error.toString(),
+                  'message',
+                  isNot(secret),
+                ),
+              ),
+            );
+          });
+
           for (final (description, response) in [
             (
               'a 5xx',
@@ -997,11 +1098,7 @@ void main() {
 
           test('reports a network failure', () async {
             when(
-              () => httpClient.post(
-                any(),
-                headers: any(named: 'headers'),
-                body: any(named: 'body'),
-              ),
+              () => httpClient.send(any(that: authPost)),
             ).thenThrow(const SocketException('no route to host'));
             await expectTransient(
               'Could not reach the Shorebird auth service.',
@@ -1058,7 +1155,9 @@ void main() {
             () => client.get(Uri.parse('https://example.com')),
           );
 
-          final captured = verify(() => httpClient.send(captureAny())).captured;
+          final captured = verify(
+            () => httpClient.send(captureAny(that: apiRequest)),
+          ).captured;
           expect(captured, hasLength(1));
           final request = captured.first as http.BaseRequest;
           expect(
@@ -1078,7 +1177,9 @@ void main() {
             () => auth.client.get(Uri.parse('https://example.com')),
           );
 
-          final captured = verify(() => httpClient.send(captureAny())).captured;
+          final captured = verify(
+            () => httpClient.send(captureAny(that: apiRequest)),
+          ).captured;
           final request = captured.single as http.BaseRequest;
           expect(
             request.headers['Authorization'],
@@ -1189,15 +1290,16 @@ void main() {
       /// that signing in with OIDC fails before an exchange is sent.
       void refuseIdTokenRequests() {
         when(
-          () => httpClient.get(any(), headers: any(named: 'headers')),
-        ).thenAnswer((_) async => http.Response('Forbidden', 403));
+          () => httpClient.send(any(that: idTokenRequest)),
+        ).thenAnswer((_) async => streamed(http.Response('Forbidden', 403)));
       }
 
       void answerIdTokenRequests() {
         when(
-          () => httpClient.get(any(), headers: any(named: 'headers')),
+          () => httpClient.send(any(that: idTokenRequest)),
         ).thenAnswer(
-          (_) async => http.Response(jsonEncode({'value': 'gha.id'}), 200),
+          (_) async =>
+              streamed(http.Response(jsonEncode({'value': 'gha.id'}), 200)),
         );
       }
 
@@ -1231,24 +1333,41 @@ void main() {
           () => auth.client.get(Uri.parse('http://localhost:9090')),
         );
 
-        final exchange = verify(
-          () => httpClient.post(
-            captureAny(),
-            headers: any(named: 'headers'),
-            body: captureAny(named: 'body'),
-          ),
-        ).captured;
-        expect(exchange[0], equals(tokenEndpoint));
-        expect(exchange[1], {
+        final exchange =
+            verify(
+                  () => httpClient.send(captureAny(that: authPost)),
+                ).captured.single
+                as http.Request;
+        expect(exchange.url, equals(tokenEndpoint));
+        expect(exchange.followRedirects, isFalse);
+        expect(exchange.bodyFields, {
           'grant_type': 'urn:ietf:params:oauth:grant-type:token-exchange',
           'subject_token_type': 'urn:ietf:params:oauth:token-type:id_token',
           'subject_token': 'gha.id',
           'audience': 'urn:shorebird:project:42',
         });
         final request =
-            verify(() => httpClient.send(captureAny())).captured.single
+            verify(
+                  () => httpClient.send(captureAny(that: apiRequest)),
+                ).captured.single
                 as http.BaseRequest;
         expect(request.headers['Authorization'], 'Bearer sb_at_oidc');
+      });
+
+      test('does not send the GitHub request token over HTTP', () async {
+        platform = platform.copyWith(
+          environment: {
+            ...oidcEnvironment,
+            actionsIdTokenRequestUrlEnvVar: 'http://localhost:8080/idtoken',
+          },
+        );
+        auth = buildAuth();
+
+        await expectLater(
+          runWithOverrides(auth.accessToken),
+          exitsWithCode(ExitCode.software),
+        );
+        verifyNever(() => httpClient.send(any()));
       });
 
       test('reports the exchanged token and its expiry', () async {
@@ -1267,7 +1386,7 @@ void main() {
       test('returns a 401 challenge to its token as a response', () async {
         answerIdTokenRequests();
         answerRefreshWith(tokenResponse(accessToken: 'sb_at_oidc'));
-        when(() => httpClient.send(any())).thenAnswer(
+        when(() => httpClient.send(any(that: apiRequest))).thenAnswer(
           (_) async => http.StreamedResponse(
             const Stream.empty(),
             HttpStatus.unauthorized,
@@ -1297,21 +1416,23 @@ void main() {
 
         final idTokenUrl =
             verify(
-                  () => httpClient.get(
-                    captureAny(),
-                    headers: any(named: 'headers'),
-                  ),
+                  () => httpClient.send(captureAny(that: idTokenRequest)),
                 ).captured.single
-                as Uri;
+                as http.Request;
+        expect(idTokenUrl.followRedirects, isFalse);
         expect(
-          idTokenUrl.queryParameters['audience'],
+          idTokenUrl.url.queryParameters['audience'],
           'https://auth.example.com',
         );
         verify(
-          () => httpClient.post(
-            Uri.parse('https://auth.example.com/token'),
-            headers: any(named: 'headers'),
-            body: any(named: 'body'),
+          () => httpClient.send(
+            any(
+              that: isA<http.Request>().having(
+                (request) => request.url,
+                'url',
+                Uri.parse('https://auth.example.com/token'),
+              ),
+            ),
           ),
         ).called(1);
       });
@@ -1343,7 +1464,7 @@ void main() {
           verify(
             () => logger.info(any(that: contains('trust rule'))),
           ).called(1);
-          verifyNever(() => httpClient.send(any()));
+          verifyNever(() => httpClient.send(any(that: apiRequest)));
         },
       );
 
@@ -1365,14 +1486,12 @@ void main() {
 
           final idTokenUrl =
               verify(
-                    () => httpClient.get(
-                      captureAny(),
-                      headers: any(named: 'headers'),
-                    ),
+                    () => httpClient.send(captureAny(that: idTokenRequest)),
                   ).captured.single
-                  as Uri;
+                  as http.Request;
+          expect(idTokenUrl.followRedirects, isFalse);
           expect(
-            idTokenUrl.queryParameters['audience'],
+            idTokenUrl.url.queryParameters['audience'],
             'https://auth.example.com',
           );
           verify(
@@ -1380,7 +1499,7 @@ void main() {
               'GitHub Actions refused to issue an OIDC token (403).',
             ),
           ).called(1);
-          verifyNever(() => httpClient.send(any()));
+          verifyNever(() => httpClient.send(any(that: apiRequest)));
         },
       );
 
@@ -1410,7 +1529,9 @@ void main() {
           );
 
           final request =
-              verify(() => httpClient.send(captureAny())).captured.single
+              verify(
+                    () => httpClient.send(captureAny(that: apiRequest)),
+                  ).captured.single
                   as http.BaseRequest;
           expect(
             request.headers['Authorization'],
@@ -1455,7 +1576,7 @@ void main() {
           );
 
           final requests = verify(
-            () => httpClient.send(captureAny()),
+            () => httpClient.send(captureAny(that: apiRequest)),
           ).captured.cast<http.BaseRequest>();
           expect(
             requests.map((request) => request.headers['Authorization']),
@@ -1485,10 +1606,10 @@ void main() {
 
           // OIDC is tried first, and not again once it has failed.
           verify(
-            () => httpClient.get(any(), headers: any(named: 'headers')),
+            () => httpClient.send(any(that: idTokenRequest)),
           ).called(1);
           final requests = verify(
-            () => httpClient.send(captureAny()),
+            () => httpClient.send(captureAny(that: apiRequest)),
           ).captured.cast<http.BaseRequest>();
           expect(
             requests.map((request) => request.headers['Authorization']),
@@ -1522,7 +1643,7 @@ void main() {
         auth = buildAuth();
         expect(await runWithOverrides(auth.hasValidCredentials), isTrue);
         verifyNever(
-          () => httpClient.get(any(), headers: any(named: 'headers')),
+          () => httpClient.send(any(that: idTokenRequest)),
         );
       });
 
@@ -1599,14 +1720,16 @@ void main() {
               );
 
               final request =
-                  verify(() => httpClient.send(captureAny())).captured.single
+                  verify(
+                        () => httpClient.send(captureAny(that: apiRequest)),
+                      ).captured.single
                       as http.BaseRequest;
               expect(
                 request.headers['Authorization'],
                 'Bearer $shorebirdAccessToken',
               );
               verifyNever(
-                () => httpClient.get(any(), headers: any(named: 'headers')),
+                () => httpClient.send(any(that: idTokenRequest)),
               );
               verify(
                 () => logger.detail(
@@ -1637,7 +1760,7 @@ void main() {
                 () => logger.info(hint),
               ]);
               verifyNever(
-                () => httpClient.get(any(), headers: any(named: 'headers')),
+                () => httpClient.send(any(that: idTokenRequest)),
               );
             });
           });
@@ -1664,18 +1787,16 @@ void main() {
             () => auth.client.get(Uri.parse('http://localhost:9090')),
           );
           final request =
-              verify(() => httpClient.send(captureAny())).captured.single
+              verify(
+                    () => httpClient.send(captureAny(that: apiRequest)),
+                  ).captured.single
                   as http.BaseRequest;
           expect(request.headers['Authorization'], 'Bearer sb_api_x');
           verifyNever(
-            () => httpClient.get(any(), headers: any(named: 'headers')),
+            () => httpClient.send(any(that: idTokenRequest)),
           );
           verifyNever(
-            () => httpClient.post(
-              any(),
-              headers: any(named: 'headers'),
-              body: any(named: 'body'),
-            ),
+            () => httpClient.send(any(that: authPost)),
           );
         });
 
@@ -1723,11 +1844,7 @@ void main() {
         expect(await runWithOverrides(auth.hasValidCredentials), isTrue);
         verify(() => codePushClient.getCurrentUser()).called(1);
         verifyNever(
-          () => httpClient.post(
-            any(),
-            headers: any(named: 'headers'),
-            body: any(named: 'body'),
-          ),
+          () => httpClient.send(any(that: authPost)),
         );
       });
 
@@ -1823,11 +1940,7 @@ void main() {
 
         test('rethrows a network failure', () async {
           when(
-            () => httpClient.post(
-              any(),
-              headers: any(named: 'headers'),
-              body: any(named: 'body'),
-            ),
+            () => httpClient.send(any(that: authPost)),
           ).thenThrow(const SocketException('no route to host'));
           auth = buildAuth();
           await expectLater(
@@ -1866,17 +1979,17 @@ void main() {
         presentedRefreshTokens = [];
         sentAccessTokens = [];
         when(
-          () => httpClient.post(
-            any(),
-            headers: any(named: 'headers'),
-            body: any(named: 'body'),
-          ),
+          () => httpClient.send(any(that: authPost)),
         ).thenAnswer((invocation) async {
-          final body = invocation.namedArguments[#body] as Map;
-          presentedRefreshTokens.add(body['refresh_token'] as String?);
-          return tokenResponse(accessToken: accessTokenNamed('rotated'));
+          final request = invocation.positionalArguments.first as http.Request;
+          presentedRefreshTokens.add(request.bodyFields['refresh_token']);
+          return streamed(
+            tokenResponse(accessToken: accessTokenNamed('rotated')),
+          );
         });
-        when(() => httpClient.send(any())).thenAnswer((invocation) async {
+        when(() => httpClient.send(any(that: apiRequest))).thenAnswer((
+          invocation,
+        ) async {
           final request =
               invocation.positionalArguments.first as http.BaseRequest;
           sentAccessTokens.add(
@@ -2341,12 +2454,8 @@ void main() {
     group('logout', () {
       void stubRevocation(Future<http.Response> Function() answer) {
         when(
-          () => httpClient.post(
-            any(),
-            headers: any(named: 'headers'),
-            body: any(named: 'body'),
-          ),
-        ).thenAnswer((_) => answer());
+          () => httpClient.send(any(that: authPost)),
+        ).thenAnswer((_) async => streamed(await answer()));
       }
 
       setUp(() {
@@ -2392,11 +2501,7 @@ void main() {
           // still considers itself authenticated.
           expect(auth.isAuthenticated, isTrue);
           verifyNever(
-            () => httpClient.post(
-              any(),
-              headers: any(named: 'headers'),
-              body: any(named: 'body'),
-            ),
+            () => httpClient.send(any(that: authPost)),
           );
         });
       });
@@ -2406,20 +2511,18 @@ void main() {
 
         expect(await runWithOverrides(auth.logout), isTrue);
 
-        final captured = verify(
-          () => httpClient.post(
-            captureAny(),
-            headers: any(named: 'headers'),
-            body: captureAny(named: 'body'),
-          ),
-        ).captured;
+        final captured =
+            verify(
+                  () => httpClient.send(captureAny(that: authPost)),
+                ).captured.single
+                as http.Request;
 
         expect(
-          captured[0],
+          captured.url,
           equals(Uri.parse('http://localhost:8080/auth/revoke')),
         );
         expect(
-          captured[1],
+          captured.bodyFields,
           equals({
             'token': refreshToken,
             'token_type_hint': 'refresh_token',
@@ -2475,11 +2578,7 @@ void main() {
         expect(await runWithOverrides(auth.logout), isTrue);
 
         verifyNever(
-          () => httpClient.post(
-            any(),
-            headers: any(named: 'headers'),
-            body: any(named: 'body'),
-          ),
+          () => httpClient.send(any(that: authPost)),
         );
         expect(File(credentialsPath).existsSync(), isFalse);
       });

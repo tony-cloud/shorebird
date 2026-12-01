@@ -227,8 +227,9 @@ class GetApksCommand extends ShorebirdCommand with AppScopedCommand {
   }) async {
     final File artifactFile;
     try {
-      artifactFile = await artifactManager.downloadWithProgressUpdates(
-        Uri.parse(releaseArtifact.url),
+      artifactFile = await artifactManager.downloadPresignedArtifact(
+        releaseArtifact.url,
+        expectedSize: releaseArtifact.size,
         message: 'Downloading aab',
         outputPath: outputPath,
       );

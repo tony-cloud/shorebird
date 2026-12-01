@@ -8,6 +8,7 @@ import 'package:clock/clock.dart';
 import 'package:collection/collection.dart';
 import 'package:crypto/crypto.dart';
 import 'package:http/http.dart' as http;
+import 'package:http/io_client.dart';
 import 'package:meta/meta.dart';
 import 'package:path/path.dart' as p;
 import 'package:scoped_deps/scoped_deps.dart';
@@ -45,8 +46,155 @@ class FileDownload {
   final Stream<double> progress;
 }
 
+class _PresignedArtifactDownloadException implements Exception {
+  const _PresignedArtifactDownloadException(this.message);
+
+  final String message;
+
+  @override
+  String toString() => message;
+}
+
 /// Manages artifacts for the Shorebird CLI.
 class ArtifactManager {
+  /// Creates an artifact manager with optional transport overrides for tests.
+  ArtifactManager({
+    http.Client Function()? createPresignedArtifactClient,
+    Duration presignedArtifactTimeout = const Duration(minutes: 5),
+  }) : _createPresignedArtifactClient =
+           createPresignedArtifactClient ?? _newPresignedArtifactClient,
+       _presignedArtifactTimeout = presignedArtifactTimeout;
+
+  final http.Client Function() _createPresignedArtifactClient;
+  final Duration _presignedArtifactTimeout;
+
+  // Matches the server's release artifact upload limit.
+  static const _maxReleaseArtifactBytes = 2 << 30;
+
+  static http.Client _newPresignedArtifactClient() => IOClient(
+    HttpClient()
+      ..connectionTimeout = const Duration(seconds: 10)
+      ..autoUncompress = false,
+  );
+
+  static final _presignedArtifactAuthority = RegExp(
+    r'^https://(?:[a-z0-9._-]+|\[[0-9a-f:.]+\])(?::([0-9]+))?(?=[/?#]|$)',
+    caseSensitive: false,
+  );
+  static final _invalidPresignedArtifactUrl = RegExp(
+    r'[\x00-\x20\x7f\\]|%(?![0-9a-fA-F]{2})',
+  );
+  static const _artifactSizeMismatch = _PresignedArtifactDownloadException(
+    'Artifact download size differs from the release record.',
+  );
+
+  static const _invalidArtifactSize = FormatException(
+    'The server returned an invalid release artifact size. '
+    'Expected between 1 byte and 2 GiB.',
+  );
+
+  static bool _isValidReleaseArtifactSize(int size) =>
+      size > 0 && size <= _maxReleaseArtifactBytes;
+
+  /// Downloads a release artifact from its storage URL without API credentials
+  /// or redirects. Enforces the recorded [expectedSize] while streaming.
+  /// [message] enables progress reporting.
+  Future<File> downloadPresignedArtifact(
+    String url, {
+    required int expectedSize,
+    String? outputPath,
+    String? message,
+  }) async {
+    Future<FileDownload> start() async {
+      if (!_isValidReleaseArtifactSize(expectedSize)) {
+        throw _invalidArtifactSize;
+      }
+      final authority = _presignedArtifactAuthority.firstMatch(url);
+      final explicitPort = authority?.group(1);
+      final port = explicitPort == null ? 443 : int.tryParse(explicitPort) ?? 0;
+      final uri =
+          authority != null &&
+              port >= 1 &&
+              port <= 65535 &&
+              !_invalidPresignedArtifactUrl.hasMatch(url)
+          ? Uri.tryParse(url)
+          : null;
+      if (uri == null || uri.hasFragment) {
+        throw const FormatException(
+          'The server returned an invalid or insecure artifact download URL.',
+        );
+      }
+
+      return _startStreamingDownload((onProgress) async {
+        final client = retryingHttpClient(_createPresignedArtifactClient());
+        final abort = Completer<void>();
+        final deadline = Timer(_presignedArtifactTimeout, abort.complete);
+        Directory? temporaryDirectory;
+        var keepDirectory = false;
+        try {
+          final request =
+              http.AbortableRequest(
+                  'GET',
+                  uri,
+                  abortTrigger: abort.future,
+                )
+                ..followRedirects = false
+                ..headers[HttpHeaders.acceptEncodingHeader] = 'identity';
+          final response = await client
+              .send(request)
+              .timeout(
+                _presignedArtifactTimeout,
+              );
+          if (response.statusCode != HttpStatus.ok) {
+            await response.stream.listen(null).cancel();
+            throw _PresignedArtifactDownloadException(
+              'Artifact download failed (HTTP ${response.statusCode}).',
+            );
+          }
+          final contentLength = response.contentLength;
+          if (contentLength != null && contentLength != expectedSize) {
+            await response.stream.listen(null).cancel();
+            throw _artifactSizeMismatch;
+          }
+          final parent = outputPath == null
+              ? Directory.systemTemp
+              : File(outputPath).parent;
+          temporaryDirectory = await parent.createTemp('shorebird-download-');
+          final file = await _writeResponseToFile(
+            response,
+            File(p.join(temporaryDirectory.path, 'artifact')),
+            onProgress,
+            expectedSize: expectedSize,
+          );
+          if (abort.isCompleted) {
+            throw const _PresignedArtifactDownloadException(
+              'Artifact download timed out.',
+            );
+          }
+          if (outputPath != null) return await file.rename(outputPath);
+          keepDirectory = true;
+          return file;
+        } on _PresignedArtifactDownloadException {
+          rethrow;
+        } on Object {
+          // A transport exception can include the full storage URL.
+          throw _PresignedArtifactDownloadException(
+            abort.isCompleted
+                ? 'Artifact download timed out.'
+                : 'Artifact download failed.',
+          );
+        } finally {
+          deadline.cancel();
+          client.close();
+          if (!keepDirectory) temporaryDirectory?.deleteTemporarySync();
+        }
+      });
+    }
+
+    if (message == null) return (await start()).file;
+    return _downloadWithProgress(start, message: message);
+  }
+
   /// Generates a binary diff between two files and returns the path to the
   /// output diff file.
   Future<String> createDiff({
@@ -111,38 +259,56 @@ class ArtifactManager {
       final tempDir = await Directory.systemTemp.createTemp();
       outFile = File(p.join(tempDir.path, 'artifact'));
     }
-    final progressStreamController = StreamController<double>();
+    return _startStreamingDownload(
+      (onProgress) => _writeResponseToFile(response, outFile, onProgress),
+    );
+  }
 
-    Future<File> writeStreamedResponseToFile() async {
-      final ioSink = outFile.openWrite();
+  FileDownload _startStreamingDownload(
+    Future<File> Function(void Function(double)) writeFile,
+  ) {
+    final progress = StreamController<double>();
+    Future<File> write() async {
       try {
-        var downloadedBytes = 0;
-        final totalBytes = response.contentLength;
-        await for (final chunk in response.stream) {
-          ioSink.add(chunk);
-          downloadedBytes += chunk.length;
-          if (totalBytes == null) {
-            continue;
-          }
-
-          if (progressStreamController.hasListener) {
-            progressStreamController.add(downloadedBytes / totalBytes);
-          }
-        }
+        return await writeFile((value) {
+          if (progress.hasListener) progress.add(value);
+        });
       } finally {
-        // Don't await, as this future will never complete if there are no
-        // listeners.
-        unawaited(progressStreamController.close());
-        await ioSink.close();
+        unawaited(progress.close());
       }
-
-      return outFile;
     }
 
-    return FileDownload(
-      file: writeStreamedResponseToFile(),
-      progress: progressStreamController.stream,
-    );
+    return FileDownload(file: write(), progress: progress.stream);
+  }
+
+  Future<File> _writeResponseToFile(
+    http.StreamedResponse response,
+    File outFile,
+    void Function(double) onProgress, {
+    int? expectedSize,
+  }) async {
+    final output = await outFile.open(mode: FileMode.write);
+    try {
+      var downloadedBytes = 0;
+      final totalBytes = expectedSize ?? response.contentLength;
+      await for (final chunk in response.stream) {
+        if (expectedSize != null &&
+            chunk.length > expectedSize - downloadedBytes) {
+          throw _artifactSizeMismatch;
+        }
+        await output.writeFrom(chunk);
+        downloadedBytes += chunk.length;
+        if (totalBytes != null && totalBytes > 0) {
+          onProgress(downloadedBytes / totalBytes);
+        }
+      }
+      if (expectedSize != null && downloadedBytes != expectedSize) {
+        throw _artifactSizeMismatch;
+      }
+    } finally {
+      await output.close();
+    }
+    return outFile;
   }
 
   /// Downloads the file at the given [uri] to a temporary location and logs
@@ -157,12 +323,22 @@ class ArtifactManager {
     required String message,
     Duration throttleDuration = const Duration(milliseconds: 250),
     String? outputPath,
+  }) => _downloadWithProgress(
+    () => startFileDownload(uri, outputPath: outputPath),
+    message: message,
+    throttleDuration: throttleDuration,
+  );
+
+  Future<File> _downloadWithProgress(
+    Future<FileDownload> Function() start, {
+    required String message,
+    Duration throttleDuration = const Duration(milliseconds: 250),
   }) async {
     final downloadProgress = logger.progress(message);
-    final File artifactFile;
+    StreamSubscription<double>? subscription;
     try {
-      final download = await startFileDownload(uri, outputPath: outputPath);
-      final subscription = download.progress
+      final download = await start();
+      subscription = download.progress
           .throttle(throttleDuration, trailing: true)
           .listen((progress) {
             downloadProgress.update(
@@ -170,15 +346,15 @@ class ArtifactManager {
             );
           });
 
-      artifactFile = await download.file;
-      await subscription.cancel();
+      final artifactFile = await download.file;
       downloadProgress.complete('$message (100%)');
+      return artifactFile;
     } catch (e) {
       downloadProgress.fail('$message failed: $e');
       rethrow;
+    } finally {
+      await subscription?.cancel();
     }
-
-    return artifactFile;
   }
 
   /// Downloads [artifact], or reuses the copy an earlier run downloaded, so
@@ -207,6 +383,10 @@ class ArtifactManager {
       logger.err(error);
       throw FormatException(error);
     }
+    if (!_isValidReleaseArtifactSize(artifact.size)) {
+      logger.err(_invalidArtifactSize.message);
+      throw _invalidArtifactSize;
+    }
     final expectedHash = artifact.hash.toLowerCase();
     final directory = Cache.shorebirdReleaseArtifactsDirectory;
     final cached = File(
@@ -216,7 +396,8 @@ class ArtifactManager {
     // deleting the copy while it is hashed.
     if (_markUsedIfExists(cached)) {
       final progress = logger.progress(message);
-      if (await _sha256Of(cached) == expectedHash) {
+      if (cached.lengthSync() == artifact.size &&
+          await _sha256Of(cached) == expectedHash) {
         progress.complete('$message (cached)');
         return cached;
       }
@@ -231,8 +412,9 @@ class ArtifactManager {
     );
     final File downloaded;
     try {
-      downloaded = await downloadWithProgressUpdates(
-        Uri.parse(artifact.url),
+      downloaded = await downloadPresignedArtifact(
+        artifact.url,
+        expectedSize: artifact.size,
         message: message,
         outputPath: p.join(downloadDirectory.path, p.basename(cached.path)),
       );

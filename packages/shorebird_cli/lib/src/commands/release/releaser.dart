@@ -450,8 +450,7 @@ To change the version of this release, change your app's version in your pubspec
   /// Returns null if no public key is configured.
   Future<String?> getEncodedPublicKey() => argResults.getEncodedPublicKey();
 
-  /// Whether this release must embed the Shorebird-managed key (set by
-  /// `shorebird release --security-profile=hardened`). When set,
+  /// Whether this release must embed the Shorebird-managed key. When set,
   /// [runReleaseBuild] refuses to build unless [resolvePatchSigningKey]
   /// returned a managed key.
   bool requireManagedSigning = false;
@@ -491,9 +490,8 @@ To change the version of this release, change your app's version in your pubspec
     } on ProcessExit {
       // The fetch already said why it failed; say what the user can do.
       logger.info(
-        'Releases embed a Shorebird-managed patch signing key by default. '
-        'To release without one (patches will be unsigned), pass '
-        '--no-${CommonArguments.patchSigningArg.name}.',
+        'Confirm managed signing is enabled for this app and that your '
+        'account can access its signing key, then retry the release.',
       );
       rethrow;
     }

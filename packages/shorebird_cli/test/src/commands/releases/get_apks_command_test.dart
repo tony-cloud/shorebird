@@ -76,9 +76,7 @@ void main() {
       return apksFile;
     }
 
-    setUpAll(() {
-      registerFallbackValue(Uri());
-    });
+    setUpAll(() {});
 
     setUp(() {
       argResults = MockArgResults();
@@ -90,6 +88,7 @@ void main() {
       projectRoot = Directory.systemTemp.createTempSync();
       release = MockRelease();
       releaseArtifact = MockReleaseArtifact();
+      when(() => releaseArtifact.size).thenReturn(3);
       shorebirdEnv = MockShorebirdEnv();
       shorebirdValidator = MockShorebirdValidator();
       shorebirdYaml = MockShorebirdYaml();
@@ -99,8 +98,9 @@ void main() {
       when(() => argResults.rest).thenReturn([]);
 
       when(
-        () => artifactManager.downloadWithProgressUpdates(
+        () => artifactManager.downloadPresignedArtifact(
           any(),
+          expectedSize: any(named: 'expectedSize'),
           message: any(named: 'message'),
           outputPath: any(named: 'outputPath'),
         ),
@@ -384,8 +384,9 @@ void main() {
 
       setUp(() {
         when(
-          () => artifactManager.downloadWithProgressUpdates(
+          () => artifactManager.downloadPresignedArtifact(
             any(),
+            expectedSize: any(named: 'expectedSize'),
             message: any(named: 'message'),
             outputPath: any(named: 'outputPath'),
           ),
@@ -598,8 +599,9 @@ void main() {
 
       final downloadPath =
           verify(
-                () => artifactManager.downloadWithProgressUpdates(
+                () => artifactManager.downloadPresignedArtifact(
                   any(),
+                  expectedSize: any(named: 'expectedSize'),
                   message: any(named: 'message'),
                   outputPath: captureAny(named: 'outputPath'),
                 ),

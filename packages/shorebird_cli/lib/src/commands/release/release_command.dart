@@ -6,7 +6,6 @@ import 'package:mason_logger/mason_logger.dart';
 import 'package:meta/meta.dart';
 import 'package:open_aot_patch_tools/open_aot_patch_tools.dart' as open_patch;
 import 'package:path/path.dart' as p;
-import 'package:scoped_deps/scoped_deps.dart';
 import 'package:shorebird_cli/src/archive_analysis/native_selection_archive.dart';
 import 'package:shorebird_cli/src/archive_analysis/release_selection_archive.dart';
 import 'package:shorebird_cli/src/artifact_builder/artifact_builder.dart';
@@ -21,12 +20,12 @@ import 'package:shorebird_cli/src/commands/release/native_selection_publication.
 import 'package:shorebird_cli/src/commands/release/release.dart';
 import 'package:shorebird_cli/src/common_arguments.dart';
 import 'package:shorebird_cli/src/config/config.dart';
+import 'package:shorebird_cli/src/engine_config.dart';
 import 'package:shorebird_cli/src/extensions/arg_results.dart';
 import 'package:shorebird_cli/src/extensions/string.dart';
 import 'package:shorebird_cli/src/json_output.dart';
 import 'package:shorebird_cli/src/logging/logging.dart';
 import 'package:shorebird_cli/src/metadata/metadata.dart';
-import 'package:shorebird_cli/src/patch_verification.dart';
 import 'package:shorebird_cli/src/platform.dart';
 import 'package:shorebird_cli/src/platform/platform.dart';
 import 'package:shorebird_cli/src/release_type.dart';
@@ -35,6 +34,7 @@ import 'package:shorebird_cli/src/shorebird_command.dart';
 import 'package:shorebird_cli/src/shorebird_documentation.dart';
 import 'package:shorebird_cli/src/shorebird_env.dart';
 import 'package:shorebird_cli/src/shorebird_flutter.dart';
+import 'package:shorebird_cli/src/shorebird_process.dart';
 import 'package:shorebird_cli/src/shorebird_validator.dart';
 import 'package:shorebird_cli/src/third_party/flutter_tools/lib/flutter_tools.dart';
 import 'package:shorebird_cli/src/version.dart';
@@ -113,13 +113,9 @@ class ReleaseCommand extends ShorebirdCommand {
       ..addOption(
         'flutter-version',
         defaultsTo: 'latest',
-        help: '''
-The Flutter version to use when building the app (e.g: 3.16.3).
-This option also accepts Flutter commit hashes (e.g. 611a4066f1).
-Also accepts the following special values:
-  * "latest" builds using the latest stable Flutter version.
-  * "system" uses the version reported by the `flutter` on your PATH.
-  * "fvm" uses the version fvm resolves for this project.''',
+        help:
+            "The toolchain's pinned Flutter revision. "
+            'Use "latest" (default) to select it.',
       )
       ..addOption(
         'artifact',
@@ -199,23 +195,21 @@ of the iOS app that is using this module. (aar and ios-framework only)''',
       )
       ..addOption(
         securityProfileOption,
-        defaultsTo: SecurityProfile.legacy.value,
-        valueHelp: 'legacy|hardened|hardened-diversified',
+        defaultsTo: SecurityProfile.hardened.value,
+        valueHelp: 'hardened|hardened-diversified',
         help:
             'The security profile of this release, fixed for all of its '
             'patches.\n'
-            'legacy (default) keeps the current behavior. hardened requires a '
-            'Shorebird toolchain built hardened and its pinned Flutter, the '
-            'Shorebird-managed patch signing key (no --public-key-path, '
-            '--public-key-cmd or --no-patch-signing), and an https base_url '
-            'in shorebird.yaml.\n'
+            'hardened (default) requires a production hardened Shorebird '
+            'toolchain and its pinned Flutter, the Shorebird-managed patch '
+            'signing key, and an HTTPS base_url in shorebird.yaml.\n'
             'hardened-diversified is hardened plus Dart bytecode encoded with '
-            "the release lineage's diversification profile: it requires a "
+            "the release lineage's diversification profile. It requires a "
             'hardened-diversified toolchain, '
             '$diversificationProfileEnvironmentVariable naming the profile it '
-            'was built with, and a bytecode interpreter release (iOS, or macOS '
-            'full replacement, with aot_patch_runtime_mode: '
-            'dart-bytecode-interpreter).',
+            'was built with, and a bytecode interpreter release (iOS, '
+            'iOS framework, or macOS full replacement) with '
+            'aot_patch_runtime_mode: dart-bytecode-interpreter.',
       );
   }
 
@@ -237,13 +231,43 @@ of the iOS app that is using this module. (aar and ios-framework only)''',
       siblingCommand: 'releases',
       versionHint: _versionHint,
     );
+    assertHttpsPublicationEndpoints();
+    final releasers = releaseTypes.map(_resolveReleaser).toList();
+    BytecodeProfile? bytecodeProfile;
+    for (final releaser in releasers) {
+      await releaser.assertPreconditions();
+      bytecodeProfile = await assertArgsAreValid(releaser);
+      assertReleaseRuntimeConfiguration(releaser);
+      await _validateFlavors(releaser);
+    }
+    final securityEnvironment = _productionSecurityEnvironment(
+      loadToolchainSecurityOrExit(),
+    );
+    await _verifyReleaseTrust(securityEnvironment);
+
+    final flutterRevision = shorebirdEnv.flutterRevision;
+    for (final releaser in releasers) {
+      await _ensureRequestedVersionIsReleasable(
+        releaser: releaser,
+        flutterRevision: flutterRevision,
+      );
+    }
+    await cache.updateAll();
+    final app = await codePushClientWrapper.getApp(appId: appId);
+    await _installTargetFlutter(flutterRevision);
+    _configureReleaseBuild(securityEnvironment, bytecodeProfile);
 
     // One Release can carry several platforms, so releases are collected by
     // id: each platform's pass re-fetches the release, and the last fetch is
     // the one whose platform statuses are complete.
     final releases = <int, Release>{};
-    for (final releaseType in releaseTypes) {
-      final release = await createRelease(_resolveReleaser(releaseType));
+    for (final releaser in releasers) {
+      releaser.requireManagedSigning = true;
+      final release = await _buildAndPublishRelease(
+        releaser: releaser,
+        app: app,
+        flutterRevision: flutterRevision,
+      );
       releases[release.id] = release;
     }
 
@@ -328,56 +352,6 @@ of the iOS app that is using this module. (aar and ios-framework only)''',
   /// The flutter version specified.
   String get flutterVersionArg => results['flutter-version'] as String;
 
-  String? _resolvedFlutterVersionArg;
-
-  /// [flutterVersionArg] with the "system" and "fvm" aliases resolved to a
-  /// concrete Flutter version (e.g. `3.32.4`) by asking that Flutter which
-  /// version it is. Any other value is returned unchanged.
-  ///
-  /// The resolved version is then looked up like any other, so we build with
-  /// Shorebird's fork at the matching version, and a version Shorebird doesn't
-  /// support fails the same way an explicitly requested one does.
-  ///
-  /// The lookup is only performed once per command.
-  Future<String> resolveFlutterVersionArg() async {
-    if (_resolvedFlutterVersionArg case final resolved?) return resolved;
-
-    final String command;
-    final Future<String?> Function() getVersion;
-    switch (flutterVersionArg) {
-      case 'system':
-        command = 'flutter --version';
-        getVersion = shorebirdFlutter.getSystemVersion;
-      case 'fvm':
-        // `getFvmVersion` may ask fvm more than one thing, so name the tool
-        // rather than a single command line.
-        command = 'fvm';
-        getVersion = shorebirdFlutter.getFvmVersion;
-      default:
-        return _resolvedFlutterVersionArg = flutterVersionArg;
-    }
-
-    final String? version;
-    try {
-      version = await getVersion();
-    } on Exception catch (error) {
-      logger.err('''
-Unable to determine the Flutter version from `$command`.
-$error''');
-      throw ProcessExit(ExitCode.software.code);
-    }
-
-    if (version == null) {
-      logger.err(
-        'Unable to parse a Flutter version from the output of `$command`.',
-      );
-      throw ProcessExit(ExitCode.software.code);
-    }
-
-    logger.info('Using Flutter $version, as reported by `$command`.');
-    return _resolvedFlutterVersionArg = version;
-  }
-
   /// The build name specified via `--build-name`.
   String? get buildName =>
       results[CommonArguments.buildNameArg.name] as String?;
@@ -385,47 +359,6 @@ $error''');
   /// The build number specified via `--build-number.
   String? get buildNumber =>
       results[CommonArguments.buildNumberArg.name] as String?;
-
-  /// The workflow to create a new release for a Shorebird app.
-  ///
-  /// Returns the published [Release]. A dry run does not return: it exits
-  /// the process with success once the build has been checked.
-  ///
-  /// Expectations for methods invoked by this command:
-  ///  - They perform their own logging. If an error occurs, they are
-  ///    responsible for properly logging the error, cleaning up running
-  ///    [Progress]es, etc.
-  ///  - They handle their own exceptions and exit with a non-zero exit code if
-  ///    an error occurs *instead of* throwing an exception.
-  @visibleForTesting
-  Future<Release> createRelease(Releaser releaser) async {
-    await releaser.assertPreconditions();
-    await assertArgsAreValid(releaser);
-    await _validateFlavors(releaser);
-
-    await cache.updateAll();
-
-    // This command handles logging, we don't need to provide our own
-    // progress, error logs, etc.
-    final app = await codePushClientWrapper.getApp(appId: appId);
-    final targetFlutterRevision = await _installTargetFlutter();
-    await _ensureRequestedVersionIsReleasable(
-      releaser: releaser,
-      flutterRevision: targetFlutterRevision,
-    );
-
-    final releaseFlutterShorebirdEnv = shorebirdEnv.copyWith(
-      flutterRevisionOverride: targetFlutterRevision,
-    );
-    return await runScoped(
-      () => _buildAndPublishRelease(
-        releaser: releaser,
-        app: app,
-        flutterRevision: targetFlutterRevision,
-      ),
-      values: {shorebirdEnvRef.overrideWith(() => releaseFlutterShorebirdEnv)},
-    );
-  }
 
   /// Exits with [ExitCode.config] if [flavor] doesn't match the project's
   /// flavors for [releaser]'s platform.
@@ -440,10 +373,8 @@ $error''');
     }
   }
 
-  /// Resolves the Flutter revision to release with, installs it, and returns
-  /// it.
-  Future<String> _installTargetFlutter() async {
-    final targetFlutterRevision = await resolveTargetFlutterRevision();
+  /// Prepares the pinned Flutter cache after admission.
+  Future<void> _installTargetFlutter(String targetFlutterRevision) async {
     try {
       await shorebirdFlutter.installRevision(revision: targetFlutterRevision);
     } on Exception catch (error, stackTrace) {
@@ -452,7 +383,6 @@ $error''');
         ..detail('$stackTrace');
       throw ProcessExit(ExitCode.software.code);
     }
-    return targetFlutterRevision;
   }
 
   /// If a user explicitly specified --build-name (and optionally
@@ -471,17 +401,12 @@ $error''');
     );
   }
 
-  /// Builds the release with [flutterRevision] and publishes it. Runs with
-  /// [shorebirdEnv] scoped to [flutterRevision].
+  /// Builds the release with [flutterRevision] and publishes it.
   Future<Release> _buildAndPublishRelease({
     required Releaser releaser,
     required AppMetadata app,
     required String flutterRevision,
   }) async {
-    assertIosInterpreterReleaseConfiguration(releaser);
-    await cache.updateAll();
-    await _assertPatchVerificationChecksSignatures();
-
     // Set up build tracing for this platform before any flutter build /
     // aot_tools / gen_snapshot call runs. Version-gated inside
     // prepareBuildTrace — a no-op on older Flutter pins. Finalized at
@@ -528,36 +453,6 @@ $error''');
     return _refreshReleaseForJson(release);
   }
 
-  /// Exits with [ExitCode.config] if shorebird.yaml asks for
-  /// `patch_verification: install_only` on a Flutter build whose updater
-  /// never checks patch signatures in that mode (since updater#352).
-  /// Runs with [shorebirdEnv] scoped to the release's Flutter revision.
-  Future<void> _assertPatchVerificationChecksSignatures() async {
-    final patchVerification = shorebirdEnv
-        .getShorebirdYaml()
-        ?.patchVerification;
-    if (patchVerification != PatchVerification.installOnly) return;
-    if (!installOnlySkipsSignatureCheck(shorebirdEnv.shorebirdEngineRevision)) {
-      return;
-    }
-    final flutterVersion = await shorebirdFlutter.getVersionAndRevision();
-    final failure = ValidationFailedException(
-      message:
-          '`patch_verification: install_only` in shorebird.yaml does not '
-          'check patch signatures with Flutter $flutterVersion.',
-      hint:
-          'Remove `patch_verification` from shorebird.yaml (or set it to '
-          '`strict`), so patches are verified each time the app launches, or '
-          'release with a Flutter '
-          'version that checks signatures in install_only mode, such as '
-          '--flutter-version=3.41.8.',
-    );
-    logger
-      ..err(failure.message)
-      ..info(failure.hint);
-    throw PreconditionFailedExit(failure);
-  }
-
   /// Builds the release artifacts, exiting with [ExitCode.software] if the
   /// build fails.
   Future<FileSystemEntity> _buildReleaseArtifacts(Releaser releaser) async {
@@ -566,6 +461,11 @@ $error''');
       '''Building ${releaser.artifactDisplayName} with Flutter $flutterVersionString''',
     );
     try {
+      // Each platform build must produce its own release record.
+      final recordDirectory = releaseRecordDirectory;
+      if (recordDirectory != null && recordDirectory.existsSync()) {
+        recordDirectory.deleteSync(recursive: true);
+      }
       final artifact = await releaser.buildReleaseArtifacts();
       // A hardened build must have written its release record; stop before
       // anything is uploaded if it did not.
@@ -739,12 +639,13 @@ $error''');
     final temp = Directory.systemTemp.createTempSync('shorebird-publication-');
     try {
       Future<File> retrieve(ReleaseArtifact artifact) async {
-        final file = await artifactManager.downloadFile(
-          Uri.parse(artifact.url),
+        final file = await artifactManager.downloadPresignedArtifact(
+          artifact.url,
+          expectedSize: artifact.size,
           outputPath: '${temp.path}/${artifact.id}',
         );
         if (file.lengthSync() != artifact.size ||
-            sha256.convert(file.readAsBytesSync()).toString() !=
+            (await sha256.bind(file.openRead()).first).toString() !=
                 artifact.hash) {
           throw const FormatException(
             'Uploaded release archive hash/size mismatch',
@@ -807,9 +708,9 @@ $error''');
   }
 
   /// Validates arguments that are common to all release types.
-  Future<void> assertArgsAreValid(Releaser releaser) async {
+  Future<BytecodeProfile?> assertArgsAreValid(Releaser releaser) async {
     assertPublicKeyArgsValid();
-    assertSecurityProfileAdmitted(releaser);
+    final bytecodeProfile = assertSecurityProfileAdmitted(releaser);
 
     final protocol = shorebirdEnv.getShorebirdYaml()?.selectionProtocol ?? 1;
     final nativeSelection =
@@ -833,66 +734,15 @@ $error''');
                   }.contains(releaser.releaseType) &&
                   shorebirdEnv.getShorebirdYaml()?.aotPatchRuntimeMode ==
                       'dart-bytecode-interpreter');
-    if (protocol == 2 &&
-        (!supportedProfile ||
-            !results.patchSigningEnabled ||
-            results.wasParsed(CommonArguments.publicKeyArg.name) ||
-            results.wasParsed(CommonArguments.publicKeyCmd.name))) {
+    if (protocol == 2 && !supportedProfile) {
       usageException(
         'Protocol 2 publication requires a supported runtime profile '
         'with managed signing.',
       );
     }
 
-    final shorebirdYaml = shorebirdEnv.getShorebirdYaml();
-    final hasPublicKey =
-        results.wasParsed(CommonArguments.publicKeyArg.name) ||
-        results.wasParsed(CommonArguments.publicKeyCmd.name);
-    if (hasPublicKey && !results.patchSigningEnabled) {
-      usageException(
-        '--no-${CommonArguments.patchSigningArg.name} builds a release whose '
-        'patches are unsigned, so it cannot be combined with '
-        '--${CommonArguments.publicKeyArg.name} or '
-        '--${CommonArguments.publicKeyCmd.name}.',
-      );
-    }
-    if (!results.patchSigningEnabled ||
-        shorebirdYaml?.patchVerification == PatchVerification.installOnly) {
-      final isIos = const {
-        ReleaseType.ios,
-        ReleaseType.iosFramework,
-      }.contains(releaser.releaseType);
-      if ((isIos &&
-              _iosPatchRuntimeMode ==
-                  open_patch.runtimeModeDartBytecodeInterpreter) ||
-          (releaser.releaseType == ReleaseType.macos &&
-              shorebirdYaml?.aotPatchRuntimeMode ==
-                  open_patch.runtimeModeDartBytecodeInterpreter)) {
-        final platformName = isIos ? 'iOS' : 'macOS';
-        usageException(
-          'Encrypted $platformName interpreter releases require patch signing '
-          'and '
-          'patch_verification: strict. Remove --no-patch-signing and '
-          'patch_verification: install_only.',
-        );
-      }
-    }
-    if (shorebirdYaml?.patchVerification != null &&
-        !results.patchSigningEnabled) {
-      logger.warn(
-        'patch_verification is set in shorebird.yaml but '
-        '--no-${CommonArguments.patchSigningArg.name} builds a release whose '
-        'patches are unsigned.\n'
-        'patch_verification configuration will have no effect.',
-      );
-    }
-
-    // The Flutter version this release will be built with: the CLI's pinned
-    // revision unless --flutter-version says otherwise.
     final version = await shorebirdFlutter.resolveFlutterVersion(
-      flutterVersionArg == 'latest'
-          ? shorebirdEnv.flutterRevision
-          : await resolveFlutterVersionArg(),
+      shorebirdEnv.flutterRevision,
     );
     final minimumFlutterVersion = releaser.minimumFlutterVersion;
     if (version != null && version < minimumFlutterVersion) {
@@ -917,18 +767,18 @@ For more information see: ${supportedFlutterVersionsUrl.toLink()}''');
 
     // Ask the releaser to assert its own args are valid.
     await releaser.assertArgsAreValid();
+    return bytecodeProfile;
   }
 
-  /// The profile requested with `--security-profile`. Usage error for the
-  /// reserved profile or an unknown value.
+  /// The production profile requested with `--security-profile`.
   SecurityProfile get requestedSecurityProfile {
     final value =
         results[securityProfileOption] as String? ??
-        SecurityProfile.legacy.value;
+        SecurityProfile.hardened.value;
     final profile = SecurityProfile.tryParse(value);
     if (profile == null) {
       usageException(
-        '--$securityProfileOption must be legacy, hardened or '
+        '--$securityProfileOption must be hardened or '
         'hardened-diversified, not "$value".',
       );
     }
@@ -938,17 +788,10 @@ For more information see: ${supportedFlutterVersionsUrl.toLink()}''');
   /// Release admission for the security profile (docs/HARDENING_CONTRACTS.md
   /// §2). Runs before anything is built, for every platform.
   ///
-  /// The requested profile must match the installed toolchain's floor in both
-  /// directions, the toolchain must not be a development toolchain, and the
-  /// checked-in shorebird.yaml must not set the keys only the build writes.
-  /// A hardened release additionally needs the Shorebird-managed signing key
-  /// (no --no-patch-signing, no customer key: only managed signing lets the
-  /// server authenticate patch-check responses, which hardened requires), the
-  /// installed toolchain's pinned Flutter, and a shorebird.yaml that meets the
-  /// hardened floor. [releaser] then fails closed if the managed key does not
-  /// resolve (see [Releaser.requireManagedSigning]). On success, a hardened
-  /// release's `flutter build`s receive SHOREBIRD_SECURITY_PROFILE and
-  /// SHOREBIRD_TOOLCHAIN_ID; a legacy release's environment is unchanged.
+  /// Every release requires a matching production toolchain, its pinned
+  /// Flutter, and the Shorebird-managed key for signed patch-check responses.
+  /// The build writes the security declaration using the toolchain's profile
+  /// and ID. [releaser] fails closed if the managed key does not resolve.
   ///
   /// A hardened release also has `flutter build` write its release record
   /// (`release-record.v2`: profile, toolchain, release-root and delegations
@@ -957,8 +800,14 @@ For more information see: ${supportedFlutterVersionsUrl.toLink()}''');
   /// metadata (docs/HARDENING_CONTRACTS.md §10). Server-side enforcement of
   /// the record is a later stage.
   @visibleForTesting
-  void assertSecurityProfileAdmitted(Releaser releaser) {
+  BytecodeProfile? assertSecurityProfileAdmitted(Releaser releaser) {
     final requested = requestedSecurityProfile;
+    if (requested == SecurityProfile.legacy) {
+      usageException(
+        '--$securityProfileOption=legacy is unavailable for production '
+        'releases. Omit --$securityProfileOption or select hardened.',
+      );
+    }
     final toolchain = loadToolchainSecurityOrExit();
 
     if (toolchain.developmentExceptions) {
@@ -978,9 +827,9 @@ For more information see: ${supportedFlutterVersionsUrl.toLink()}''');
           '${requested.value} Shorebird toolchain, but this toolchain was '
           'not built hardened.',
           hint:
-              'Release without --$securityProfileOption (legacy), or '
-              'install a Shorebird toolchain built with the '
-              '${requested.value} profile.',
+              'Install a production Shorebird toolchain with the '
+              '${requested.value} profile and its bundled '
+              '${ToolchainSecurity.fileName}.',
         );
       }
       _refuseRelease(
@@ -990,6 +839,16 @@ For more information see: ${supportedFlutterVersionsUrl.toLink()}''');
         hint:
             'Pass --$securityProfileOption=${toolchain.profile.value}, or use '
             'a ${requested.value} Shorebird toolchain.',
+      );
+    }
+
+    final development =
+        platform.environment[securityDevelopmentExceptionsEnvironmentVariable];
+    if (development != null && development != 'false') {
+      _refuseRelease(
+        'Production releases cannot set '
+        '$securityDevelopmentExceptionsEnvironmentVariable to $development.',
+        hint: 'Unset $securityDevelopmentExceptionsEnvironmentVariable.',
       );
     }
 
@@ -1007,8 +866,6 @@ For more information see: ${supportedFlutterVersionsUrl.toLink()}''');
         }
       }
     }
-
-    if (requested == SecurityProfile.legacy) return;
 
     if (!results.patchSigningEnabled) {
       usageException(
@@ -1042,6 +899,25 @@ For more information see: ${supportedFlutterVersionsUrl.toLink()}''');
         '--flutter-version=$flutterVersion.',
       );
     }
+    if (engineConfig.localEngine != null ||
+        (platform.environment['FLUTTER_ENGINE']?.isNotEmpty ?? false) ||
+        (platform.environment['FLUTTER_PREBUILT_ENGINE_VERSION']?.isNotEmpty ??
+            false) ||
+        results.rest.any((arg) => arg.startsWith('--local-engine'))) {
+      usageException(
+        'Production releases use the pinned engine. Remove local engine '
+        'options and unset FLUTTER_ENGINE and FLUTTER_PREBUILT_ENGINE_VERSION.',
+      );
+    }
+    final inheritedOverrides = _compilerPolicyOverrides.where(
+      platform.environment.containsKey,
+    );
+    if (inheritedOverrides.isNotEmpty) {
+      usageException(
+        'Production builds derive their runtime policy from shorebird.yaml '
+        'and the release build. Unset ${inheritedOverrides.join(', ')}.',
+      );
+    }
 
     if (shorebirdEnv.artifactOrigins.mode == ArtifactOriginMode.legacyMirror) {
       usageException(hardenedLegacyMirrorRefusal);
@@ -1054,9 +930,7 @@ For more information see: ${supportedFlutterVersionsUrl.toLink()}''');
       _refuseRelease(
         'shorebird.yaml does not meet the hardened profile:\n'
         '${problems.map((problem) => '  - $problem').join('\n')}',
-        hint:
-            'Fix shorebird.yaml, or release without '
-            '--$securityProfileOption (legacy).',
+        hint: 'Update shorebird.yaml to meet the hardened profile.',
       );
     }
 
@@ -1069,8 +943,8 @@ For more information see: ${supportedFlutterVersionsUrl.toLink()}''');
         'A hardened release cannot sign its build manifest:\n'
         '${manifestProblems.map((problem) => '  - $problem').join('\n')}',
         hint:
-            'The hardened updater refuses to start without a manifest signed '
-            'by a key compiled into this toolchain.',
+            'Use a production release-trust bundle that delegates your '
+            "build-manifest signing key under this toolchain's release root.",
       );
     }
 
@@ -1107,7 +981,34 @@ For more information see: ${supportedFlutterVersionsUrl.toLink()}''');
       }
     }
 
-    releaser.requireManagedSigning = true;
+    return bytecodeProfile;
+  }
+
+  // Used by patches to reconstruct a release's compiled policy. A new
+  // production release must use its own source and generated build inputs.
+  static const _compilerPolicyOverrides = [
+    'SHOREBIRD_AOT_PATCH_RUNTIME_MODE',
+    'SHOREBIRD_AOT_PATCH_APP_BUILD_ID',
+    'SHOREBIRD_AOT_PATCH_BASE_FLAVOR_ID',
+    'SHOREBIRD_AOT_PATCH_BASE_LICENSE_TYPE',
+    'SHOREBIRD_AOT_PATCH_FLAVOR_ID',
+    'SHOREBIRD_AOT_PATCH_LICENSE_TYPE',
+    'SHOREBIRD_AOT_PATCH_SDK_HASH',
+    'SHOREBIRD_AOT_PATCH_BASE_SNAPSHOT_HASH',
+    'SHOREBIRD_AOT_PATCH_OBFUSCATION_MAP_HASH',
+    'SHOREBIRD_AOT_PATCH_KEY_ID',
+    'SHOREBIRD_AOT_BASE_SNAPSHOT_HASH',
+    'SHOREBIRD_AOT_REPLACEMENT_BASE',
+    'SHOREBIRD_AOT_HOST_ABI',
+    'SHOREBIRD_NATIVE_SELECTION_MANIFEST',
+    'SHOREBIRD_RELEASE_SCOPE',
+    'SHOREBIRD_INTERPRETER_BASE',
+  ];
+
+  void _configureReleaseBuild(
+    Map<String, String> securityEnvironment,
+    BytecodeProfile? bytecodeProfile,
+  ) {
     final recordDirectory = Directory(
       p.join(
         shorebirdEnv.getFlutterProjectRoot()?.path ?? Directory.current.path,
@@ -1116,18 +1017,53 @@ For more information see: ${supportedFlutterVersionsUrl.toLink()}''');
         'release-record',
       ),
     );
-    // A record from an earlier build must never be attributed to this one.
-    if (recordDirectory.existsSync()) {
-      recordDirectory.deleteSync(recursive: true);
-    }
     releaseRecordDirectory = recordDirectory;
     artifactBuilder.securityBuildEnvironment = {
-      ...toolchain.buildEnvironment,
+      ...securityEnvironment,
       buildManifestRecordDirEnvironmentVariable: recordDirectory.path,
     };
     if (bytecodeProfile != null) {
       artifactBuilder.bytecodeProfile = bytecodeProfile;
       _diversificationProfileId = bytecodeProfile.id;
+    }
+  }
+
+  Map<String, String> _productionSecurityEnvironment(
+    ToolchainSecurity toolchain,
+  ) => {
+    // Explicit values also cover variables inherited by Flutter subprocesses.
+    securityDevelopmentExceptionsEnvironmentVariable: 'false',
+    diversificationProfileIdEnvironmentVariable: '',
+    ...toolchain.buildEnvironment,
+  };
+
+  Future<void> _verifyReleaseTrust(
+    Map<String, String> securityEnvironment,
+  ) async {
+    const hint =
+        'Use the pinned Flutter tool and a current production '
+        'release-trust bundle that delegates your build-manifest signing key.';
+    final ShorebirdProcessResult result;
+    try {
+      result = await process.run(
+        'flutter',
+        ['--no-version-check', 'shorebird-verify-artifact', '--trust-only'],
+        environment: {...securityEnvironment},
+        runInShell: false,
+      );
+    } on ProcessException catch (error) {
+      _refuseRelease(
+        'Could not run the release trust verifier: $error',
+        hint: hint,
+      );
+    }
+    if (result.exitCode != ExitCode.success.code) {
+      final details = '${result.stderr}'.trim();
+      _refuseRelease(
+        'Release trust verification failed (exit ${result.exitCode}).'
+        '${details.isEmpty ? '' : '\n$details'}',
+        hint: hint,
+      );
     }
   }
 
@@ -1152,8 +1088,7 @@ For more information see: ${supportedFlutterVersionsUrl.toLink()}''');
   /// its release records must carry; null otherwise.
   String? _diversificationProfileId;
 
-  /// Where a hardened release's builds write their release records; null for
-  /// legacy releases.
+  /// Where builds write their release records after security admission.
   @visibleForTesting
   Directory? releaseRecordDirectory;
 
@@ -1167,19 +1102,9 @@ For more information see: ${supportedFlutterVersionsUrl.toLink()}''');
     throw PreconditionFailedExit(failure);
   }
 
-  String get _iosPatchRuntimeMode {
-    final nativeOptIn = platform.environment['SHOREBIRD_IOS_NATIVE_AOT_PATCH'];
-    final nativeEnabled = const {'1', 'true', 'yes'}.contains(nativeOptIn);
-    final environmentMode = platform
-        .environment['SHOREBIRD_IOS_PATCH_RUNTIME_MODE']
-        ?.trim();
-    if (environmentMode != null && environmentMode.isNotEmpty) {
-      return environmentMode;
-    }
-    return (nativeEnabled ? open_patch.runtimeModeNativeAot : null) ??
-        shorebirdEnv.getShorebirdYaml()?.aotPatchRuntimeMode ??
-        open_patch.runtimeModeDartBytecodeInterpreter;
-  }
+  String get _iosPatchRuntimeMode =>
+      shorebirdEnv.getShorebirdYaml()?.aotPatchRuntimeMode ??
+      open_patch.runtimeModeDartBytecodeInterpreter;
 
   /// Ensures the scope sealed before compilation matches the built package.
   @visibleForTesting
@@ -1207,12 +1132,65 @@ For more information see: ${supportedFlutterVersionsUrl.toLink()}''');
     }
   }
 
-  /// Checks response-signing compatibility and the interpreter trust policy.
+  /// Checks the target and runtime settings used by the release build.
   /// Runs before building or creating a release on the server.
   @visibleForTesting
-  void assertIosInterpreterReleaseConfiguration(Releaser releaser) {
+  void assertReleaseRuntimeConfiguration(Releaser releaser) {
     final macos = releaser.releaseType == ReleaseType.macos;
     final yaml = shorebirdEnv.getShorebirdYaml();
+    final ios = const {ReleaseType.ios, ReleaseType.iosFramework}.contains(
+      releaser.releaseType,
+    );
+    if (yaml?.selectionProtocol == 2 &&
+        (yaml?.aotPatchAppBuildId?.trim().isEmpty ?? true)) {
+      usageException(
+        'Protocol 2 requires aot_patch_app_build_id equal to the exact '
+        'release version, including its build number.',
+      );
+    }
+    if ((yaml?.aotPatchFullReplacement ?? false) && !ios && !macos) {
+      usageException(
+        'Full replacement requires iOS, iOS framework or macOS. '
+        '${releaser.releaseType.cliName} cannot build that runtime profile.',
+      );
+    }
+    final mode = yaml?.aotPatchRuntimeMode;
+    final supportedMode = switch (mode) {
+      null || open_patch.runtimeModeNativeAot => true,
+      open_patch.runtimeModeDartBytecodeInterpreter => ios || macos,
+      open_patch.runtimeModeIosAotLink =>
+        releaser.releaseType == ReleaseType.ios,
+      _ => false,
+    };
+    if (!supportedMode) {
+      usageException(
+        '${releaser.releaseType.cliName} cannot build aot_patch_runtime_mode '
+        '$mode. Set a supported runtime profile in shorebird.yaml.',
+      );
+    }
+    if (ios) {
+      final runtimeOverride = platform
+          .environment['SHOREBIRD_IOS_PATCH_RUNTIME_MODE']
+          ?.trim();
+      if (runtimeOverride != null &&
+          runtimeOverride.isNotEmpty &&
+          runtimeOverride != yaml?.aotPatchRuntimeMode) {
+        usageException(
+          'SHOREBIRD_IOS_PATCH_RUNTIME_MODE differs from '
+          'aot_patch_runtime_mode in shorebird.yaml. Unset the override '
+          'and select the release runtime in shorebird.yaml.',
+        );
+      }
+      final nativeOptIn =
+          platform.environment['SHOREBIRD_IOS_NATIVE_AOT_PATCH'];
+      if (const {'1', 'true', 'yes'}.contains(nativeOptIn) &&
+          mode != open_patch.runtimeModeNativeAot) {
+        usageException(
+          'Unset SHOREBIRD_IOS_NATIVE_AOT_PATCH and select the release '
+          'runtime in shorebird.yaml.',
+        );
+      }
+    }
     if (macos &&
         ((yaml?.aotPatchFullReplacement ?? false) ||
             yaml?.aotPatchRuntimeMode ==
@@ -1233,46 +1211,14 @@ For more information see: ${supportedFlutterVersionsUrl.toLink()}''');
       }
     }
     final interpreter =
-        const {
-              ReleaseType.ios,
-              ReleaseType.iosFramework,
-            }.contains(releaser.releaseType) &&
+        ios &&
             _iosPatchRuntimeMode ==
                 open_patch.runtimeModeDartBytecodeInterpreter ||
-        releaser.releaseType == ReleaseType.macos &&
+        macos &&
             yaml?.aotPatchRuntimeMode ==
                 open_patch.runtimeModeDartBytecodeInterpreter;
-    if (!interpreter) {
-      final customerKey = results[CommonArguments.publicKeyArg.name] as String?;
-      final customerCommand =
-          results[CommonArguments.publicKeyCmd.name] as String?;
-      final customerSigning = customerKey != null || customerCommand != null;
-      if (customerSigning &&
-          shorebirdEnv.getShorebirdYaml()?.patchResponseVerification !=
-              PatchResponseVerification.optional) {
-        usageException(
-          'Customer-signed native releases require explicit '
-          'patch_response_verification: optional in shorebird.yaml. The server '
-          'does not hold the customer private key and cannot authenticate '
-          'patch-check responses. Artifact signatures remain verified. Use '
-          'managed signing to require authenticated responses; an explicit '
-          'required policy cannot be downgraded automatically.',
-        );
-      }
-      return;
-    }
+    if (!interpreter) return;
     final platformName = macos ? 'macOS' : 'iOS';
-    if (results.wasParsed(CommonArguments.publicKeyArg.name) ||
-        results.wasParsed(CommonArguments.publicKeyCmd.name)) {
-      usageException(
-        'Encrypted $platformName interpreter releases currently require '
-        'managed signing '
-        'to authenticate patch offers and rollback responses. Remove '
-        '--public-key-path/--public-key-cmd and use the default managed key. '
-        'Customer signing remains available for native AOT releases with '
-        'explicit optional response verification.',
-      );
-    }
     if (releaser.useObfuscation) {
       usageException(
         '$platformName interpreter releases require stable Dart symbol names. '
@@ -1313,44 +1259,6 @@ For more information see: ${supportedFlutterVersionsUrl.toLink()}''');
         'of the baseline Dart bytecode (64 hexadecimal characters).',
       );
     }
-  }
-
-  /// Determines which Flutter version to use for the release. This will be
-  /// either the version specified by the user or the version provided by
-  /// [shorebirdEnv]. Will exit with [ExitCode.software] if the version
-  /// specified by the user is not found/supported.
-  Future<String> resolveTargetFlutterRevision() async {
-    if (flutterVersionArg == 'latest') return shorebirdEnv.flutterRevision;
-
-    final versionOrHash = await resolveFlutterVersionArg();
-
-    // Fetch the latest remote refs so that release branch pointers
-    // (e.g. flutter_release/3.38.5) are up to date.
-    await shorebirdFlutter.fetchRemoteRefs();
-
-    final String? revision;
-    try {
-      revision = await shorebirdFlutter.resolveFlutterRevision(versionOrHash);
-    } on Exception catch (error) {
-      logger.err('''
-Unable to determine revision for Flutter version: $versionOrHash.
-$error''');
-      throw ProcessExit(ExitCode.software.code);
-    }
-
-    if (revision == null) {
-      final openIssueLink = link(
-        uri: Uri.parse(openShorebirdIssueUrl),
-        message: 'open an issue',
-      );
-      logger.err('''
-Version $versionOrHash not found. Please $openIssueLink to request a new version.
-Use `shorebird flutter versions list` to list available versions.
-''');
-      throw ProcessExit(ExitCode.software.code);
-    }
-
-    return revision;
   }
 
   /// Asserts that a release with version [version] can be released using
@@ -1404,9 +1312,8 @@ ${styleBold.wrap(lightRed.wrap('A release with version $version already exists b
 ${styleBold.wrap(lightRed.wrap('All platforms for a given release must be built using the same Flutter revision.'))}
 
 To resolve this issue, you can:
-  * Re-run the release command with "${lightCyan.wrap('--flutter-version=${existingRelease.flutterRevision}')}".
-  * Delete the existing release and re-run the release command with the desired Flutter version.
-  * Bump the release version and re-run the release command with the desired Flutter version.''',
+  * Use the production toolchain pinned to ${lightCyan.wrap(existingRelease.flutterRevision)}.
+  * Bump the release version and build with the current toolchain.''',
           );
         throw ProcessExit(ExitCode.software.code);
       }

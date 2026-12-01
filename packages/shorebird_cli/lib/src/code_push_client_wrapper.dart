@@ -1145,18 +1145,22 @@ to the architectures your project actually builds.''',
         final expectedHash = sha256
             .convert(await file.readAsBytes())
             .toString();
-        if (artifacts.length != 1 || artifacts.single.hash != expectedHash) {
+        final expectedSize = await file.length();
+        if (artifacts.length != 1 ||
+            artifacts.single.hash != expectedHash ||
+            artifacts.single.size != expectedSize) {
           throw StateError('Existing $name artifact differs from this upload');
         }
         final temp = Directory.systemTemp.createTempSync(
           'shorebird-existing-artifact-',
         );
         try {
-          final existing = await artifactManager.downloadFile(
-            Uri.parse(artifacts.single.url),
+          final existing = await artifactManager.downloadPresignedArtifact(
+            artifacts.single.url,
+            expectedSize: expectedSize,
             outputPath: p.join(temp.path, 'artifact'),
           );
-          if (sha256.convert(await existing.readAsBytes()).toString() !=
+          if ((await sha256.bind(existing.openRead()).first).toString() !=
               expectedHash) {
             throw StateError(
               'Stored $name bytes differ from their registered hash',

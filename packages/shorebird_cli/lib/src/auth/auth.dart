@@ -260,6 +260,52 @@ class ApiKeySource extends CredentialSource {
   Future<String> authorization() async => 'Bearer $apiKey';
 }
 
+/// Applies the same credential transport policy to OAuth-library requests and
+/// direct token exchanges, including requests sent through a retrying client.
+class _CredentialHttpClient extends http.BaseClient {
+  _CredentialHttpClient(this._client, {this.allowLoopback = true});
+
+  final http.Client _client;
+  final bool allowLoopback;
+
+  static bool isSecureEndpoint(Uri uri, {bool allowLoopback = true}) =>
+      uri.hasAuthority &&
+      uri.host.isNotEmpty &&
+      !uri.authority.contains('@') &&
+      !uri.hasFragment &&
+      uri.port > 0 &&
+      uri.port <= 65535 &&
+      (uri.scheme == 'https' ||
+          (allowLoopback &&
+              uri.scheme == 'http' &&
+              const {'localhost', '127.0.0.1', '::1'}.contains(uri.host)));
+
+  @override
+  Future<http.StreamedResponse> send(http.BaseRequest request) async {
+    if (!isSecureEndpoint(request.url, allowLoopback: allowLoopback)) {
+      throw const _CredentialTransportException(
+        'Credential requests require HTTPS.',
+      );
+    }
+    request.followRedirects = false;
+    final response = await _client.send(request);
+    if (response.statusCode >= 300 && response.statusCode < 400) {
+      await response.stream.listen(null).cancel();
+      throw _CredentialTransportException(
+        'Credential request refused a redirect (HTTP ${response.statusCode}).',
+      );
+    }
+    return response;
+  }
+
+  @override
+  void close() => _client.close();
+}
+
+class _CredentialTransportException extends FormatException {
+  const _CredentialTransportException(super.message);
+}
+
 /// An OAuth 2.0 authentication provider.
 class Auth {
   /// Creates a new [Auth] instance.
@@ -291,6 +337,7 @@ class Auth {
   static http.Client get _defaultHttpClient => httpClient;
 
   final http.Client _httpClient;
+  late final _credentialHttpClient = _CredentialHttpClient(_httpClient);
   final String _credentialsDir;
   final Uri _authServiceUri;
   final ObtainCredentialsViaLoopbackLogin _obtainCredentialsViaLoopbackLogin;
@@ -350,23 +397,27 @@ class Auth {
     if (uri.hasPort) '${uri.port}',
   ].join('_').replaceAll(':', '_');
 
-  static final _defaultAuthServiceKey = _authServiceKey(
-    Uri.parse(defaultAuthServiceUrl),
-  );
+  static final _defaultAuthServiceUri = Uri.parse(defaultAuthServiceUrl);
+  static final _defaultAuthServiceKey = _authServiceKey(_defaultAuthServiceUri);
+
+  static bool _sameOrigin(Uri a, Uri b) =>
+      a.scheme == b.scheme && a.host == b.host && a.port == b.port;
 
   /// Whether [credentials] were issued by the current auth service, so may be
-  /// sent to it and to the API that trusts it. Credentials that do not name
-  /// their token endpoint are taken to belong to the file they are in.
+  /// sent to it and to the API that trusts it. The stored token endpoint binds
+  /// the credentials to the auth service's origin.
   bool _isForAuthService(oauth2.Credentials credentials) {
     final tokenEndpoint = credentials.tokenEndpoint;
-    return tokenEndpoint == null ||
-        _authServiceKey(tokenEndpoint) == _authServiceKey(_authServiceUri);
+    return tokenEndpoint != null &&
+        _CredentialHttpClient.isSecureEndpoint(tokenEndpoint) &&
+        !tokenEndpoint.hasQuery &&
+        _sameOrigin(tokenEndpoint, _authServiceUri);
   }
 
   /// Whether the current auth service is the default one, whose login is in
   /// `credentials-v2.json`.
   bool get _isDefaultAuthService =>
-      _authServiceKey(_authServiceUri) == _defaultAuthServiceKey;
+      _sameOrigin(_authServiceUri, _defaultAuthServiceUri);
 
   /// The path of the credentials file CLIs before `package:oauth2` wrote, in
   /// `package:googleapis_auth`'s format. Read once, to carry a login over to
@@ -466,7 +517,16 @@ class Auth {
     if (!client.credentials.canRefresh) {
       throw oauth2.ExpirationException(client.credentials);
     }
-    await client.refreshCredentials();
+    try {
+      await client.refreshCredentials();
+    } on _CredentialTransportException {
+      rethrow;
+    } on FormatException {
+      // The OAuth parser can embed the entire response, including tokens.
+      throw const FormatException(
+        'The Shorebird auth service sent an unexpected answer.',
+      );
+    }
     return client;
   }
 
@@ -482,7 +542,7 @@ class Auth {
     return oauth2.Client(
       credentials,
       identifier: shorebird_oauth.shorebirdCliClientId,
-      httpClient: _httpClient,
+      httpClient: _credentialHttpClient,
       onCredentialsRefreshed: _saveRefreshedCredentials,
     );
   }
@@ -551,9 +611,16 @@ class Auth {
       throw UserAlreadyLoggedInException(email: _email);
     }
 
-    final client = UserAgentClient(httpClient: http.Client());
+    final client = UserAgentClient(
+      httpClient: _CredentialHttpClient(http.Client()),
+    );
     try {
       await obtainCredentials(client, (credentials) async {
+        if (!_isForAuthService(credentials)) {
+          throw const FormatException(
+            'The login returned an invalid credential endpoint.',
+          );
+        }
         final oauthClient = _clientFor(credentials);
 
         final codePushClient = _buildCodePushClient(
@@ -596,7 +663,7 @@ class Auth {
     try {
       await shorebird_oauth.revokeShorebirdRefreshToken(
         refreshToken,
-        _httpClient,
+        _credentialHttpClient,
         authBaseUrl: _authServiceUri,
       );
       return true;
@@ -720,7 +787,7 @@ class Auth {
     final gitHubActions = GitHubActionsSubjectTokenSupplier.fromEnvironment(
       platform.environment,
       audience: _authServiceUri,
-      httpClient: _httpClient,
+      httpClient: _CredentialHttpClient(_httpClient, allowLoopback: false),
     );
 
     // An API key takes priority, so neither OIDC nor the stored login is
@@ -747,7 +814,7 @@ class Auth {
             authBaseUrl: _authServiceUri,
             // The source retries with a new ID token itself; a retrying
             // client would send a used one again.
-            exchangeClient: nonRetryingHttpClient,
+            exchangeClient: _CredentialHttpClient(nonRetryingHttpClient),
           );
     _oidcSource = oidcSource;
     if (oidcSource != null) {
@@ -785,7 +852,7 @@ class Auth {
   /// its own service, and leaves the default service logged out, as it was.
   void _moveLoginForAnotherAuthService() {
     final defaultFile = File(
-      _credentialsFilePathFor(Uri.parse(defaultAuthServiceUrl)),
+      _credentialsFilePathFor(_defaultAuthServiceUri),
     );
     final tokenEndpoint = _readLogin(defaultFile)?.credentials.tokenEndpoint;
     if (tokenEndpoint == null ||
@@ -829,9 +896,8 @@ class Auth {
     if (!_isForAuthService(login.credentials)) {
       if (warn) {
         logger.warn(
-          'Your stored credentials in $credentialsFilePath are for '
-          '${login.credentials.tokenEndpoint!.host}, not '
-          '${_authServiceUri.host}. Run ${lightCyan.wrap('shorebird login')} '
+          'The credentials in $credentialsFilePath do not match the '
+          'configured auth origin. Run ${lightCyan.wrap('shorebird login')} '
           'to sign in to ${_authServiceUri.host}.',
         );
       }

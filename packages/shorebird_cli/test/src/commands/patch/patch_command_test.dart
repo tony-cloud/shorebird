@@ -80,15 +80,16 @@ class _ControlledReleaseArtifactManager extends ArtifactManager {
   int extractions = 0;
 
   @override
-  Future<File> downloadWithProgressUpdates(
-    Uri uri, {
-    required String message,
-    Duration throttleDuration = const Duration(milliseconds: 250),
+  Future<File> downloadPresignedArtifact(
+    String url, {
+    required int expectedSize,
+    String? message,
     String? outputPath,
   }) async {
     downloads++;
-    return File(outputPath!)
-      ..writeAsBytesSync(uri.path == corruptPath ? [9, 9, 9] : [1, 2, 3]);
+    return File(outputPath!)..writeAsBytesSync(
+      Uri.parse(url).path == corruptPath ? [9, 9, 9] : [1, 2, 3],
+    );
   }
 
   @override
@@ -430,6 +431,12 @@ void main() {
       ).thenAnswer((_) async => diffStatus);
 
       when(() => shorebirdEnv.getShorebirdYaml()).thenReturn(shorebirdYaml);
+      when(() => shorebirdEnv.hostedUri).thenReturn(
+        Uri.parse('https://updates.example.com'),
+      );
+      when(() => shorebirdEnv.authServiceUri).thenReturn(
+        Uri.parse('https://auth.example.com'),
+      );
       when(() => shorebirdEnv.flutterRevision).thenReturn(flutterRevision);
       when(
         () => shorebirdEnv.copyWith(
@@ -560,6 +567,30 @@ void main() {
     });
 
     group('createPatch', () {
+      for (final endpoint in ['API', 'authentication service']) {
+        test('refuses a plaintext $endpoint before patch work', () async {
+          final plaintext = Uri.parse('http://127.0.0.1:8080');
+          if (endpoint == 'API') {
+            when(() => shorebirdEnv.hostedUri).thenReturn(plaintext);
+          } else {
+            when(() => shorebirdEnv.authServiceUri).thenReturn(plaintext);
+          }
+          await expectLater(
+            runWithOverrides(() => command.createPatch(patcher)),
+            throwsA(
+              isA<PreconditionFailedExit>().having(
+                (e) => e.failure.message,
+                'message',
+                contains('The publication $endpoint needs an HTTPS URL'),
+              ),
+            ),
+          );
+          verifyZeroInteractions(cache);
+          verifyZeroInteractions(codePushClientWrapper);
+          verifyZeroInteractions(patcher);
+        });
+      }
+
       for (final corruptPath in ['/primary', '/supplement']) {
         test('rejects corrupt $corruptPath before patch work', () async {
           final manager = _ControlledReleaseArtifactManager(

@@ -686,17 +686,16 @@ This is only applicable when previewing Android releases.''',
       ),
     );
 
-    if (!aabFile.existsSync()) {
+    if (!aabFile.existsSync() || aabFile.lengthSync() == 0) {
       try {
-        aabFile.createSync(recursive: true);
-        await artifactManager.downloadWithProgressUpdates(
-          Uri.parse(releaseAabArtifact.url),
+        aabFile.parent.createSync(recursive: true);
+        await artifactManager.downloadPresignedArtifact(
+          releaseAabArtifact.url,
+          expectedSize: releaseAabArtifact.size,
           message: 'Downloading ${releaseAabArtifact.arch}',
           outputPath: aabFile.path,
         );
       } on Exception catch (error) {
-        // Remove the partial file so the next run does not treat it as cached.
-        if (aabFile.existsSync()) aabFile.deleteSync();
         reportDownloadFailure(releaseAabArtifact, error);
       }
     }
@@ -1201,8 +1200,9 @@ Skipping the ios-deploy fallback because it does not support iOS 17 or later.'''
     if (outputDirectory.existsSync()) return;
     try {
       outputDirectory.createSync(recursive: true);
-      final archiveFile = await artifactManager.downloadWithProgressUpdates(
-        Uri.parse(artifact.url),
+      final archiveFile = await artifactManager.downloadPresignedArtifact(
+        artifact.url,
+        expectedSize: artifact.size,
         message: 'Downloading ${artifact.arch}',
       );
       if (extract != null) {

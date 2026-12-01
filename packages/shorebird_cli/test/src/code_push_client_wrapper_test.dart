@@ -11,6 +11,7 @@ import 'package:platform/testing.dart';
 import 'package:scoped_deps/scoped_deps.dart';
 import 'package:shorebird_cli/src/abi.dart';
 import 'package:shorebird_cli/src/api_error_exit.dart';
+import 'package:shorebird_cli/src/artifact_manager.dart';
 import 'package:shorebird_cli/src/auth/auth.dart';
 import 'package:shorebird_cli/src/code_push_client_wrapper.dart';
 import 'package:shorebird_cli/src/config/shorebird_yaml.dart';
@@ -58,7 +59,7 @@ void main() {
       when(() => auth.client).thenReturn(httpClient);
       when(
         () => shorebirdEnv.hostedUri,
-      ).thenReturn(Uri.parse('http://example.com'));
+      ).thenReturn(Uri.parse('https://example.com'));
       when(() => logger.progress(any())).thenReturn(progress);
 
       when(
@@ -90,7 +91,7 @@ void main() {
 
       expect(
         instance.codePushClient.hostedUri,
-        Uri.parse('http://example.com'),
+        Uri.parse('https://example.com'),
       );
       verify(() => auth.client).called(1);
 
@@ -161,6 +162,7 @@ void main() {
     );
 
     late CodePushClient codePushClient;
+    late ArtifactManager artifactManager;
     late Ditto ditto;
     late ShorebirdLogger logger;
     late ShorebirdEnv shorebirdEnv;
@@ -178,6 +180,7 @@ void main() {
         body,
         values: {
           abiRef.overrideWith(() => processAbi),
+          artifactManagerRef.overrideWith(() => artifactManager),
           dittoRef.overrideWith(() => ditto),
           loggerRef.overrideWith(() => logger),
           platformRef.overrideWith(() => platform),
@@ -197,6 +200,7 @@ void main() {
 
     setUp(() {
       codePushClient = MockCodePushClient();
+      artifactManager = MockArtifactManager();
       ditto = MockDitto();
       logger = MockShorebirdLogger();
       platform = TestNativePlatform(
@@ -3738,6 +3742,82 @@ You can manage this release in the ${link(uri: uri, message: 'Shorebird Console'
         verifyNever(
           () => logger.info(any(that: contains('already exists, continuing'))),
         );
+      });
+
+      test('protocol 2 continues after verifying the stored upload', () async {
+        const url = 'https://storage.example/supplement?signature=secret';
+        late String attemptedPath;
+        late String attemptedHash;
+        late int attemptedSize;
+        when(() => shorebirdEnv.getShorebirdYaml()).thenReturn(
+          const ShorebirdYaml(appId: appId, selectionProtocol: 2),
+        );
+        when(
+          () => codePushClient.createReleaseArtifact(
+            artifactPath: any(named: 'artifactPath'),
+            appId: appId,
+            releaseId: releaseId,
+            arch: 'ios_supplement',
+            platform: ReleasePlatform.ios,
+            hash: any(named: 'hash'),
+            canSideload: false,
+            podfileLockHash: null,
+          ),
+        ).thenAnswer((invocation) async {
+          attemptedPath = invocation.namedArguments[#artifactPath] as String;
+          attemptedHash = invocation.namedArguments[#hash] as String;
+          attemptedSize = File(attemptedPath).lengthSync();
+          throw const CodePushConflictException(message: 'exists');
+        });
+        when(
+          () => codePushClient.getReleaseArtifacts(
+            appId: appId,
+            releaseId: releaseId,
+            platform: ReleasePlatform.ios,
+            arch: 'ios_supplement',
+          ),
+        ).thenAnswer(
+          (_) async => [
+            ReleaseArtifact(
+              id: 1,
+              releaseId: releaseId,
+              arch: 'ios_supplement',
+              platform: ReleasePlatform.ios,
+              hash: attemptedHash,
+              size: attemptedSize,
+              url: url,
+              canSideload: false,
+            ),
+          ],
+        );
+        when(
+          () => artifactManager.downloadPresignedArtifact(
+            url,
+            expectedSize: any(named: 'expectedSize'),
+            outputPath: any(named: 'outputPath'),
+          ),
+        ).thenAnswer(
+          (invocation) => File(attemptedPath).copy(
+            invocation.namedArguments[#outputPath] as String,
+          ),
+        );
+
+        await createSupplement();
+
+        final path =
+            verify(
+                  () => artifactManager.downloadPresignedArtifact(
+                    url,
+                    expectedSize: attemptedSize,
+                    outputPath: captureAny(named: 'outputPath'),
+                  ),
+                ).captured.single
+                as String;
+        expect(File(path).parent.existsSync(), isFalse);
+        verify(
+          () => logger.info(any(that: contains('already exists, continuing'))),
+        ).called(1);
+        verify(() => progress.complete()).called(1);
       });
 
       test('completes successfully when the artifact is created', () async {

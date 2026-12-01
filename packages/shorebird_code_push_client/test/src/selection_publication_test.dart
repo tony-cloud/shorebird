@@ -114,24 +114,26 @@ void main() {
       ..writeAsStringSync('encrypted envelope transport');
     const expiry = '2030-01-01T00:00:00.123456Z';
     final client = CodePushClient(
-      httpClient: MockClient((request) async {
-        if (request.url.path.endsWith('/artifacts')) {
-          expect(request.body, contains('name="offline_expires_at"'));
-          expect(request.body, contains(expiry));
-          return http.Response(
-            jsonEncode({
-              'id': 1,
-              'patch_id': 1,
-              'arch': 'aarch64',
-              'platform': 'macos',
-              'hash': '33' * 32,
-              'size': file.lengthSync(),
-              'url': 'https://upload.example/patch',
-            }),
-            200,
-          );
-        }
+      uploadHttpClient: MockClient((request) async {
+        expect(request.url, Uri.parse('https://upload.example/patch'));
         return http.Response('', 200);
+      }),
+      httpClient: MockClient((request) async {
+        expect(request.url.path, endsWith('/artifacts'));
+        expect(request.body, contains('name="offline_expires_at"'));
+        expect(request.body, contains(expiry));
+        return http.Response(
+          jsonEncode({
+            'id': 1,
+            'patch_id': 1,
+            'arch': 'aarch64',
+            'platform': 'macos',
+            'hash': '33' * 32,
+            'size': file.lengthSync(),
+            'url': 'https://upload.example/patch',
+          }),
+          200,
+        );
       }),
     );
     await client.createPatchArtifact(

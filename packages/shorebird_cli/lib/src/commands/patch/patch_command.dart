@@ -348,6 +348,7 @@ NOTE: this is ${styleBold.wrap('not')} recommended. Asset changes cannot be incl
   /// process with success once the patch has been checked.
   @visibleForTesting
   Future<PublishedPatch> createPatch(Patcher patcher) async {
+    assertHttpsPublicationEndpoints();
     await _assertCanPatch(patcher);
 
     await cache.updateAll();
@@ -776,9 +777,9 @@ Building with Flutter $flutterVersionString to determine the release version...
         : null;
 
     if (release.selectionProtocol == 2) {
-      void verifyStored(File file, ReleaseArtifact artifact) {
+      Future<void> verifyStored(File file, ReleaseArtifact artifact) async {
         if (file.lengthSync() != artifact.size ||
-            sha256.convert(file.readAsBytesSync()).toString() !=
+            (await sha256.bind(file.openRead()).first).toString() !=
                 artifact.hash) {
           throw const FormatException(
             'Downloaded original release hash/size mismatch',
@@ -786,9 +787,9 @@ Building with Flutter $flutterVersionString to determine the release version...
         }
       }
 
-      verifyStored(releaseArchive, releaseArtifact);
+      await verifyStored(releaseArchive, releaseArtifact);
       if (supplementArchive != null) {
-        verifyStored(supplementArchive, supplementalArtifact!);
+        await verifyStored(supplementArchive, supplementalArtifact!);
       }
     }
     if (release.selectionProtocol == 2 &&

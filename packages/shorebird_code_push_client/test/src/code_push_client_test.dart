@@ -46,6 +46,7 @@ void main() {
       httpClient = _MockHttpClient();
       codePushClient = CodePushClient(
         httpClient: httpClient,
+        uploadHttpClient: httpClient,
         customHeaders: customHeaders,
         // Disable backoff delays so retry paths run instantly under test.
         uploadRetryBaseDelay: Duration.zero,
@@ -80,6 +81,63 @@ void main() {
                 as http.BaseRequest;
         expect(sent, same(request));
         expect(sent.hasHeaders(expectedHeaders), isTrue);
+        expect(sent.followRedirects, isFalse);
+      });
+
+      test('refuses unconfigured origins before sending requests', () async {
+        final production = CodePushClient(
+          hostedUri: Uri.parse('https://api.example.com'),
+          httpClient: httpClient,
+          customHeaders: {'Authorization': 'Bearer api-secret'},
+        );
+        for (final target in [
+          'http://api.example.com/api/v1/apps',
+          'https://other.example.com/api/v1/apps',
+          'https://api.example.com:8080/api/v1/apps',
+        ]) {
+          await expectLater(
+            production.send(http.Request('GET', Uri.parse(target))),
+            throwsA(isA<CodePushException>()),
+          );
+        }
+        verifyNever(() => httpClient.send(any()));
+      });
+
+      test('refuses HTTP for non-loopback configured origins', () async {
+        final insecure = CodePushClient(
+          hostedUri: Uri.parse('http://api.example.com'),
+          httpClient: httpClient,
+        );
+        await expectLater(
+          insecure.getCurrentUser(),
+          throwsA(isA<CodePushException>()),
+        );
+        verifyNever(() => httpClient.send(any()));
+      });
+
+      test('refuses a redirect without echoing its target or body', () async {
+        const location = 'http://other.example/secret-url-token';
+        when(() => httpClient.send(any())).thenAnswer((_) async {
+          return http.StreamedResponse(
+            Stream.value(utf8.encode(location)),
+            HttpStatus.temporaryRedirect,
+            headers: {'location': location},
+          );
+        });
+        await expectLater(
+          codePushClient.send(http.Request('GET', v1('apps'))),
+          throwsA(
+            isA<CodePushException>().having(
+              (error) => error.toString(),
+              'message',
+              allOf(contains('refused a redirect'), isNot(contains(location))),
+            ),
+          ),
+        );
+        final request =
+            verify(() => httpClient.send(captureAny())).captured.single
+                as http.BaseRequest;
+        expect(request.followRedirects, isFalse);
       });
 
       test('returns error responses without throwing', () async {
@@ -669,6 +727,235 @@ void main() {
       const size = 5;
       const canSideload = true;
 
+      group('upload transport', () {
+        late CodePushClient production;
+        late http.Client storageClient;
+        late File fixture;
+
+        setUp(() {
+          final directory = Directory.systemTemp.createTempSync();
+          addTearDown(() => directory.deleteSync(recursive: true));
+          fixture = File(path.join(directory.path, 'release.txt'))
+            ..writeAsStringSync('hello');
+          storageClient = _MockHttpClient();
+          production = CodePushClient(
+            hostedUri: Uri.parse('https://api.example.com'),
+            httpClient: httpClient,
+            uploadHttpClient: storageClient,
+            uploadRetryBaseDelay: Duration.zero,
+            customHeaders: {
+              'Authorization': 'Bearer api-secret',
+              'X-Custom-Token': 'custom-secret',
+            },
+          );
+        });
+
+        void offerUpload(String url, {ArtifactUploadMethod? method}) {
+          final registration = CreateReleaseArtifactResponse(
+            id: 42,
+            releaseId: releaseId,
+            arch: arch,
+            platform: platform,
+            hash: hash,
+            size: size,
+            url: url,
+            uploadMethod: method,
+          );
+          when(() => httpClient.send(any())).thenAnswer(
+            (_) async => http.StreamedResponse(
+              Stream.value(utf8.encode(json.encode(registration))),
+              HttpStatus.ok,
+            ),
+          );
+        }
+
+        Future<void> upload() => production.createReleaseArtifact(
+          appId: appId,
+          artifactPath: fixture.path,
+          releaseId: releaseId,
+          arch: arch,
+          platform: platform,
+          hash: hash,
+          canSideload: canSideload,
+          podfileLockHash: null,
+        );
+
+        test(
+          'rejects unsafe upload URLs before sending artifact bytes',
+          () async {
+            for (final url in [
+              'http://storage.example.com/upload?token=upload-secret',
+              'http://localhost:8080/upload?token=upload-secret',
+              '//storage.example.com/upload?token=upload-secret',
+              'https://name:upload-secret@storage.example.com/upload',
+              'https://storage.example.com/upload#upload-secret',
+              r'https://storage.example.com\upload?token=upload-secret',
+              'https://storage.example.com/upload?token=%invalid-upload-secret',
+            ]) {
+              offerUpload(url);
+              await expectLater(
+                upload(),
+                throwsA(
+                  isA<CodePushUploadException>().having(
+                    (error) => error.toString(),
+                    'message',
+                    allOf(
+                      contains('insecure'),
+                      isNot(contains('upload-secret')),
+                    ),
+                  ),
+                ),
+              );
+            }
+            verifyNever(() => storageClient.send(any()));
+          },
+        );
+
+        test('keeps an upload grant in a malformed response private', () async {
+          const grant = 'https://storage.example/upload?token=upload-secret';
+          for (final body in [
+            '{"url":"$grant"',
+            jsonEncode({
+              'id': 42,
+              'release_id': releaseId,
+              'arch': arch,
+              'platform': platform.name,
+              'hash': hash,
+              'size': 'invalid-size',
+              'url': grant,
+            }),
+          ]) {
+            when(() => httpClient.send(any())).thenAnswer(
+              (_) async => http.StreamedResponse(
+                Stream.value(utf8.encode(body)),
+                HttpStatus.ok,
+              ),
+            );
+            await expectLater(
+              upload(),
+              throwsA(
+                isA<CodePushUploadException>().having(
+                  (error) => error.toString(),
+                  'message',
+                  allOf(
+                    contains('invalid artifact registration'),
+                    isNot(contains('upload-secret')),
+                  ),
+                ),
+              ),
+            );
+          }
+          verifyNever(() => storageClient.send(any()));
+        });
+
+        test(
+          'streams a fresh multipart body on each transient failure',
+          () async {
+            const grant =
+                'https://storage.example.com/upload?token=upload-secret';
+            offerUpload(grant);
+            final requests = <http.MultipartRequest>[];
+            when(() => storageClient.send(any())).thenAnswer((
+              invocation,
+            ) async {
+              final request =
+                  invocation.positionalArguments.single
+                      as http.MultipartRequest;
+              requests.add(request);
+              expect(request.url, Uri.parse(grant));
+              expect(request.followRedirects, isFalse);
+              expect(request.headers, isNot(contains('authorization')));
+              expect(
+                await request.finalize().bytesToString(),
+                contains('\r\n\r\nhello\r\n'),
+              );
+              if (requests.length == 1) {
+                return http.StreamedResponse(
+                  const Stream.empty(),
+                  HttpStatus.serviceUnavailable,
+                );
+              }
+              if (requests.length == 2) {
+                throw http.ClientException('connection reset', request.url);
+              }
+              return http.StreamedResponse(const Stream.empty(), HttpStatus.ok);
+            });
+
+            await upload();
+            expect(requests.toSet(), hasLength(3));
+          },
+        );
+
+        test('stops retrying a multipart upload after three retries', () async {
+          offerUpload('https://storage.example.com/upload?token=upload-secret');
+          when(() => storageClient.send(any())).thenAnswer(
+            (_) async => http.StreamedResponse(
+              const Stream.empty(),
+              HttpStatus.serviceUnavailable,
+            ),
+          );
+
+          await expectLater(
+            upload(),
+            throwsA(
+              isA<CodePushUploadException>().having(
+                (error) => error.statusCode,
+                'status code',
+                HttpStatus.serviceUnavailable,
+              ),
+            ),
+          );
+          verify(() => storageClient.send(any())).called(4);
+        });
+
+        for (final method in [null, ArtifactUploadMethod.resumable]) {
+          test(
+            'scopes headers and refuses a storage redirect ($method)',
+            () async {
+              const grant =
+                  'https://storage.example.com/upload?token=upload-secret';
+              offerUpload(grant, method: method);
+              when(() => storageClient.send(any())).thenAnswer(
+                (_) async => http.StreamedResponse(
+                  const Stream.empty(),
+                  method == null ? HttpStatus.temporaryRedirect : 308,
+                  headers: const {'location': 'http://target.example/upload'},
+                  reasonPhrase: grant,
+                ),
+              );
+
+              await expectLater(
+                upload(),
+                throwsA(
+                  isA<CodePushUploadException>().having(
+                    (error) => error.toString(),
+                    'message',
+                    allOf(
+                      contains('refused a redirect'),
+                      isNot(contains('upload-secret')),
+                    ),
+                  ),
+                ),
+              );
+              final registration =
+                  verify(() => httpClient.send(captureAny())).captured.single
+                      as http.BaseRequest;
+              expect(
+                registration.headers['authorization'],
+                'Bearer api-secret',
+              );
+              final storage =
+                  verify(() => storageClient.send(captureAny())).captured.single
+                      as http.BaseRequest;
+              expect(storage.url, Uri.parse(grant));
+              expect(storage.followRedirects, isFalse);
+              expect(storage.headers, isNot(contains('authorization')));
+              expect(storage.headers, isNot(contains('x-custom-token')));
+            },
+          );
+        }
+      });
+
       // Multipart form fields are always strings on the wire, so the
       // expected payloads are spelled out as Map<String, String>.
       // CreateReleaseArtifactRequest.toJson() returns JSON types (bool,
@@ -1176,6 +1463,7 @@ void main() {
 
           final puts = capturedPuts();
           expect(puts, hasLength(2));
+          expect(puts.map((put) => put.followRedirects), everyElement(isFalse));
           expect(puts[0].headers['content-range'], 'bytes 0-4/5');
           expect(puts[1].headers['content-range'], 'bytes 3-4/5');
         });
@@ -1241,6 +1529,42 @@ void main() {
             throwsA(isA<CodePushException>()),
           );
         });
+
+        test(
+          'retries status queries before resuming the failed chunk',
+          () async {
+            stubActions([
+              () async => resumableMeta(),
+              () async => throw http.ClientException('chunk connection reset'),
+              () async => throw http.ClientException('query connection reset'),
+              () async => http.StreamedResponse(
+                const Stream.empty(),
+                HttpStatus.serviceUnavailable,
+              ),
+              () async => http.StreamedResponse(
+                const Stream.empty(),
+                308,
+                headers: const {'range': 'bytes=0-1'},
+              ),
+              () async =>
+                  http.StreamedResponse(const Stream.empty(), HttpStatus.ok),
+            ]);
+
+            await upload(fiveByteFixture());
+            final puts = capturedPuts();
+            expect(
+              puts.map((put) => put.followRedirects),
+              everyElement(isFalse),
+            );
+            expect(puts.map((put) => put.headers['content-range']), [
+              'bytes 0-4/5',
+              'bytes */5',
+              'bytes */5',
+              'bytes */5',
+              'bytes 2-4/5',
+            ]);
+          },
+        );
 
         test('restarts from the beginning on a 308 with no range', () async {
           stubActions([
@@ -1308,16 +1632,28 @@ void main() {
               const Stream.empty(),
               HttpStatus.serviceUnavailable,
             ),
-            // The status query also fails, so we surface the error.
-            () async => http.StreamedResponse(
-              const Stream.empty(),
-              HttpStatus.serviceUnavailable,
-            ),
+            for (var attempt = 0; attempt < 4; attempt++)
+              () async => http.StreamedResponse(
+                const Stream.empty(),
+                HttpStatus.serviceUnavailable,
+              ),
           ]);
 
           await expectLater(
             upload(fiveByteFixture()),
-            throwsA(isA<CodePushException>()),
+            throwsA(
+              isA<CodePushUploadException>().having(
+                (error) => error.statusCode,
+                'status code',
+                HttpStatus.serviceUnavailable,
+              ),
+            ),
+          );
+          final probes = capturedPuts().skip(1);
+          expect(probes, hasLength(4));
+          expect(
+            probes.map((probe) => probe.headers['content-range']),
+            everyElement('bytes */5'),
           );
         });
 
@@ -2890,6 +3226,78 @@ void main() {
       const releaseId = 0;
       const arch = 'aarch64';
       const platform = ReleasePlatform.android;
+      const grant =
+          'https://storage.example.com/artifact?token=download-secret';
+
+      test(
+        'keeps a download grant in malformed artifact metadata private',
+        () async {
+          when(() => httpClient.send(any())).thenAnswer((_) async {
+            return http.StreamedResponse(
+              Stream.value(
+                utf8.encode(
+                  jsonEncode({
+                    'artifacts': [
+                      {'id': 'invalid-id', 'url': grant},
+                    ],
+                  }),
+                ),
+              ),
+              HttpStatus.ok,
+            );
+          });
+
+          await expectLater(
+            codePushClient.getReleaseArtifacts(
+              appId: appId,
+              releaseId: releaseId,
+            ),
+            throwsA(
+              isA<CodePushException>().having(
+                (error) => error.toString(),
+                'message',
+                allOf(
+                  contains('invalid release artifact metadata'),
+                  isNot(contains('download-secret')),
+                ),
+              ),
+            ),
+          );
+        },
+      );
+
+      for (final (label, contentType, extraBytes) in [
+        ('invalid content type', 'malformed $grant', const <int>[]),
+        ('invalid UTF-8', 'application/json; charset=utf-8', const [0xff]),
+      ]) {
+        test('redacts $label when decoding an artifact list', () async {
+          final bytes = [...utf8.encode('{"url":"$grant"}'), ...extraBytes];
+          when(() => httpClient.send(any())).thenAnswer(
+            (_) async => http.StreamedResponse(
+              Stream.value(bytes),
+              HttpStatus.ok,
+              headers: {'content-type': contentType},
+            ),
+          );
+
+          await expectLater(
+            codePushClient.getReleaseArtifacts(
+              appId: appId,
+              releaseId: releaseId,
+            ),
+            throwsA(
+              isA<CodePushException>().having(
+                (error) => error.toString(),
+                'message',
+                allOf(
+                  contains('invalid release artifact metadata'),
+                  isNot(contains('download-secret')),
+                ),
+              ),
+            ),
+          );
+        });
+      }
 
       test('makes the correct request', () async {
         codePushClient
@@ -2942,30 +3350,55 @@ void main() {
         );
       });
 
-      test('throws an exception if the http request fails', () async {
-        when(() => httpClient.send(any())).thenAnswer(
-          (_) async => http.StreamedResponse(
-            Stream.value(utf8.encode(json.encode(errorResponse.toJson()))),
-            HttpStatus.failedDependency,
-          ),
-        );
+      for (final (status, type, structured) in [
+        (HttpStatus.failedDependency, isA<CodePushException>(), false),
+        (HttpStatus.forbidden, isA<CodePushForbiddenException>(), true),
+        (HttpStatus.notFound, isA<CodePushNotFoundException>(), true),
+        (
+          HttpStatus.upgradeRequired,
+          isA<CodePushUpgradeRequiredException>(),
+          true,
+        ),
+      ]) {
+        test(
+          'keeps signed URLs private in an artifact list HTTP $status',
+          () async {
+            final body = structured
+                ? jsonEncode(
+                    const ErrorResponse(
+                      code: 'artifact_list_failed',
+                      message: 'Could not load $grant',
+                      details: grant,
+                    ),
+                  )
+                : 'Could not load $grant';
+            when(() => httpClient.send(any())).thenAnswer(
+              (_) async => http.StreamedResponse(
+                Stream.value(utf8.encode(body)),
+                status,
+              ),
+            );
 
-        expect(
-          codePushClient.getReleaseArtifacts(
-            appId: appId,
-            releaseId: releaseId,
-            arch: arch,
-            platform: platform,
-          ),
-          throwsA(
-            isA<CodePushException>().having(
-              (e) => e.message,
-              'message',
-              errorResponse.message,
-            ),
-          ),
+            await expectLater(
+              codePushClient.getReleaseArtifacts(
+                appId: appId,
+                releaseId: releaseId,
+              ),
+              throwsA(
+                type
+                    .having((error) => error.statusCode, 'status code', status)
+                    .having((error) => error.details, 'details', isNull)
+                    .having((error) => error.response, 'response', isNull)
+                    .having(
+                      (error) => error.toString(),
+                      'message',
+                      isNot(contains(grant)),
+                    ),
+              ),
+            );
+          },
         );
-      });
+      }
 
       test('completes when request succeeds', () async {
         final expected = [

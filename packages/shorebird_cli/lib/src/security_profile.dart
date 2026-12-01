@@ -5,7 +5,9 @@ import 'package:crypto/crypto.dart';
 import 'package:path/path.dart' as p;
 import 'package:scoped_deps/scoped_deps.dart';
 import 'package:shorebird_cli/src/config/shorebird_yaml.dart';
+import 'package:shorebird_cli/src/logging/logging.dart';
 import 'package:shorebird_cli/src/shorebird_env.dart';
+import 'package:shorebird_cli/src/shorebird_validator.dart';
 import 'package:yaml/yaml.dart';
 
 /// The security profiles (docs/HARDENING_CONTRACTS.md §2 and §11).
@@ -13,10 +15,10 @@ import 'package:yaml/yaml.dart';
 /// A profile is chosen once, at native-release time, and every patch of that
 /// release inherits it.
 enum SecurityProfile {
-  /// Today's behavior, unchanged. The default.
+  /// Historical profile used by development and existing release records.
   legacy('legacy'),
 
-  /// Opt-in: signed patches, strict verification, required response
+  /// Production default: signed patches, strict verification, required response
   /// verification and an HTTPS update origin, enforced by a toolchain that was
   /// built hardened.
   hardened('hardened'),
@@ -47,6 +49,10 @@ enum SecurityProfile {
 
 /// The environment variable that tells `flutter build` the release's profile.
 const securityProfileEnvironmentVariable = 'SHOREBIRD_SECURITY_PROFILE';
+
+/// Allows development-only trust inputs in direct Flutter builds.
+const securityDevelopmentExceptionsEnvironmentVariable =
+    'SHOREBIRD_SECURITY_DEVELOPMENT_EXCEPTIONS';
 
 /// The environment variable that tells `flutter build` the toolchain ID.
 const toolchainIdEnvironmentVariable = 'SHOREBIRD_TOOLCHAIN_ID';
@@ -606,6 +612,54 @@ const hardenedLegacyMirrorRefusal =
     'them through an unverified proxy instead. Unset those; use '
     'FLUTTER_STORAGE_BASE_URL for an official mirror and '
     'SHOREBIRD_ARTIFACT_BASE_URL for the custom artifact store.';
+
+/// Requires the effective API and authentication base URLs to use HTTPS
+/// before a release or patch accesses credentials or calls either service.
+void assertHttpsPublicationEndpoints() {
+  Never refuse(String message, {required String hint}) {
+    final failure = ValidationFailedException(message: message, hint: hint);
+    logger
+      ..err(message)
+      ..info(hint);
+    throw PreconditionFailedExit(failure);
+  }
+
+  bool isHttps(Uri? uri) =>
+      uri != null &&
+      uri.isScheme('https') &&
+      uri.hasAuthority &&
+      uri.host.isNotEmpty &&
+      !uri.authority.contains('@') &&
+      !uri.hasQuery &&
+      !uri.hasFragment &&
+      uri.port > 0 &&
+      uri.port <= 65535;
+
+  if (!isHttps(shorebirdEnv.hostedUri)) {
+    refuse(
+      'The publication API needs an HTTPS URL with a valid host and port. '
+      'Remove user info, query parameters and fragments.',
+      hint:
+          'Check SHOREBIRD_HOSTED_URL, the --dev server and base_url in '
+          'shorebird.yaml.',
+    );
+  }
+  Uri? authUri;
+  try {
+    authUri = shorebirdEnv.authServiceUri;
+  } on FormatException {
+    // The auth service override may not be a valid URI.
+  }
+  if (!isHttps(authUri)) {
+    refuse(
+      'The publication authentication service needs an HTTPS URL with a '
+      'valid host and port. Remove user info, query parameters and fragments.',
+      hint:
+          'Set AUTH_SERVICE_URL to the HTTPS authentication service '
+          'used by your publication API.',
+    );
+  }
+}
 
 /// The problems that keep [yaml] from configuring a hardened release, as
 /// complete sentences. Empty when [yaml] meets the hardened floor.

@@ -30,6 +30,7 @@ void main() {
     late Cache cache;
     late Directory cacheArtifactDirectory;
     late http.Client httpClient;
+    late http.Client storageClient;
     late Directory projectRoot;
     late PatchExecutable patchExecutable;
     late ShorebirdLogger logger;
@@ -59,6 +60,7 @@ void main() {
       cacheArtifactDirectory = Directory.systemTemp.createTempSync();
       cache = MockCache();
       httpClient = MockHttpClient();
+      storageClient = MockHttpClient();
       logger = MockShorebirdLogger();
       projectRoot = Directory.systemTemp.createTempSync();
       shorebirdProcess = MockShorebirdProcess();
@@ -77,7 +79,9 @@ void main() {
         () => shorebirdEnv.getShorebirdProjectRoot(),
       ).thenReturn(projectRoot);
 
-      artifactManager = ArtifactManager();
+      artifactManager = ArtifactManager(
+        createPresignedArtifactClient: () => storageClient,
+      );
 
       patchExecutable = MockPatchExecutable();
       when(
@@ -428,6 +432,344 @@ void main() {
       });
     });
 
+    group('downloadPresignedArtifact', () {
+      const url =
+          'https://storage.example:8443/object?signature=secret%2Fvalue';
+      const maxArtifactSize = 2 << 30;
+      const sizeMismatch =
+          'Artifact download size differs from the release record.';
+      late Directory downloadDirectory;
+      late File output;
+      late Progress progress;
+
+      setUp(() {
+        downloadDirectory = createSystemTemp();
+        output = File(p.join(downloadDirectory.path, 'output'));
+        progress = MockProgress();
+        when(() => logger.progress(any())).thenReturn(progress);
+      });
+
+      Future<File> download(String url, {int expectedSize = 3}) =>
+          runWithOverrides(
+            () => artifactManager.downloadPresignedArtifact(
+              url,
+              expectedSize: expectedSize,
+              outputPath: output.path,
+              message: 'Downloading',
+            ),
+          );
+
+      for (final invalid in {
+        'relative': '//storage.example/object?signature=secret',
+        'cleartext': 'http://storage.example/object?signature=secret',
+        'file URL': 'file:///artifact?signature=secret',
+        'no host': 'https:///object?signature=secret',
+        'user info': 'https://user@storage.example/object?signature=secret',
+        'empty user info': 'https://@storage.example/object?signature=secret',
+        'empty port': 'https://storage.example:/object?signature=secret',
+        'zero port': 'https://storage.example:0/object?signature=secret',
+        'large port': 'https://storage.example:65536/object?signature=secret',
+        'malformed port': 'https://storage.example:bad/object?signature=secret',
+        'malformed host': 'https://[abc]/object?signature=secret',
+        'fragment': 'https://storage.example/object?signature=secret#',
+        'whitespace': 'https://storage.example/object?signature=secret ',
+        'invalid escape': 'https://storage.example/object?signature=secret%ZZ',
+        'backslash': r'https://storage.example\object?signature=secret',
+      }.entries) {
+        test('refuses ${invalid.key} before sending a request', () async {
+          await expectLater(
+            download(invalid.value),
+            throwsA(
+              isA<FormatException>()
+                  .having((error) => error.source, 'source', isNull)
+                  .having(
+                    (error) => error.toString(),
+                    'text',
+                    isNot(contains('secret')),
+                  ),
+            ),
+          );
+          verifyNever(() => storageClient.send(any()));
+          verifyNever(() => httpClient.send(any()));
+          verify(
+            () => progress.fail(any(that: isNot(contains('secret')))),
+          ).called(1);
+          expect(output.existsSync(), isFalse);
+        });
+      }
+
+      test('rejects out-of-range artifact sizes before sending', () async {
+        for (final size in [-1, 0, maxArtifactSize + 1]) {
+          await expectLater(
+            download(url, expectedSize: size),
+            throwsA(isA<FormatException>()),
+          );
+        }
+        verifyNever(() => storageClient.send(any()));
+        expect(downloadDirectory.listSync(), isEmpty);
+      });
+
+      test('allows metadata at the server size limit', () async {
+        when(() => storageClient.send(any())).thenAnswer(
+          (_) async => http.StreamedResponse(
+            const Stream.empty(),
+            HttpStatus.notFound,
+          ),
+        );
+        await expectLater(
+          download(url, expectedSize: maxArtifactSize),
+          throwsA(
+            isA<Exception>().having(
+              (error) => error.toString(),
+              'message',
+              'Artifact download failed (HTTP 404).',
+            ),
+          ),
+        );
+        verify(() => storageClient.send(any())).called(1);
+        expect(downloadDirectory.listSync(), isEmpty);
+      });
+
+      final throwsSizeMismatch = throwsA(
+        isA<Exception>().having(
+          (error) => error.toString(),
+          'message',
+          sizeMismatch,
+        ),
+      );
+
+      test(
+        'cancels a mismatched Content-Length before staging a file',
+        () async {
+          List<FileSystemEntity>? stagedAtCancellation;
+          final body = StreamController<List<int>>(
+            onCancel: () {
+              stagedAtCancellation = downloadDirectory.listSync();
+            },
+          );
+          addTearDown(body.close);
+          when(() => storageClient.send(any())).thenAnswer(
+            (_) async => http.StreamedResponse(
+              body.stream,
+              HttpStatus.ok,
+              contentLength: 4,
+            ),
+          );
+
+          await expectLater(download(url), throwsSizeMismatch);
+          expect(stagedAtCancellation, isEmpty);
+          expect(downloadDirectory.listSync(), isEmpty);
+        },
+      );
+
+      test('cancels a chunked response on the first oversized chunk', () async {
+        var cancelled = false;
+        final body =
+            StreamController<List<int>>(
+                onCancel: () {
+                  cancelled = true;
+                },
+              )
+              ..add([1, 2])
+              ..add([3, 4]);
+        addTearDown(body.close);
+        when(() => storageClient.send(any())).thenAnswer(
+          (_) async => http.StreamedResponse(body.stream, HttpStatus.ok),
+        );
+
+        await expectLater(download(url), throwsSizeMismatch);
+        expect(cancelled, isTrue);
+        expect(downloadDirectory.listSync(), isEmpty);
+      });
+
+      test('rejects a short body without leaving a file', () async {
+        when(() => storageClient.send(any())).thenAnswer(
+          (_) async =>
+              http.StreamedResponse(Stream.value([1, 2]), HttpStatus.ok),
+        );
+
+        await expectLater(download(url), throwsSizeMismatch);
+        expect(downloadDirectory.listSync(), isEmpty);
+      });
+
+      test('writes bytes using only the anonymous storage client', () async {
+        when(() => storageClient.send(any())).thenAnswer(
+          (_) async => http.StreamedResponse(
+            Stream.fromIterable([
+              [1, 2],
+              [3],
+            ]),
+            HttpStatus.ok,
+            contentLength: 3,
+          ),
+        );
+
+        final downloaded = await download(url);
+        expect(downloaded.path, output.path);
+        expect(downloaded.readAsBytesSync(), [1, 2, 3]);
+        final request =
+            verify(
+                  () => storageClient.send(captureAny()),
+                ).captured.single
+                as http.BaseRequest;
+        expect(request.method, 'GET');
+        expect(request.url.toString(), url);
+        expect(request.followRedirects, isFalse);
+        expect(request.headers, {HttpHeaders.acceptEncodingHeader: 'identity'});
+        verify(() => storageClient.close()).called(1);
+        verifyNever(() => httpClient.send(any()));
+        verifyNever(() => logger.detail(any()));
+        verify(() => progress.complete('Downloading (100%)')).called(1);
+      });
+
+      test(
+        'refuses redirects without logging the URL or response text',
+        () async {
+          var cancelled = false;
+          final body = StreamController<List<int>>(
+            onCancel: () {
+              cancelled = true;
+            },
+          );
+          addTearDown(body.close);
+          when(() => storageClient.send(any())).thenAnswer(
+            (_) async => http.StreamedResponse(
+              body.stream,
+              HttpStatus.found,
+              headers: {
+                HttpHeaders.locationHeader: 'https://other.example/secret',
+              },
+              reasonPhrase: 'response secret',
+              isRedirect: true,
+            ),
+          );
+
+          await expectLater(
+            download(url),
+            throwsA(
+              isA<Exception>().having(
+                (error) => error.toString(),
+                'text',
+                'Artifact download failed (HTTP 302).',
+              ),
+            ),
+          );
+          final request =
+              verify(
+                    () => storageClient.send(captureAny()),
+                  ).captured.single
+                  as http.BaseRequest;
+          expect(request.followRedirects, isFalse);
+          expect(cancelled, isTrue);
+          expect(output.existsSync(), isFalse);
+          verifyNever(() => logger.detail(any()));
+          verify(
+            () => progress.fail(
+              'Downloading failed: Artifact download failed (HTTP 302).',
+            ),
+          ).called(1);
+        },
+      );
+
+      test('retries a server error against the original URL', () async {
+        var requests = 0;
+        when(() => storageClient.send(any())).thenAnswer((_) async {
+          if (requests++ == 0) {
+            return http.StreamedResponse(
+              const Stream.empty(),
+              HttpStatus.serviceUnavailable,
+            );
+          }
+          return http.StreamedResponse(Stream.value([1, 2, 3]), HttpStatus.ok);
+        });
+
+        expect((await download(url)).readAsBytesSync(), [1, 2, 3]);
+        final captured = verify(
+          () => storageClient.send(captureAny()),
+        ).captured;
+        expect(captured, hasLength(2));
+        for (final request in captured.cast<http.BaseRequest>()) {
+          expect(request.url.toString(), url);
+          expect(request.followRedirects, isFalse);
+        }
+        verify(() => storageClient.close()).called(1);
+      });
+
+      test('discards a partial download and sanitizes stream errors', () async {
+        output.writeAsBytesSync([9]);
+        when(() => storageClient.send(any())).thenAnswer(
+          (_) async => http.StreamedResponse(
+            Stream<List<int>>.multi((controller) {
+              controller
+                ..add([1, 2])
+                ..addError(
+                  http.ClientException('private response', Uri.parse(url)),
+                );
+              unawaited(controller.close());
+            }),
+            HttpStatus.ok,
+          ),
+        );
+
+        await expectLater(
+          download(url),
+          throwsA(
+            isA<Exception>().having(
+              (error) => error.toString(),
+              'text',
+              'Artifact download failed.',
+            ),
+          ),
+        );
+        expect(output.readAsBytesSync(), [9]);
+        expect(downloadDirectory.listSync().map((file) => file.path), [
+          output.path,
+        ]);
+        verify(
+          () => progress.fail('Downloading failed: Artifact download failed.'),
+        ).called(1);
+      });
+
+      test('aborts a stalled response and cleans up its output', () async {
+        artifactManager = ArtifactManager(
+          createPresignedArtifactClient: () => storageClient,
+          presignedArtifactTimeout: const Duration(milliseconds: 100),
+        );
+        var cancelled = false;
+        final body = StreamController<List<int>>(
+          onCancel: () {
+            cancelled = true;
+          },
+        );
+        when(() => storageClient.send(any())).thenAnswer((invocation) async {
+          final request =
+              invocation.positionalArguments.single as http.Abortable;
+          body.add([1, 2]);
+          unawaited(
+            request.abortTrigger!.then((_) {
+              body.addError(http.RequestAbortedException(Uri.parse(url)));
+              return body.close();
+            }),
+          );
+          return http.StreamedResponse(body.stream, HttpStatus.ok);
+        });
+
+        await expectLater(
+          download(url),
+          throwsA(
+            isA<Exception>().having(
+              (error) => error.toString(),
+              'text',
+              'Artifact download timed out.',
+            ),
+          ),
+        );
+        expect(cancelled, isTrue);
+        expect(downloadDirectory.listSync(), isEmpty);
+        verify(() => storageClient.close()).called(1);
+      });
+    });
+
     group('downloadReleaseArtifact', () {
       const content = [1, 2, 3];
       final contentHash = sha256.convert(content).toString();
@@ -435,16 +777,17 @@ void main() {
       late Progress progress;
       late int requests;
 
-      ReleaseArtifact artifactWithHash(String hash) => ReleaseArtifact(
-        id: 7,
-        releaseId: 1,
-        arch: 'aarch64',
-        platform: ReleasePlatform.android,
-        hash: hash,
-        size: content.length,
-        url: 'https://example.com/artifact',
-        canSideload: true,
-      );
+      ReleaseArtifact artifactWithHash(String hash, {int? size}) =>
+          ReleaseArtifact(
+            id: 7,
+            releaseId: 1,
+            arch: 'aarch64',
+            platform: ReleasePlatform.android,
+            hash: hash,
+            size: size ?? content.length,
+            url: 'https://example.com/artifact',
+            canSideload: true,
+          );
 
       Directory releaseArtifactsDirectory() =>
           runWithOverrides(() => Cache.shorebirdReleaseArtifactsDirectory);
@@ -462,7 +805,7 @@ void main() {
         progress = MockProgress();
         when(() => logger.progress(any())).thenReturn(progress);
         requests = 0;
-        when(() => httpClient.send(any())).thenAnswer((_) async {
+        when(() => storageClient.send(any())).thenAnswer((_) async {
           requests++;
           return http.StreamedResponse(
             Stream.value(content),
@@ -532,7 +875,7 @@ void main() {
             );
 
             verifyNever(() => shorebirdEnv.shorebirdRoot);
-            verifyNever(() => httpClient.send(any()));
+            verifyNever(() => storageClient.send(any()));
             verifyNever(() => logger.progress(any()));
             verify(
               () => logger.err(
@@ -555,6 +898,25 @@ void main() {
         expect(requests, equals(2));
         expect(second.readAsBytesSync(), equals(content));
       });
+
+      test(
+        'reports an invalid artifact size before cache or network I/O',
+        () async {
+          await expectLater(
+            download(artifactWithHash(contentHash, size: 0)),
+            throwsA(isA<FormatException>()),
+          );
+
+          verify(
+            () => logger.err(
+              'The server returned an invalid release artifact size. '
+              'Expected between 1 byte and 2 GiB.',
+            ),
+          ).called(1);
+          verifyNever(() => shorebirdEnv.shorebirdRoot);
+          verifyNever(() => storageClient.send(any()));
+        },
+      );
 
       test(
         'rejects mismatching bytes, deletes them, and retries next time',
@@ -594,15 +956,18 @@ void main() {
           final artifact = artifactWithHash(contentHash);
           final cached = await download(artifact);
           cached.writeAsBytesSync([9]);
-          when(() => httpClient.send(any())).thenAnswer((_) async {
+          when(() => storageClient.send(any())).thenAnswer((_) async {
             requests++;
-            return http.StreamedResponse(Stream.value([9]), HttpStatus.ok);
+            return http.StreamedResponse(
+              Stream.value([9, 9, 9]),
+              HttpStatus.ok,
+            );
           });
 
           await expectLater(download(artifact), throwsA(isA<Exception>()));
           expect(releaseArtifactsDirectory().listSync(), isEmpty);
 
-          when(() => httpClient.send(any())).thenAnswer((_) async {
+          when(() => storageClient.send(any())).thenAnswer((_) async {
             requests++;
             return http.StreamedResponse(Stream.value(content), HttpStatus.ok);
           });
@@ -632,7 +997,7 @@ void main() {
       });
 
       test('deletes a failed download', () async {
-        when(() => httpClient.send(any())).thenAnswer(
+        when(() => storageClient.send(any())).thenAnswer(
           (_) async => http.StreamedResponse(
             Stream<List<int>>.error(Exception('connection reset')),
             HttpStatus.ok,
@@ -649,7 +1014,7 @@ void main() {
       test(
         'deletes a partially written download on failure and can retry',
         () async {
-          when(() => httpClient.send(any())).thenAnswer(
+          when(() => storageClient.send(any())).thenAnswer(
             (_) async => http.StreamedResponse(
               Stream<List<int>>.multi((controller) {
                 controller
@@ -667,7 +1032,7 @@ void main() {
           );
           expect(releaseArtifactsDirectory().listSync(), isEmpty);
 
-          when(() => httpClient.send(any())).thenAnswer(
+          when(() => storageClient.send(any())).thenAnswer(
             (_) async =>
                 http.StreamedResponse(Stream.value(content), HttpStatus.ok),
           );
@@ -701,7 +1066,7 @@ void main() {
           );
 
           expect(releaseArtifactsDirectory().listSync(), isEmpty);
-          verifyNever(() => httpClient.send(any()));
+          verifyNever(() => storageClient.send(any()));
         },
       );
     });
@@ -1705,10 +2070,10 @@ class _DownloadCallbackArtifactManager extends ArtifactManager {
   final Future<File> Function(String outputPath) download;
 
   @override
-  Future<File> downloadWithProgressUpdates(
-    Uri uri, {
-    required String message,
-    Duration throttleDuration = const Duration(milliseconds: 250),
+  Future<File> downloadPresignedArtifact(
+    String url, {
+    required int expectedSize,
+    String? message,
     String? outputPath,
   }) => download(outputPath!);
 }

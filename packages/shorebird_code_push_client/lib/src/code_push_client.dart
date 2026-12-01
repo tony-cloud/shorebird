@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
@@ -115,16 +116,31 @@ class CodePushUploadException extends CodePushException {
 /// are consistent.
 /// For example, all requests include the standard `x-version` header.
 class _CodePushHttpClient extends http.BaseClient {
-  _CodePushHttpClient(this._client, this._headers);
+  _CodePushHttpClient(this._client, this._hostedUri, this._headers);
 
   final http.Client _client;
+  final Uri _hostedUri;
 
   final Map<String, String> _headers;
 
   @override
-  Future<http.StreamedResponse> send(http.BaseRequest request) {
+  Future<http.StreamedResponse> send(http.BaseRequest request) async {
+    if (!_isEndpoint(request.url) || !_sameOrigin(request.url, _hostedUri)) {
+      throw const CodePushException(
+        message: 'CodePush requests require the configured HTTPS origin.',
+      );
+    }
+    request.followRedirects = false;
     request.headers.addAll(_headers);
-    return _client.send(request);
+    final response = await _client.send(request);
+    if (_isRedirect(response)) {
+      await response.stream.listen(null).cancel();
+      throw CodePushException(
+        message: 'CodePush refused a redirect (HTTP ${response.statusCode}).',
+        statusCode: response.statusCode,
+      );
+    }
+    return response;
   }
 
   @override
@@ -134,21 +150,48 @@ class _CodePushHttpClient extends http.BaseClient {
   }
 }
 
+bool _isEndpoint(Uri uri) =>
+    uri.hasAuthority &&
+    uri.host.isNotEmpty &&
+    !uri.authority.contains('@') &&
+    !uri.hasFragment &&
+    uri.port > 0 &&
+    uri.port <= 65535 &&
+    (uri.scheme == 'https' ||
+        (uri.scheme == 'http' &&
+            const {'localhost', '127.0.0.1', '::1'}.contains(uri.host)));
+
+bool _sameOrigin(Uri a, Uri b) =>
+    a.scheme == b.scheme && a.host == b.host && a.port == b.port;
+
+bool _isRedirect(http.BaseResponse response) =>
+    response.statusCode >= 300 &&
+    response.statusCode < 400 &&
+    (response.statusCode != HttpStatus.notModified ||
+        response.headers.containsKey('location'));
+
 /// {@template code_push_client}
 /// Dart client for the Shorebird CodePush API.
 /// {@endtemplate}
 class CodePushClient {
   /// {@macro code_push_client}
+  ///
+  /// A test can supply [uploadHttpClient] to observe storage requests. The
+  /// storage client must keep upload URLs private because they carry their own
+  /// credentials.
   CodePushClient({
     http.Client? httpClient,
+    @visibleForTesting http.Client? uploadHttpClient,
     Uri? hostedUri,
     Map<String, String>? customHeaders,
     @visibleForTesting
     Duration uploadRetryBaseDelay = const Duration(seconds: 1),
-  }) : _httpClient = _CodePushHttpClient(httpClient ?? http.Client(), {
-         ...standardHeaders,
-         ...?customHeaders,
-       }),
+  }) : _httpClient = _CodePushHttpClient(
+         httpClient ?? http.Client(),
+         hostedUri ?? defaultHostedUri,
+         {...standardHeaders, ...?customHeaders},
+       ),
+       _uploadHttpClient = uploadHttpClient,
        _uploadRetryBaseDelay = uploadRetryBaseDelay,
        hostedUri = hostedUri ?? defaultHostedUri;
 
@@ -183,7 +226,11 @@ class CodePushClient {
   /// single resumable session before the upload is abandoned.
   static const _maxUploadFailures = 5;
 
+  /// The retry budget for multipart uploads and resumable offset queries.
+  static const _maxStorageRequestRetries = 3;
+
   final http.Client _httpClient;
+  final http.Client? _uploadHttpClient;
 
   /// The base delay for exponential backoff between resumable upload retries.
   /// Doubles with each consecutive failure.
@@ -197,8 +244,8 @@ class CodePushClient {
   /// The base URI of every API route: [hostedUri] followed by `/api/v1`.
   Uri get apiBaseUri => Uri.parse('$hostedUri/api/v1');
 
-  /// Sends [request] as-is, with the headers and authentication every other
-  /// method on this client uses, and returns the response unchecked.
+  /// Sends [request] to the configured API origin with the usual headers and
+  /// authentication. Redirects are refused and other responses are unchecked.
   ///
   /// For callers that build their own requests, such as `shorebird api`.
   Future<http.StreamedResponse> send(http.BaseRequest request) =>
@@ -291,12 +338,12 @@ class CodePushClient {
       'POST',
       Uri.parse('$_v1/apps/$appId/patches/$patchId/artifacts'),
     );
-    final file = await http.MultipartFile.fromPath('file', artifactPath);
+    final size = await File(artifactPath).length();
     request.fields.addAll({
       'arch': arch,
       'platform': platform.name,
       'hash': hash,
-      'size': '${file.length}',
+      'size': '$size',
       'hash_signature': ?hashSignature,
       'podfile_lock_hash': ?podfileLockHash,
       'offline_expires_at': ?offlineExpiresAt,
@@ -308,13 +355,14 @@ class CodePushClient {
       throw _parseErrorResponse(response.statusCode, body);
     }
 
-    final decoded = CreatePatchArtifactResponse.fromJson(
-      json.decode(body) as Map<String, dynamic>,
+    final decoded = _decodeArtifactResponse(
+      () => body,
+      CreatePatchArtifactResponse.fromJson,
+      invalidResponse: _invalidArtifactRegistration,
     );
 
     await _uploadArtifact(
       artifactPath: artifactPath,
-      multipartFile: file,
       url: decoded.url,
       uploadMethod: decoded.uploadMethod,
     );
@@ -336,7 +384,7 @@ class CodePushClient {
       'POST',
       Uri.parse('$_v1/apps/$appId/releases/$releaseId/artifacts'),
     );
-    final file = await http.MultipartFile.fromPath('file', artifactPath);
+    final size = await File(artifactPath).length();
 
     // `toJson` returns proper JSON types; multipart fields are always
     // strings on the wire. Drop null-valued keys so absent-optional
@@ -348,7 +396,7 @@ class CodePushClient {
         arch: arch,
         platform: platform,
         hash: hash,
-        size: file.length,
+        size: size,
         canSideload: canSideload,
         filename: p.basename(artifactPath),
         podfileLockHash: podfileLockHash,
@@ -368,42 +416,114 @@ class CodePushClient {
       throw _parseErrorResponse(response.statusCode, body);
     }
 
-    final decoded = CreateReleaseArtifactResponse.fromJson(
-      json.decode(body) as Map<String, dynamic>,
+    final decoded = _decodeArtifactResponse(
+      () => body,
+      CreateReleaseArtifactResponse.fromJson,
+      invalidResponse: _invalidArtifactRegistration,
     );
 
     await _uploadArtifact(
       artifactPath: artifactPath,
-      multipartFile: file,
       url: decoded.url,
       uploadMethod: decoded.uploadMethod,
     );
   }
 
+  static const _invalidArtifactRegistration = CodePushUploadException(
+    message: 'The server returned an invalid artifact registration.',
+  );
+
+  T _decodeArtifactResponse<T>(
+    String Function() readBody,
+    T Function(Map<String, dynamic>) fromJson, {
+    required CodePushException invalidResponse,
+  }) {
+    try {
+      final decoded = jsonDecode(readBody());
+      if (decoded is Map<String, dynamic>) return fromJson(decoded);
+    } on FormatException {
+      // Decoding errors can include the response and its artifact grant.
+    }
+    throw invalidResponse;
+  }
+
+  static final _invalidUploadUrlCharacters = RegExp(
+    r'[\x00-\x20\x7f\\]|%(?![0-9a-fA-F]{2})',
+  );
+
   /// Uploads an artifact's bytes to storage using the method the server
   /// selected in the create response.
   Future<void> _uploadArtifact({
     required String artifactPath,
-    required http.MultipartFile multipartFile,
     required String url,
     required ArtifactUploadMethod? uploadMethod,
   }) async {
-    if (uploadMethod == ArtifactUploadMethod.resumable) {
-      await _resumableUpload(
-        sessionUri: Uri.parse(url),
-        artifactPath: artifactPath,
+    final uri = Uri.tryParse(url);
+    if (_invalidUploadUrlCharacters.hasMatch(url) ||
+        uri == null ||
+        !_isEndpoint(uri) ||
+        (uri.scheme != 'https' && !_sameOrigin(uri, hostedUri))) {
+      throw const CodePushUploadException(
+        message:
+            'The server returned an invalid or insecure artifact upload URL.',
       );
-      return;
     }
 
-    // Legacy single multipart POST. Remove once the server no longer returns
-    // ArtifactUploadMethod.multipart (i.e. all supported clients are new
-    // enough to receive a resumable session).
-    final uploadRequest = http.MultipartRequest('POST', Uri.parse(url))
-      ..files.add(multipartFile);
-    final uploadResponse = await _httpClient.send(uploadRequest);
-    if (!uploadResponse.isSuccess) {
-      throw _uploadFailed(uploadResponse);
+    final client = _uploadHttpClient ?? http.Client();
+    try {
+      if (uploadMethod == ArtifactUploadMethod.resumable) {
+        await _resumableUpload(
+          client,
+          sessionUri: uri,
+          artifactPath: artifactPath,
+        );
+        return;
+      }
+
+      final response = await _sendStorageRequestWithRetry(client, () async {
+        final file = await http.MultipartFile.fromPath('file', artifactPath);
+        return http.MultipartRequest('POST', uri)..files.add(file);
+      });
+      await response.stream.drain<void>();
+      if (!response.isSuccess) throw _uploadFailed(response);
+    } on CodePushUploadException {
+      rethrow;
+    } on Exception {
+      // Transport exceptions can include the presigned URL.
+      throw const CodePushUploadException(
+        message: 'Failed to upload artifact.',
+      );
+    } finally {
+      if (_uploadHttpClient == null) client.close();
+    }
+  }
+
+  /// Rebuilds storage requests on retry so each multipart attempt can stream
+  /// from disk independently. Resumable chunks recover using the offset query.
+  Future<http.StreamedResponse> _sendStorageRequestWithRetry(
+    http.Client client,
+    FutureOr<http.BaseRequest> Function() createRequest,
+  ) async {
+    for (var attempt = 0; ; attempt++) {
+      final request = await createRequest();
+      request.followRedirects = false;
+      final canRetry = attempt < _maxStorageRequestRetries;
+      try {
+        final response = await client.send(request);
+        if (!canRetry || response.statusCode < HttpStatus.internalServerError) {
+          return response;
+        }
+        await response.stream.listen(null).cancel();
+      } on Exception catch (error) {
+        if (!canRetry ||
+            (error is! http.ClientException &&
+                error is! SocketException &&
+                error is! HttpException &&
+                error is! TlsException)) {
+          rethrow;
+        }
+      }
+      await _backoff(attempt + 1);
     }
   }
 
@@ -411,7 +531,8 @@ class CodePushClient {
   /// PUTing the bytes in fixed-size chunks with a `Content-Range` header,
   /// resuming from the last byte GCS acknowledged if a chunk fails. The
   /// session was initiated (and size-bound) server-side.
-  Future<void> _resumableUpload({
+  Future<void> _resumableUpload(
+    http.Client client, {
     required Uri sessionUri,
     required String artifactPath,
   }) async {
@@ -431,8 +552,9 @@ class CodePushClient {
 
         final http.StreamedResponse response;
         try {
-          response = await _httpClient.send(
+          response = await client.send(
             http.Request('PUT', sessionUri)
+              ..followRedirects = false
               ..bodyBytes = chunk
               ..headers['content-range'] = 'bytes $offset-${end - 1}/$total',
           );
@@ -441,7 +563,7 @@ class CodePushClient {
           // resume from there.
           if (++failures > _maxUploadFailures) rethrow;
           await _backoff(failures);
-          offset = await _queryResumeOffset(sessionUri, total);
+          offset = await _queryResumeOffset(client, sessionUri, total);
           continue;
         }
 
@@ -450,7 +572,7 @@ class CodePushClient {
 
         if (status == HttpStatus.ok || status == HttpStatus.created) return;
 
-        if (status == _resumeIncompleteStatus) {
+        if (_isResumeIncomplete(response)) {
           // A 308 reports GCS's stored byte count in the `range` header. Its
           // absence means GCS has no bytes yet, so we must restart from 0
           // (per the resumable upload status-check docs). Treat a lack of
@@ -471,7 +593,7 @@ class CodePushClient {
           // rather than re-sending bytes it has already persisted.
           if (++failures > _maxUploadFailures) throw _uploadFailed(response);
           await _backoff(failures);
-          offset = await _queryResumeOffset(sessionUri, total);
+          offset = await _queryResumeOffset(client, sessionUri, total);
         } else {
           throw _uploadFailed(response);
         }
@@ -481,26 +603,36 @@ class CodePushClient {
     }
   }
 
-  /// Waits with exponential backoff before retrying a resumable upload,
+  /// Waits with exponential backoff before retrying a storage request,
   /// doubling [_uploadRetryBaseDelay] with each consecutive [failures].
   Future<void> _backoff(int failures) =>
       Future<void>.delayed(_uploadRetryBaseDelay * (1 << (failures - 1)));
 
   /// Queries a resumable [sessionUri] for the number of bytes GCS has received
   /// so far, returning the offset to resume from.
-  Future<int> _queryResumeOffset(Uri sessionUri, int total) async {
-    final response = await _httpClient.send(
-      http.Request('PUT', sessionUri)
-        ..headers['content-range'] = 'bytes */$total',
+  Future<int> _queryResumeOffset(
+    http.Client client,
+    Uri sessionUri,
+    int total,
+  ) async {
+    final response = await _sendStorageRequestWithRetry(
+      client,
+      () =>
+          http.Request('PUT', sessionUri)
+            ..headers['content-range'] = 'bytes */$total',
     );
     final status = response.statusCode;
     await response.stream.drain<void>();
     if (status == HttpStatus.ok || status == HttpStatus.created) return total;
-    if (status == _resumeIncompleteStatus) {
+    if (_isResumeIncomplete(response)) {
       return _parseRangeEnd(response.headers['range']) ?? 0;
     }
     throw _uploadFailed(response);
   }
+
+  bool _isResumeIncomplete(http.BaseResponse response) =>
+      response.statusCode == _resumeIncompleteStatus &&
+      !response.headers.containsKey('location');
 
   /// Parses the next byte offset from a GCS `Range: bytes=0-X` header,
   /// returning `X + 1`, or null if the header is absent/malformed.
@@ -514,10 +646,12 @@ class CodePushClient {
 
   /// The exception thrown when an artifact upload request fails.
   CodePushUploadException _uploadFailed(http.BaseResponse response) {
-    final reason = response.reasonPhrase;
+    final status = response.statusCode;
     return CodePushUploadException(
-      message: 'Failed to upload artifact ($reason ${response.statusCode})',
-      statusCode: response.statusCode,
+      message: _isRedirect(response)
+          ? 'Artifact upload refused a redirect (HTTP $status).'
+          : 'Failed to upload artifact (HTTP $status).',
+      statusCode: status,
     );
   }
 
@@ -929,11 +1063,16 @@ class CodePushClient {
     );
 
     if (!response.isSuccess) {
-      throw _parseErrorResponse(response.statusCode, response.body);
+      // Artifact responses can carry signed storage URLs in any body format.
+      throw _parseErrorResponse(response.statusCode, null);
     }
 
-    final decoded = GetReleaseArtifactsResponse.fromJson(
-      json.decode(response.body) as Map<String, dynamic>,
+    final decoded = _decodeArtifactResponse(
+      () => response.body,
+      GetReleaseArtifactsResponse.fromJson,
+      invalidResponse: const CodePushException(
+        message: 'The server returned invalid release artifact metadata.',
+      ),
     );
     return decoded.artifacts;
   }
@@ -1656,7 +1795,7 @@ class CodePushClient {
   /// Closes the client.
   void close() => _httpClient.close();
 
-  CodePushException _parseErrorResponse(int statusCode, String response) {
+  CodePushException _parseErrorResponse(int statusCode, String? response) {
     // No idea why, but Dart 3.3.0 claims this line is not covered by tests.
     // coverage:ignore-start
     final exceptionBuilder = switch (statusCode) {
@@ -1667,6 +1806,13 @@ class CodePushClient {
       HttpStatus.forbidden => CodePushForbiddenException.new,
       _ => CodePushException.new,
     };
+
+    if (response == null) {
+      return exceptionBuilder(
+        message: unknownErrorMessageFor(statusCode),
+        statusCode: statusCode,
+      );
+    }
 
     final ErrorResponse error;
     try {
