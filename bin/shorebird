@@ -11,14 +11,6 @@ OS="$(uname -s)"
 
 FLUTTER_VERSION=`cat "$BIN_DIR/internal/flutter.version"`
 
-# If the Flutter SDK for the requested version hasn't been downloaded yet,
-# clear the bootstrap stamp so that shared.sh triggers a re-bootstrap.
-# shared.sh keys the stamp on the Shorebird git revision alone, so changing
-# flutter.version without a new commit would otherwise be ignored.
-if [[ ! -d "$BIN_DIR/cache/flutter/$FLUTTER_VERSION/bin" ]]; then
-  rm -f "$BIN_DIR/cache/shorebird.stamp"
-fi
-
 # When --json is passed, tell shared.sh to redirect bootstrap output
 # (flutter --version, pub get, git) to stderr so stdout is pure JSON.
 for arg in "$@"; do

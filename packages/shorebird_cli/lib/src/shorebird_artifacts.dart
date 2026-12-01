@@ -1,13 +1,19 @@
 // Allowing one member abstracts for consistency/namespace/ease of testing.
 // ignore_for_file: one_member_abstracts
 
+import 'dart:ffi' show Abi;
 import 'dart:io';
 
+import 'package:crypto/crypto.dart';
 import 'package:path/path.dart' as p;
 import 'package:scoped_deps/scoped_deps.dart';
+import 'package:shorebird_cli/src/abi.dart';
 import 'package:shorebird_cli/src/cache.dart';
 import 'package:shorebird_cli/src/engine_config.dart';
+import 'package:shorebird_cli/src/platform.dart';
+import 'package:shorebird_cli/src/security_profile.dart';
 import 'package:shorebird_cli/src/shorebird_env.dart';
+import 'package:shorebird_cli/src/shorebird_process.dart';
 
 /// All Shorebird artifacts used explicitly by Shorebird.
 enum ShorebirdArtifact {
@@ -62,11 +68,187 @@ final shorebirdArtifactsRef = create<ShorebirdArtifacts>(
 /// The [ShorebirdArtifacts] instance available in the current zone.
 ShorebirdArtifacts get shorebirdArtifacts => read(shorebirdArtifactsRef);
 
+/// Selects the patch executable for the current host.
+Future<String> resolvePatchExecutable() async {
+  if (!toolchainSecurity.profile.isHardened) {
+    return PatchArtifact(cache: cache, platform: platform).file.path;
+  }
+  return _resolveSignedTool('patch');
+}
+
+/// Resolves [artifact] before the CLI executes it or passes it to a tool.
+Future<String> resolveShorebirdArtifactPath(ShorebirdArtifact artifact) async {
+  if (!toolchainSecurity.profile.isHardened) {
+    return shorebirdArtifacts.getArtifactPath(artifact: artifact);
+  }
+  final (name, target, executable) = switch (artifact) {
+    ShorebirdArtifact.analyzeSnapshotIos => (
+      'ios-analyze-snapshot',
+      null,
+      true,
+    ),
+    ShorebirdArtifact.analyzeSnapshotMacosArm64 => (
+      'analyze-snapshot-macos',
+      'arm64',
+      true,
+    ),
+    ShorebirdArtifact.analyzeSnapshotMacosX64 => (
+      'analyze-snapshot-macos',
+      'x64',
+      true,
+    ),
+    ShorebirdArtifact.aotTools => ('aot-tools', null, false),
+    ShorebirdArtifact.genSnapshotIos => ('ios-gen-snapshot', null, true),
+    ShorebirdArtifact.iosEngineBinary => ('ios-engine', null, false),
+    ShorebirdArtifact.genSnapshotMacosArm64 => (
+      'macos-gen-snapshot',
+      'arm64',
+      true,
+    ),
+    ShorebirdArtifact.genSnapshotMacosX64 => (
+      'macos-gen-snapshot',
+      'x64',
+      true,
+    ),
+    ShorebirdArtifact.dartAotRuntime => ('dart-aot-runtime', null, true),
+    ShorebirdArtifact.dart2BytecodeSnapshot => ('dart2bytecode', null, false),
+    ShorebirdArtifact.flutterProductPlatformDill => (
+      'flutter-product-platform-dill',
+      null,
+      false,
+    ),
+    ShorebirdArtifact.macosEngineBinary ||
+    ShorebirdArtifact.genSnapshotMacosFullReplacementArm64 ||
+    ShorebirdArtifact.genSnapshotMacosFullReplacementX64 =>
+      throw const CacheUpdateFailure(
+        'No signed hosted tool route for macOS full replacement.',
+        retryable: false,
+      ),
+  };
+  return _resolveSignedTool(name, target: target, executable: executable);
+}
+
+Future<String> _resolveSignedTool(
+  String name, {
+  String? target,
+  bool executable = true,
+}) async {
+  Never fail(String reason) => throw CacheUpdateFailure(
+    'Could not verify Shorebird tool $name: $reason',
+    retryable: false,
+  );
+
+  final expectedToolchain = toolchainSecurity.toolchainId;
+  final expectedCatalog = shorebirdEnv.artifactCatalogSha256;
+  if (expectedToolchain == null || expectedCatalog == null) {
+    fail('the installed distribution has no toolchain and catalog pins.');
+  }
+  if (engineConfig.localEngine != null) {
+    fail('the signed toolchain requires the pinned Flutter engine.');
+  }
+  final host = switch (abi.current) {
+    Abi.macosArm64 => 'darwin-arm64',
+    Abi.macosX64 => 'darwin-x64',
+    Abi.linuxArm64 => 'linux-arm64',
+    Abi.linuxX64 => 'linux-x64',
+    Abi.windowsArm64 => 'windows-arm64',
+    Abi.windowsX64 => 'windows-x64',
+    _ => fail('the current Dart host is unsupported.'),
+  };
+  final offline = switch (platform.environment['SHOREBIRD_ARTIFACT_OFFLINE']) {
+    '1' || 'true' => true,
+    _ => false,
+  };
+  final ShorebirdProcessResult result;
+  try {
+    // ShorebirdProcess dispatches Flutter through the selected installation.
+    result = await process.run(
+      'flutter',
+      [
+        '--no-version-check',
+        shorebirdResolveArtifactsCommand,
+        '--tool',
+        name,
+        '--host',
+        host,
+        if (target != null) ...['--target', target],
+        if (offline) '--offline',
+      ],
+      runInShell: false,
+    );
+  } on ProcessException {
+    fail('unable to start the pinned Flutter resolver.');
+  }
+  if (result.exitCode != 0) {
+    final details = '${result.stderr}'.trim();
+    fail(
+      'Flutter exited with code ${result.exitCode}.'
+      '${details.isEmpty ? '' : '\n$details'}',
+    );
+  }
+  final Object? report;
+  try {
+    report = decodeJsonWithoutDuplicateKeys('${result.stdout}');
+  } on FormatException {
+    fail('expected a single JSON report with unique fields from Flutter.');
+  }
+  if (report is! Map<String, Object?> ||
+      report.length != 6 ||
+      report['toolchain_id'] != expectedToolchain ||
+      report['catalog_sha256'] != expectedCatalog ||
+      report['host'] != host) {
+    fail(
+      'the resolver report does not match the installed toolchain, '
+      'catalog and host.',
+    );
+  }
+  final path = report['path'];
+  final digest = report['sha256'];
+  final size = report['size'];
+  if (path is! String ||
+      !p.isAbsolute(path) ||
+      digest is! String ||
+      !_sha256Hex.hasMatch(digest) ||
+      size is! int ||
+      size <= 0) {
+    fail('the resolver report contains invalid file metadata.');
+  }
+
+  final flutterRoot = shorebirdEnv.flutterDirectory;
+  final file = File(path);
+  try {
+    if (FileSystemEntity.typeSync(path, followLinks: false) !=
+            FileSystemEntityType.file ||
+        !p.isWithin(
+          await flutterRoot.resolveSymbolicLinks(),
+          await file.resolveSymbolicLinks(),
+        )) {
+      fail(
+        'the resolver path is outside the selected Flutter installation '
+        'or is not a regular file.',
+      );
+    }
+    final stat = file.statSync();
+    if (stat.size != size ||
+        (executable && !platform.isWindows && (stat.mode & 0x49) == 0) ||
+        (await sha256.bind(file.openRead()).first).toString() != digest) {
+      fail('the installed file does not match the verified file metadata.');
+    }
+  } on FileSystemException {
+    fail('the resolved file could not be read.');
+  }
+  return file.path;
+}
+
+final _sha256Hex = RegExp(r'^[0-9a-f]{64}$');
+
 /// {@template shorebird_artifacts}
 /// A class that provides access to Shorebird artifacts.
 /// {@endtemplate}
 abstract class ShorebirdArtifacts {
-  /// Returns the path to the given [artifact].
+  /// Returns the development or legacy path to the given [artifact].
+  ///
+  /// Use [resolveShorebirdArtifactPath] before consuming a toolchain artifact.
   String getArtifactPath({required ShorebirdArtifact artifact});
 }
 

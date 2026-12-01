@@ -1,13 +1,14 @@
 # cspell:words LASTEXITCODE
 # This is the windows equivalent of the `third_party/flutter/bin/internal/shared.sh` script
-# compiles `shorebird_cli/bin/shorebird_cli.dart` to `bin/cache/shorebird.snapshot`
+# launches the CLI from the installed source on hardened toolchains
 
 $ErrorActionPreference = "Stop"
 
 # We are running from $shorebirdRootDir\bin
-$shorebirdBinDir = (Get-Item $PSScriptRoot).FullName
-$shorebirdRootDir = (Get-Item $shorebirdBinDir\..\).FullName
-$flutterVersion = Get-Content "$shorebirdBinDir\internal\flutter.version"
+$shorebirdBinDir = [IO.Path]::GetFullPath($PSScriptRoot)
+$shorebirdRootDir = [IO.Path]::GetDirectoryName($shorebirdBinDir)
+. (Join-Path $shorebirdBinDir 'internal/shorebird_bootstrap.ps1')
+$flutterVersion = [IO.File]::ReadAllText((Get-ShorebirdLongPath "$shorebirdBinDir\internal\flutter.version")).Trim()
 $shorebirdCacheDir = [IO.Path]::Combine($shorebirdRootDir, "bin", "cache")
 $shorebirdCliDir = [IO.Path]::Combine($shorebirdRootDir, "packages", "shorebird_cli")
 # shorebird.bat builds the same dart and snapshot paths; keep them in sync.
@@ -232,9 +233,48 @@ function Restore-EndOfOptions($arguments, $invocation) {
     return $restored.ToArray()
 }
 
-Test-GitInstalled
+# Windows PowerShell's native-argument binder elides empty arguments and
+# can reinterpret quotes. Pass a CRT-escaped argument vector to Dart.
+function Invoke-ShorebirdSource([string]$Dart, [string[]]$Arguments) {
+    $start = New-Object Diagnostics.ProcessStartInfo
+    $start.FileName = Get-ShorebirdLongPath $Dart
+    $start.Arguments = ($Arguments | ForEach-Object {
+        $argText = ([string]$_) -replace '(\\*)"', '$1$1\"' -replace '(\\+)$', '$1$1'
+        '"' + $argText + '"'
+    }) -join ' '
+    $start.WorkingDirectory = (Get-Location).ProviderPath
+    $start.UseShellExecute = $false
+    $child = [Diagnostics.Process]::Start($start)
+    try {
+        $child.WaitForExit()
+        return $child.ExitCode
+    } finally { $child.Dispose() }
+}
 
 $shorebirdArgs = @(Restore-EndOfOptions $args $MyInvocation)
+
+try {
+    $pins = Get-ShorebirdBootstrapDescription (Join-Path $shorebirdBinDir 'internal')
+    if ($pins.Profile -cne 'legacy') {
+        if ('--offline' -cin $shorebirdArgs) { $env:SHOREBIRD_ARTIFACT_OFFLINE = '1' }
+        Assert-ShorebirdInstallation $shorebirdRootDir $pins
+        $flutterPath = Join-Path $shorebirdRootDir 'flutter'
+        $env:FLUTTER_ROOT = $flutterPath
+        $dart = Join-Path $flutterPath 'bin/cache/dart-sdk/bin/dart.exe'
+        if ($env:SHOREBIRD_SETUP_ONLY -ceq 'report') {
+            # Keep the original cmd.exe argument vector in the final call.
+            Write-Output 'source|flutter'
+            exit 0
+        }
+        $dispatch = @('--disable-dart-dev', "--packages=$shorebirdRootDir\.dart_tool\package_config.json", $shorebirdScript)
+        exit (Invoke-ShorebirdSource $dart ($dispatch + $shorebirdArgs))
+    }
+} catch {
+    [Console]::Error.WriteLine("Shorebird bootstrap: $($_.Exception.Message)")
+    exit 2
+}
+
+Test-GitInstalled
 
 if (Test-ShorebirdNeedsUpdate) {
     Update-Shorebird
@@ -242,6 +282,7 @@ if (Test-ShorebirdNeedsUpdate) {
 
 # shorebird.bat runs the snapshot itself, so cmd's arguments reach dart as typed.
 if ($env:SHOREBIRD_SETUP_ONLY) {
+    if ($env:SHOREBIRD_SETUP_ONLY -ceq 'report') { Write-Output "snapshot|$flutterVersion" }
     exit 0
 }
 

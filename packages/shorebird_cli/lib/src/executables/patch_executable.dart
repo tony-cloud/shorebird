@@ -1,7 +1,7 @@
 import 'package:mason_logger/mason_logger.dart';
 import 'package:scoped_deps/scoped_deps.dart';
-import 'package:shorebird_cli/src/cache.dart';
 import 'package:shorebird_cli/src/platform.dart';
+import 'package:shorebird_cli/src/shorebird_artifacts.dart';
 import 'package:shorebird_cli/src/shorebird_process.dart';
 
 /// A reference to a [PatchExecutable] instance.
@@ -36,10 +36,7 @@ class PatchExecutable {
     required String patchArtifactPath,
     required String diffPath,
   }) async {
-    final diffExecutable = PatchArtifact(
-      cache: cache,
-      platform: platform,
-    ).file.path;
+    final diffExecutable = await resolvePatchExecutable();
     final diffArguments = [releaseArtifactPath, patchArtifactPath, diffPath];
 
     final result = await process.run(

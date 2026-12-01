@@ -1,3 +1,4 @@
+import 'dart:convert';
 import 'dart:io' hide Platform;
 
 import 'package:checked_yaml/checked_yaml.dart';
@@ -245,7 +246,26 @@ class ShorebirdEnv {
 
   /// Get the Shorebird Flutter revision.
   String get flutterRevision {
-    if (_flutterRevisionOverride != null) return _flutterRevisionOverride;
+    final override = _flutterRevisionOverride;
+    if (override == null) return _installedFlutterRevision;
+    if (ToolchainSecurity.load(shorebirdRoot).profile.isHardened) {
+      _assertPinnedFlutterRevision(override);
+    }
+    return override;
+  }
+
+  void _assertPinnedFlutterRevision(String revision) {
+    final installed = _installedFlutterRevision;
+    if (revision != installed ||
+        !RegExp(r'^[a-f0-9]{40}$').hasMatch(installed)) {
+      throw ToolchainSecurityException(
+        'Flutter revision $revision disagrees with the installed pin '
+        '$installed. Select an authenticated installation for that revision.',
+      );
+    }
+  }
+
+  String get _installedFlutterRevision {
     final file = File(
       p.join(shorebirdRoot.path, 'bin', 'internal', 'flutter.version'),
     );
@@ -256,6 +276,44 @@ class ShorebirdEnv {
     }
   }
 
+  /// The catalog digest supplied by the installed hardened distribution.
+  String? get artifactCatalogSha256 {
+    final security = ToolchainSecurity.load(shorebirdRoot);
+    if (!security.profile.isHardened) return null;
+    final lock = File(
+      p.join(shorebirdRoot.path, 'bin', 'internal', 'shorebird_dart_sdk.pins'),
+    );
+    Never invalid() => throw ToolchainSecurityException(
+      '${lock.path} is missing or disagrees with the installed toolchain.',
+    );
+    final List<String> lines;
+    try {
+      lines = lock.readAsLinesSync();
+    } on FileSystemException {
+      invalid();
+    }
+    final fields = <String, String>{};
+    for (final line in lines) {
+      if (line.isEmpty || line.startsWith('#')) continue;
+      final parts = line.trim().split(RegExp(r'\s+'));
+      if (parts.first == 'asset') continue;
+      if (parts.length != 2 || fields.containsKey(parts.first)) invalid();
+      fields[parts.first] = parts.last;
+    }
+    final digest = fields['catalog_sha256'];
+    if (fields['schema'] != 'open-shorebird.dart-sdk-lock' ||
+        fields['contract_version'] != '2' ||
+        fields['security_profile'] != security.profile.value ||
+        fields['toolchain_id'] != security.toolchainId ||
+        fields['diversification_profile_id'] !=
+            (security.diversificationProfileId ?? 'none') ||
+        digest == null ||
+        !RegExp(r'^[a-f0-9]{64}$').hasMatch(digest)) {
+      invalid();
+    }
+    return digest;
+  }
+
   /// Whether the project uses package:shorebird_code_push.
   bool get usesShorebirdCodePushPackage {
     final pubspec = getPubspecYaml();
@@ -263,9 +321,36 @@ class ShorebirdEnv {
   }
 
   /// The root of the Shorebird-vended Flutter git checkout.
-  Directory get flutterDirectory {
-    return Directory(
-      p.join(shorebirdRoot.path, 'bin', 'cache', 'flutter', flutterRevision),
+  Directory get flutterDirectory =>
+      flutterDirectoryForRevision(flutterRevision);
+
+  /// Parent containing revision directories for all installed Flutter SDKs.
+  Directory get flutterCacheDirectory =>
+      Directory(p.join(shorebirdRoot.path, 'bin', 'cache', 'flutter'));
+
+  /// Resolves the checkout for [revision] within the installed toolchain.
+  Directory flutterDirectoryForRevision(String revision) {
+    if (!ToolchainSecurity.load(shorebirdRoot).profile.isHardened) {
+      return Directory(p.join(flutterCacheDirectory.path, revision));
+    }
+    _assertPinnedFlutterRevision(revision);
+    return Directory(p.join(shorebirdRoot.path, 'flutter'));
+  }
+
+  /// Flutter's framework version from the protected installation metadata.
+  String get installedFlutterVersion {
+    final metadata = File(
+      p.join(flutterDirectory.path, 'bin', 'cache', 'flutter.version.json'),
+    );
+    final version = jsonDecode(metadata.readAsStringSync());
+    if (version is Map<String, dynamic> &&
+        version['frameworkRevision'] == flutterRevision &&
+        version['frameworkVersion'] is String) {
+      return version['frameworkVersion'] as String;
+    }
+    throw CacheCorruptedException(
+      'Invalid Flutter version metadata at ${metadata.path}.',
+      remedy: 'Repair the selected toolchain with the authenticated installer.',
     );
   }
 
@@ -500,9 +585,8 @@ class ShorebirdEnv {
   /// all-in-one mirror `SHOREBIRD_DOWNLOAD_URL`, else [defaultDownloadUrl]
   /// (the open artifact proxy).
   ///
-  /// Gradle stays on this compatibility route until it resolves through the
-  /// signed artifact catalog: official repositories have no coordinate at a
-  /// custom engine revision, and must never satisfy one.
+  /// Hardened Gradle integrations get their local Maven repository from the
+  /// Flutter artifact resolver.
   String get downloadUrl {
     final override =
         _environmentOverride('SHOREBIRD_MAVEN_BASE_URL') ??

@@ -14,6 +14,7 @@ import 'package:shorebird_cli/src/extensions/version.dart';
 import 'package:shorebird_cli/src/flutter_version_constraints.dart';
 import 'package:shorebird_cli/src/logging/logging.dart';
 import 'package:shorebird_cli/src/platform.dart';
+import 'package:shorebird_cli/src/security_profile.dart';
 import 'package:shorebird_cli/src/shorebird_env.dart';
 import 'package:shorebird_cli/src/shorebird_process.dart';
 import 'package:shorebird_code_push_protocol/shorebird_code_push_protocol.dart';
@@ -41,9 +42,13 @@ class ShorebirdFlutter {
   /// Arguments to pass to `flutter precache`.
   List<String> get precacheArgs => ['--android', if (platform.isMacOS) '--ios'];
 
+  bool get _managed =>
+      ToolchainSecurity.load(shorebirdEnv.shorebirdRoot).profile.isHardened;
+
   String _workingDirectory({String? revision}) {
-    revision ??= shorebirdEnv.flutterRevision;
-    return p.join(shorebirdEnv.flutterDirectory.parent.path, revision);
+    return shorebirdEnv
+        .flutterDirectoryForRevision(revision ?? shorebirdEnv.flutterRevision)
+        .path;
   }
 
   /// Marker written once `flutter precache` has succeeded for an installed
@@ -261,18 +266,36 @@ class ShorebirdFlutter {
   /// shorebirdtech/shorebird#3783).
   Future<void> installRevision({required String revision}) async {
     final targetDirectory = Directory(_workingDirectory(revision: revision));
-    final precacheStamp = File(p.join(targetDirectory.path, precacheStampName));
+    final managed = _managed;
+    if (managed &&
+        (!targetDirectory.existsSync() ||
+            _isUnusableInstall(targetDirectory))) {
+      throw CacheCorruptedException(
+        'The pinned Flutter SDK at ${targetDirectory.path} '
+        'is missing or incomplete.',
+        remedy:
+            'Repair the selected toolchain with the authenticated installer.',
+      );
+    }
+    final precacheStamp = File(
+      p.join(
+        targetDirectory.path,
+        managed
+            ? 'bin/cache/shorebird/state/cli-precache.stamp'
+            : precacheStampName,
+      ),
+    );
 
     // Runs ahead of the already-installed early return below. A run killed
     // mid-clone publishes on its retry, and nothing would ever clone that
     // revision again to reclaim what the killed run left behind.
-    _reclaimStrandedStagingDirectories(targetDirectory);
+    if (!managed) _reclaimStrandedStagingDirectories(targetDirectory);
 
     final isUnusable = _isUnusableInstall(targetDirectory);
     if (!isUnusable &&
         targetDirectory.existsSync() &&
         precacheStamp.existsSync()) {
-      markUsed(targetDirectory);
+      if (!managed) markUsed(targetDirectory);
       return;
     }
 
@@ -365,7 +388,7 @@ class ShorebirdFlutter {
       throw exception;
     }
     precacheProgress.complete();
-    markUsed(targetDirectory);
+    if (!managed) markUsed(targetDirectory);
   }
 
   /// The installed revision whose Dart SDK is running this process, or null
@@ -405,7 +428,8 @@ class ShorebirdFlutter {
   /// path. Another process that starts using a revision between the age
   /// check and the move loses its install and reinstalls on its next run.
   List<String> pruneUnusedRevisions() {
-    final flutterCache = shorebirdEnv.flutterDirectory.parent;
+    if (_managed) return const [];
+    final flutterCache = shorebirdEnv.flutterCacheDirectory;
     if (!flutterCache.existsSync()) return const [];
 
     final protected = {
@@ -626,6 +650,7 @@ class ShorebirdFlutter {
   /// Flutter can reuse flutter.version.json after a local checkout changes.
   /// Let the pinned Flutter tool derive it before capturing compiler defines.
   Future<void> refreshVersionMetadata() async {
+    if (_managed) return;
     final versionFile = File(
       p.join(
         shorebirdEnv.flutterDirectory.path,
@@ -703,6 +728,11 @@ class ShorebirdFlutter {
   Future<String?> getVersionForRevision({
     required String flutterRevision,
   }) async {
+    if (_managed) {
+      return flutterRevision == shorebirdEnv.flutterRevision
+          ? shorebirdEnv.installedFlutterVersion
+          : null;
+    }
     final result = await git.forEachRef(
       contains: flutterRevision,
       format: '%(refname:short)',
@@ -727,6 +757,13 @@ class ShorebirdFlutter {
   /// Returns the full hash if valid, or null if it's neither a valid semver
   /// version nor a valid git hash that exists locally.
   Future<String?> resolveFlutterRevision(String versionOrHash) async {
+    if (_managed) {
+      final revision = shorebirdEnv.flutterRevision;
+      final isSelected =
+          revision == versionOrHash ||
+          shorebirdEnv.installedFlutterVersion == versionOrHash;
+      return isSelected ? revision : null;
+    }
     final parsedVersion = tryParseVersion(versionOrHash);
     if (parsedVersion != null) {
       return getRevisionForVersion(versionOrHash);
@@ -800,6 +837,7 @@ class ShorebirdFlutter {
   /// Fetches the latest remote refs for the Flutter clone so that
   /// release branch pointers (e.g. `flutter_release/3.38.5`) are up to date.
   Future<void> fetchRemoteRefs() async {
+    if (_managed) return;
     try {
       await git.fetch(directory: _workingDirectory());
     } on Exception {
@@ -813,6 +851,11 @@ class ShorebirdFlutter {
   /// Returns the git revision for the provided [version].
   /// e.g. 3.16.3 -> b9b23902966504a9778f4c07e3a3487fa84dcb2a
   Future<String?> getRevisionForVersion(String version) async {
+    if (_managed) {
+      return version == shorebirdEnv.installedFlutterVersion
+          ? shorebirdEnv.flutterRevision
+          : null;
+    }
     try {
       final result = await git.revParse(
         revision: 'refs/remotes/origin/flutter_release/$version',
@@ -826,6 +869,11 @@ class ShorebirdFlutter {
 
   /// Get the list of Flutter versions for the given [revision].
   Future<List<String>> getVersions({String? revision}) async {
+    if (_managed) {
+      return revision == null || revision == shorebirdEnv.flutterRevision
+          ? [shorebirdEnv.installedFlutterVersion]
+          : [];
+    }
     final result = await git.forEachRef(
       format: '%(refname:short)',
       pattern: 'refs/remotes/origin/flutter_release/*',

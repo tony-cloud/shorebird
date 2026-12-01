@@ -10,6 +10,7 @@ import 'package:shorebird_cli/src/abi.dart';
 import 'package:shorebird_cli/src/cache.dart';
 import 'package:shorebird_cli/src/executables/executables.dart';
 import 'package:shorebird_cli/src/platform.dart';
+import 'package:shorebird_cli/src/security_profile.dart';
 import 'package:shorebird_cli/src/shorebird_process.dart';
 import 'package:test/test.dart';
 
@@ -36,6 +37,9 @@ void main() {
           platformRef.overrideWith(() => platform),
           processRef.overrideWith(() => shorebirdProcess),
           patchExecutableRef.overrideWith(() => patchExecutable),
+          toolchainSecurityRef.overrideWith(
+            () => ToolchainSecurity.legacyToolchain,
+          ),
         },
       );
     }

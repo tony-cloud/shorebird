@@ -801,6 +801,7 @@ Either run `flutter pub get` manually, or follow the steps in ${cannotRunInVSCod
     required ShorebirdArtifact genSnapshotArtifact,
     List<String> additionalArgs = const [],
   }) async {
+    final executable = await resolveShorebirdArtifactPath(genSnapshotArtifact);
     final arguments = [
       '--deterministic',
       '--snapshot-kind=app-aot-elf',
@@ -817,7 +818,7 @@ Either run `flutter pub get` manually, or follow the steps in ${cannotRunInVSCod
       name: 'gen_snapshot',
       category: 'subprocess',
       body: () => process.stream(
-        shorebirdArtifacts.getArtifactPath(artifact: genSnapshotArtifact),
+        executable,
         arguments,
         // Never run in shell because we always have a fully resolved
         // executable path.
@@ -939,13 +940,18 @@ Either run `flutter pub get` manually, or follow the steps in ${cannotRunInVSCod
         effectiveDefines.add('flutter.dart_plugin_registrant=$uri');
       }
     }
+    final dart2Bytecode = await resolveShorebirdArtifactPath(
+      ShorebirdArtifact.dart2BytecodeSnapshot,
+    );
+    final platformDill = await resolveShorebirdArtifactPath(
+      ShorebirdArtifact.flutterProductPlatformDill,
+    );
+    final runtime = await resolveShorebirdArtifactPath(
+      ShorebirdArtifact.dartAotRuntime,
+    );
     final arguments = [
-      shorebirdArtifacts.getArtifactPath(
-        artifact: ShorebirdArtifact.dart2BytecodeSnapshot,
-      ),
-      '--platform=${shorebirdArtifacts.getArtifactPath(
-        artifact: ShorebirdArtifact.flutterProductPlatformDill,
-      )}',
+      dart2Bytecode,
+      '--platform=$platformDill',
       '--target=flutter',
       if (bytecodeProfile case final profile?)
         '--bytecode-profile=${profile.path}',
@@ -976,9 +982,7 @@ Either run `flutter pub get` manually, or follow the steps in ${cannotRunInVSCod
       name: 'dart2bytecode',
       category: 'subprocess',
       body: () => process.stream(
-        shorebirdArtifacts.getArtifactPath(
-          artifact: ShorebirdArtifact.dartAotRuntime,
-        ),
+        runtime,
         arguments,
         runInShell: false,
       ),

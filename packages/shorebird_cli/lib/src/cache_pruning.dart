@@ -74,13 +74,28 @@ bool isUnusedRevisionDirectory(Directory directory) {
   return isUnusedSince(lastUsed(directory));
 }
 
+/// Serializes preview publication, reuse and eviction across CLI processes.
+/// The previews root keeps the lock file outside any per-app pruning.
+T withPreviewCacheLock<T>(Directory previewsRoot, T Function() action) {
+  if (!previewsRoot.existsSync()) previewsRoot.createSync(recursive: true);
+  final lock = File(
+    p.join(previewsRoot.path, '.shorebird-preview.lock'),
+  ).openSync(mode: FileMode.append);
+  try {
+    lock.lockSync(FileLock.blockingExclusive);
+    return action();
+  } finally {
+    lock.closeSync();
+  }
+}
+
 /// Deletes [entity], returning whether it is gone.
 ///
 /// A failure is logged rather than thrown: every caller is cleaning up, and
 /// what it leaves behind is retried by a later sweep.
-bool deleteIgnoringErrors(FileSystemEntity entity) {
+bool deleteIgnoringErrors(FileSystemEntity entity, {bool recursive = true}) {
   try {
-    entity.deleteSync(recursive: true);
+    entity.deleteSync(recursive: recursive);
     return true;
   } on FileSystemException catch (error) {
     logger.detail('Failed to remove ${entity.path}: $error');

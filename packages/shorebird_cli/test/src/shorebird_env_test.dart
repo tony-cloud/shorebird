@@ -10,6 +10,7 @@ import 'package:pubspec_parse/pubspec_parse.dart';
 import 'package:scoped_deps/scoped_deps.dart';
 import 'package:shorebird_cli/src/json_output.dart';
 import 'package:shorebird_cli/src/platform.dart';
+import 'package:shorebird_cli/src/security_profile.dart';
 import 'package:shorebird_cli/src/shorebird_cli_command_runner.dart';
 import 'package:shorebird_cli/src/shorebird_env.dart';
 import 'package:shorebird_cli/src/user_config.dart';
@@ -498,6 +499,85 @@ void main() {
               'flutter.bat',
             ),
           ),
+        );
+      });
+    });
+
+    group('pinned Flutter checkout', () {
+      final revision = 'a' * 40;
+      final identity = 'b' * 64;
+      final catalog = 'c' * 64;
+      late File lock;
+
+      setUp(() {
+        final internal = p.join(shorebirdRoot.path, 'bin', 'internal');
+        File(p.join(internal, 'flutter.version')).writeAsStringSync(revision);
+        File(p.join(internal, 'toolchain_security.json')).writeAsStringSync(
+          jsonEncode({
+            'schema': 'open-shorebird.toolchain-security',
+            'contract_version': 2,
+            'security_profile': 'hardened',
+            'toolchain_id': 'sha256:$identity',
+            'development_exceptions': false,
+            'release_root': 'AAAA',
+            'min_delegations_version': 2,
+          }),
+        );
+        lock = File(p.join(internal, 'shorebird_dart_sdk.pins'))
+          ..writeAsStringSync('''
+schema open-shorebird.dart-sdk-lock
+contract_version 2
+engine_revision ${'d' * 40}
+dart_sdk_revision ${'e' * 40}
+upstream_engine_revision ${'f' * 40}
+security_profile hardened
+toolchain_id sha256:$identity
+diversification_profile_id none
+catalog_sha256 $catalog
+''');
+      });
+
+      test('uses the fixed public managed SDK for the pinned revision', () {
+        platform = platform.copyWith(operatingSystem: NativePlatform.linux);
+        expect(
+          runWithOverrides(() => shorebirdEnv.flutterBinaryFile.path),
+          p.join(shorebirdRoot.path, 'flutter', 'bin', 'flutter'),
+        );
+        final cache = Directory(
+          p.join(shorebirdRoot.path, 'flutter', 'bin', 'cache'),
+        )..createSync(recursive: true);
+        File(p.join(cache.path, 'flutter.version.json')).writeAsStringSync(
+          jsonEncode({
+            'frameworkRevision': revision,
+            'frameworkVersion': '3.44.0',
+          }),
+        );
+        expect(
+          runWithOverrides(() => shorebirdEnv.installedFlutterVersion),
+          '3.44.0',
+        );
+        expect(
+          runWithOverrides(() => shorebirdEnv.artifactCatalogSha256),
+          catalog,
+        );
+      });
+
+      test('rejects a different checkout revision or catalog identity', () {
+        expect(
+          () => runWithOverrides(
+            () => shorebirdEnv
+                .copyWith(flutterRevisionOverride: '0' * 40)
+                .flutterDirectory,
+          ),
+          throwsA(isA<ToolchainSecurityException>()),
+        );
+        lock.writeAsStringSync(
+          'catalog_sha256 ${'0' * 64}\n',
+          mode: FileMode.append,
+        );
+        expect(
+          () => runWithOverrides(() => shorebirdEnv.artifactCatalogSha256),
+          throwsA(isA<ToolchainSecurityException>()),
         );
       });
     });

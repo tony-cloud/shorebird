@@ -100,6 +100,9 @@ void main() {
           processRef.overrideWith(() => shorebirdProcess),
           shorebirdArtifactsRef.overrideWith(() => shorebirdArtifacts),
           shorebirdEnvRef.overrideWith(() => shorebirdEnv),
+          toolchainSecurityRef.overrideWith(
+            () => ToolchainSecurity.legacyToolchain,
+          ),
           shorebirdFlutterRef.overrideWith(() => shorebirdFlutter),
           shorebirdTracerRef.overrideWith(ShorebirdTracer.new),
           shorebirdAndroidArtifactsRef.overrideWith(

@@ -210,8 +210,8 @@ class Apple {
     }
 
     final analyzeSnapshot = File(
-      shorebirdArtifacts.getArtifactPath(
-        artifact: ShorebirdArtifact.analyzeSnapshotIos,
+      await resolveShorebirdArtifactPath(
+        ShorebirdArtifact.analyzeSnapshotIos,
       ),
     );
 
@@ -220,8 +220,8 @@ class Apple {
       return const LinkResult.failure();
     }
 
-    final genSnapshot = shorebirdArtifacts.getArtifactPath(
-      artifact: ShorebirdArtifact.genSnapshotIos,
+    final genSnapshot = await resolveShorebirdArtifactPath(
+      ShorebirdArtifact.genSnapshotIos,
     );
 
     final linkProgress = logger.progress('Linking AOT files');

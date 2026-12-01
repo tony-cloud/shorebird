@@ -16,6 +16,9 @@ final processRef = create(ShorebirdProcess.new);
 /// The [ShorebirdProcess] instance available in the current zone.
 ShorebirdProcess get process => read(processRef);
 
+/// The hidden Flutter command that writes a single JSON resolution report.
+const shorebirdResolveArtifactsCommand = 'shorebird-resolve-artifacts';
+
 /// A wrapper around [Process] that replaces executables to Shorebird-vended
 /// versions.
 // This may need a better name, since it returns "Process" it's more a
@@ -244,7 +247,8 @@ class ShorebirdProcess {
   }) {
     var resolvedArguments = arguments;
     if (executable == 'flutter') {
-      if (logger.level == Level.verbose) {
+      if (logger.level == Level.verbose &&
+          !arguments.contains(shorebirdResolveArtifactsCommand)) {
         /// We explicitly add the `--verbose` flag to flutter commands when the
         /// shorebird command was run with `--verbose`
         /// (e.g. `shorebird release ios --verbose`).

@@ -198,8 +198,8 @@ class AotTools {
 
     // This will be a path to either a kernel (.dill) file or a Dart script if
     // we're running with a local engine.
-    final artifactPath = shorebirdArtifacts.getArtifactPath(
-      artifact: ShorebirdArtifact.aotTools,
+    final artifactPath = await resolveShorebirdArtifactPath(
+      ShorebirdArtifact.aotTools,
     );
 
     final ShorebirdProcessResult result;

@@ -197,6 +197,20 @@ function shared::execute() {
   export SHOREBIRD_ROOT="$(cd "${BIN_DIR}/.." ; pwd -P)"
 
   SHOREBIRD_CLI_DIR="$SHOREBIRD_ROOT/packages/shorebird_cli"
+  source "$SHOREBIRD_ROOT/bin/internal/shorebird_bootstrap.sh"
+  shorebird_bootstrap_describe "$SHOREBIRD_ROOT/bin/internal"
+  if [[ "$SB_PROFILE" != legacy ]]; then
+    shorebird_bootstrap_forward_offline "$@"
+    shorebird_bootstrap_verify_installation "$SHOREBIRD_ROOT"
+    export FLUTTER_ROOT="$SHOREBIRD_ROOT/flutter"
+    local dart="$FLUTTER_ROOT/bin/cache/dart-sdk/bin/dart"
+    if [[ "$SB_HOST" == windows-* ]]; then dart="$dart.exe"; fi
+    exec "$dart" --disable-dart-dev --packages="$SHOREBIRD_ROOT/.dart_tool/package_config.json" "$SHOREBIRD_CLI_DIR/bin/shorebird.dart" "$@"
+  fi
+
+  if [[ ! -d "$SHOREBIRD_ROOT/bin/cache/flutter/$FLUTTER_VERSION/bin" ]]; then
+    rm -f "$SHOREBIRD_ROOT/bin/cache/shorebird.stamp"
+  fi
   SNAPSHOT_PATH="$SHOREBIRD_ROOT/bin/cache/shorebird.snapshot"
   STAMP_PATH="$SHOREBIRD_ROOT/bin/cache/shorebird.stamp"
   SCRIPT_PATH="$SHOREBIRD_CLI_DIR/bin/shorebird.dart"

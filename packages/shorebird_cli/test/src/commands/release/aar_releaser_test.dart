@@ -18,6 +18,7 @@ import 'package:shorebird_cli/src/metadata/metadata.dart';
 import 'package:shorebird_cli/src/os/operating_system_interface.dart';
 import 'package:shorebird_cli/src/platform/platform.dart';
 import 'package:shorebird_cli/src/release_type.dart';
+import 'package:shorebird_cli/src/security_profile.dart';
 import 'package:shorebird_cli/src/shorebird_android_artifacts.dart';
 import 'package:shorebird_cli/src/shorebird_env.dart';
 import 'package:shorebird_cli/src/shorebird_flutter.dart';
@@ -52,7 +53,10 @@ void main() {
     late ShorebirdAndroidArtifacts shorebirdAndroidArtifacts;
     late AarReleaser aarReleaser;
 
-    R runWithOverrides<R>(R Function() body) {
+    R runWithOverrides<R>(
+      R Function() body, {
+      ToolchainSecurity security = ToolchainSecurity.legacyToolchain,
+    }) {
       return runScoped(
         body,
         values: {
@@ -66,6 +70,7 @@ void main() {
           processRef.overrideWith(() => shorebirdProcess),
           shorebirdEnvRef.overrideWith(() => shorebirdEnv),
           shorebirdFlutterRef.overrideWith(() => shorebirdFlutter),
+          toolchainSecurityRef.overrideWith(() => security),
           shorebirdValidatorRef.overrideWith(() => shorebirdValidator),
           shorebirdAndroidArtifactsRef.overrideWith(
             () => shorebirdAndroidArtifacts,
@@ -585,6 +590,26 @@ void main() {
     });
 
     group('postReleaseInstructions', () {
+      test('uses the verified Maven setup for hardened AARs', () {
+        final toolchainHex = 'a' * 64;
+        final sdkPath = '/managed/shorebird/$toolchainHex/darwin-arm64/flutter';
+        when(
+          () => shorebirdEnv.flutterDirectory,
+        ).thenReturn(Directory(sdkPath));
+        final instructions = runWithOverrides(
+          () => aarReleaser.postReleaseInstructions,
+          security: ToolchainSecurity(
+            profile: SecurityProfile.hardened,
+            toolchainId: 'sha256:$toolchainHex',
+            developmentExceptions: false,
+          ),
+        );
+        expect(instructions, contains('shorebird_android_maven.gradle'));
+        expect(instructions, contains('1.0.0-sb.$toolchainHex'));
+        expect(instructions, contains("new File('$sdkPath')"));
+        expect(instructions, contains('releaseImplementation'));
+      });
+
       test('points the Flutter maven repo at the download url', () {
         when(
           () => shorebirdEnv.downloadUrl,

@@ -19,6 +19,7 @@ import 'package:shorebird_cli/src/logging/logging.dart';
 import 'package:shorebird_cli/src/platform.dart';
 import 'package:shorebird_cli/src/platform/desktop_architecture.dart';
 import 'package:shorebird_cli/src/platform/platform.dart' show Arch;
+import 'package:shorebird_cli/src/security_profile.dart';
 import 'package:shorebird_cli/src/shorebird_artifacts.dart';
 import 'package:shorebird_cli/src/shorebird_env.dart';
 import 'package:shorebird_cli/src/shorebird_flutter.dart';
@@ -124,7 +125,9 @@ class Cache {
       phase: SetupPhase.shorebirdCache,
       body: () async {
         for (final artifact in _artifacts) {
-          if (artifact.onDemand) continue;
+          if (artifact.onDemand || artifact._requiresSignedResolution) {
+            continue;
+          }
           await _ensure(artifact, retryDelayFactor);
         }
       },
@@ -248,6 +251,10 @@ class Cache {
   /// in an `.app` bundle's root would break its code signature.
   static const previewLastUsedSuffix = '.shorebird_last_used';
 
+  /// Prefix of private working directories for an extracted preview.
+  /// Normal pruning leaves them alone because another CLI may be using them.
+  static const previewStagingPrefix = '.shorebird-preview-';
+
   /// Records that the preview artifact at [artifactPath] was used just now.
   void markPreviewUsed(String artifactPath) =>
       touchStamp(File('$artifactPath$previewLastUsedSuffix'));
@@ -267,6 +274,13 @@ class Cache {
   List<String> pruneUnusedPreviews() {
     final previewsDirectory = shorebirdPreviewsDirectory;
     if (!previewsDirectory.existsSync()) return const [];
+    return withPreviewCacheLock(
+      previewsDirectory,
+      () => _prunePreviews(previewsDirectory),
+    );
+  }
+
+  List<String> _prunePreviews(Directory previewsDirectory) {
     final appDirectories = previewsDirectory
         .listSync()
         .whereType<Directory>()
@@ -275,7 +289,10 @@ class Cache {
     final previews = <String, List<FileSystemEntity>>{};
     for (final appDirectory in appDirectories) {
       for (final artifact in appDirectory.listSync()) {
-        if (artifact.path.endsWith(previewLastUsedSuffix)) continue;
+        if (artifact.path.endsWith(previewLastUsedSuffix) ||
+            p.basename(artifact.path).startsWith(previewStagingPrefix)) {
+          continue;
+        }
         previews
             .putIfAbsent(_previewName(artifact.path), () => [])
             .add(artifact);
@@ -318,7 +335,9 @@ class Cache {
           deleteIgnoringErrors(stamp);
         }
       }
-      if (appDirectory.listSync().isEmpty) deleteIgnoringErrors(appDirectory);
+      if (appDirectory.listSync().isEmpty) {
+        deleteIgnoringErrors(appDirectory, recursive: false);
+      }
     }
     return removed;
   }
@@ -492,6 +511,13 @@ abstract class CachedArtifact {
   /// [Cache.ensure]) rather than every [Cache.updateAll].
   bool get onDemand => false;
 
+  bool get _legacyShorebirdTool => false;
+
+  // Hardened tools are verified and materialized by the pinned Flutter
+  // resolver when used. The CLI's development cache does not own those files.
+  bool get _requiresSignedResolution =>
+      _legacyShorebirdTool && toolchainSecurity.profile.isHardened;
+
   /// The SHA256 checksum of the artifact binary.
   ///
   /// When null, the checksum is not verified and the downloaded artifact
@@ -514,7 +540,9 @@ abstract class CachedArtifact {
 
   /// Whether the artifact is valid (has a matching checksum).
   Future<bool> isValid() async {
-    if (!file.existsSync() || !stampFile.existsSync()) {
+    if (_requiresSignedResolution ||
+        !file.existsSync() ||
+        !stampFile.existsSync()) {
       return false;
     }
 
@@ -530,6 +558,13 @@ abstract class CachedArtifact {
 
   /// Re-fetch the artifact from the storage URL.
   Future<void> update() async {
+    if (_requiresSignedResolution) {
+      throw CacheUpdateFailure(
+        'Resolve $fileName through the pinned Flutter tool.',
+        retryable: false,
+      );
+    }
+
     // Clear any existing artifact files.
     await _delete();
 
@@ -641,6 +676,9 @@ class AotToolsArtifact extends CachedArtifact {
   AotToolsArtifact({required super.cache, required super.platform});
 
   @override
+  bool get _legacyShorebirdTool => true;
+
+  @override
   String get fileName => 'aot-tools.dill';
 
   @override
@@ -679,6 +717,9 @@ class AnalyzeSnapshotMacosArtifact extends CachedArtifact {
     required super.platform,
     required this.targetArch,
   });
+
+  @override
+  bool get _legacyShorebirdTool => true;
 
   /// The target architectures with a published analyze_snapshot.
   static const targetArchs = ['arm64', 'x64'];
@@ -724,6 +765,9 @@ class AnalyzeSnapshotMacosArtifact extends CachedArtifact {
 class PatchArtifact extends CachedArtifact {
   /// {@macro patch_artifact}
   PatchArtifact({required super.cache, required super.platform});
+
+  @override
+  bool get _legacyShorebirdTool => true;
 
   @override
   String get fileName => this.platform.isWindows ? 'patch.exe' : 'patch';

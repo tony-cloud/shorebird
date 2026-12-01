@@ -150,21 +150,21 @@ class IosReplacementHostResolver {
     }
     _validateLocalProductConfiguration(targetOS, targetArch);
     final files = <String, File>{
-      'engine': _artifact(
+      'engine': await _artifact(
         targetOS == 'macos'
             ? ShorebirdArtifact.macosEngineBinary
             : ShorebirdArtifact.iosEngineBinary,
       ),
-      'gen_snapshot': _artifact(
+      'gen_snapshot': await _artifact(
         targetOS == 'macos'
             ? (targetArch == 'x64'
                   ? ShorebirdArtifact.genSnapshotMacosFullReplacementX64
                   : ShorebirdArtifact.genSnapshotMacosFullReplacementArm64)
             : ShorebirdArtifact.genSnapshotIos,
       ),
-      'platform': _artifact(ShorebirdArtifact.flutterProductPlatformDill),
-      'dartaotruntime': _artifact(ShorebirdArtifact.dartAotRuntime),
-      'dart2bytecode': _artifact(ShorebirdArtifact.dart2BytecodeSnapshot),
+      'platform': await _artifact(ShorebirdArtifact.flutterProductPlatformDill),
+      'dartaotruntime': await _artifact(ShorebirdArtifact.dartAotRuntime),
+      'dart2bytecode': await _artifact(ShorebirdArtifact.dart2BytecodeSnapshot),
     };
     for (final entry in files.entries) {
       if (!entry.value.existsSync() || entry.value.lengthSync() == 0) {
@@ -229,8 +229,8 @@ class IosReplacementHostResolver {
     );
   }
 
-  File _artifact(ShorebirdArtifact artifact) =>
-      File(shorebirdArtifacts.getArtifactPath(artifact: artifact));
+  Future<File> _artifact(ShorebirdArtifact artifact) async =>
+      File(await resolveShorebirdArtifactPath(artifact));
 
   Future<String> _version(File executable) async {
     final result = await process.run(

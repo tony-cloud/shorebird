@@ -851,8 +851,7 @@ class BytecodeProfile {
     }
     final Object? decoded;
     try {
-      decoded = jsonDecode(source);
-      _rejectDuplicateKeys(source);
+      decoded = decodeJsonWithoutDuplicateKeys(source);
     } on FormatException catch (error) {
       fail('is not valid JSON (${error.message}).');
     }
@@ -991,10 +990,12 @@ const _maxFixedPoints = 16;
 /// integer, string and null values a profile holds).
 String _canonicalJson(Object? value) => jsonEncode(_sorted(value));
 
-/// Throws a [FormatException] when a JSON object in [source] (already known
-/// to be valid JSON) repeats a key: `jsonDecode` would keep the last value,
-/// so the ID could describe a map other tools read differently.
-void _rejectDuplicateKeys(String source) {
+/// Decodes [source], rejecting duplicate keys in every JSON object.
+///
+/// [jsonDecode] validates the input before the duplicate check. The check
+/// compares decoded keys so escaped and plain spellings count as duplicates.
+Object? decodeJsonWithoutDuplicateKeys(String source) {
+  final Object? decoded = jsonDecode(source);
   var i = 0;
   String readString() {
     final buffer = StringBuffer();
@@ -1044,4 +1045,5 @@ void _rejectDuplicateKeys(String source) {
         i++;
     }
   }
+  return decoded;
 }

@@ -107,7 +107,18 @@ void main() {
         ),
       ).thenAnswer((_) async => 'origin/flutter_release/3.10.6');
       when(() => logger.progress(any())).thenReturn(progress);
+      when(() => shorebirdEnv.shorebirdRoot).thenReturn(shorebirdRoot);
       when(() => shorebirdEnv.flutterDirectory).thenReturn(flutterDirectory);
+      when(
+        () => shorebirdEnv.flutterCacheDirectory,
+      ).thenAnswer((_) => shorebirdEnv.flutterDirectory.parent);
+      when(() => shorebirdEnv.flutterDirectoryForRevision(any())).thenAnswer((
+        invocation,
+      ) {
+        final revision = invocation.positionalArguments.single as String;
+        final cache = shorebirdEnv.flutterCacheDirectory;
+        return Directory(p.join(cache.path, revision));
+      });
       when(() => shorebirdEnv.flutterGitUrl).thenReturn(flutterGitUrl);
       when(() => shorebirdEnv.flutterRevision).thenReturn(flutterRevision);
       when(

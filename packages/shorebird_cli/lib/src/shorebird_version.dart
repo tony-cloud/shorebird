@@ -3,6 +3,7 @@ import 'dart:io';
 import 'package:path/path.dart' as p;
 import 'package:scoped_deps/scoped_deps.dart';
 import 'package:shorebird_cli/src/executables/executables.dart';
+import 'package:shorebird_cli/src/security_profile.dart';
 import 'package:shorebird_cli/src/shorebird_env.dart';
 
 /// A reference to a [ShorebirdVersion] instance.
@@ -17,8 +18,18 @@ ShorebirdVersion get shorebirdVersion => read(shorebirdVersionRef);
 class ShorebirdVersion {
   String get _workingDirectory => p.dirname(Platform.script.toFilePath());
 
+  ShorebirdEnv get _environment =>
+      read(shorebirdEnvRef, orElse: ShorebirdEnv.new);
+
+  bool get _managed =>
+      ToolchainSecurity.load(_environment.shorebirdRoot).profile.isHardened;
+
+  static const _selectInstall =
+      'Select a new toolchain with the authenticated Shorebird installer.';
+
   /// Whether the current version of Shorebird is the latest available.
   Future<bool> isLatest() async {
+    if (_managed) return true;
     final currentVersion = await fetchCurrentGitHash();
     final latestVersion = await fetchLatestGitHash();
 
@@ -29,6 +40,7 @@ class ShorebirdVersion {
   ///
   /// Exits if HEAD isn't pointing to a branch, or there is no upstream.
   Future<String> fetchLatestGitHash() async {
+    if (_managed) throw const ProcessException('shorebird', [], _selectInstall);
     // Dependabot pushed branches with the same name breaking all clients
     // and requiring a prune to repair them.
     await git.remote(directory: _workingDirectory, args: ['prune', 'origin']);
@@ -42,6 +54,16 @@ class ShorebirdVersion {
   ///
   /// Exits if HEAD isn't pointing to a branch, or there is no upstream.
   Future<String> fetchCurrentGitHash() async {
+    if (_managed) {
+      return File(
+        p.join(
+          shorebirdEnv.shorebirdRoot.path,
+          'bin',
+          'internal',
+          'shorebird.version',
+        ),
+      ).readAsStringSync().trim();
+    }
     // Get the commit revision of HEAD
     return git.revParse(revision: 'HEAD', directory: _workingDirectory);
   }
@@ -52,6 +74,7 @@ class ShorebirdVersion {
   /// branch with cherry picks, there may not be a direct fast-forward route
   /// to the next release.
   Future<void> attemptReset({required String revision}) async {
+    if (_managed) throw const ProcessException('shorebird', [], _selectInstall);
     return git.reset(
       revision: revision,
       directory: _workingDirectory,
@@ -65,6 +88,7 @@ class ShorebirdVersion {
   ///
   /// Throws a [ProcessException] if git fails for another reason.
   Future<bool> hasUpstream() async {
+    if (_managed) return false;
     try {
       await git.git([
         'rev-parse',
@@ -84,6 +108,7 @@ class ShorebirdVersion {
   /// Tells the user how to get back on the latest Shorebird when
   /// [hasUpstream] is false.
   String get noUpstreamMessage {
+    if (_managed) return _selectInstall;
     final root = shorebirdEnv.shorebirdRoot.path;
     return '''
 Shorebird at $root is not on a branch that receives updates.
@@ -96,6 +121,7 @@ To get the latest Shorebird, run:
   /// we are not tracking stable, we should not check for newer versions of
   /// shorebird or try to auto-update.
   Future<bool> isTrackingStable() async {
+    if (_managed) return false;
     return (await git.currentBranch(directory: Directory(_workingDirectory))) ==
         'stable';
   }

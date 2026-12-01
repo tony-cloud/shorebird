@@ -21,6 +21,7 @@ import 'package:shorebird_cli/src/flutter_version_constraints.dart';
 import 'package:shorebird_cli/src/http_client/http_client.dart';
 import 'package:shorebird_cli/src/logging/logging.dart';
 import 'package:shorebird_cli/src/platform.dart';
+import 'package:shorebird_cli/src/security_profile.dart';
 import 'package:shorebird_cli/src/shorebird_env.dart';
 import 'package:shorebird_cli/src/shorebird_flutter.dart';
 import 'package:shorebird_cli/src/shorebird_process.dart';
@@ -29,6 +30,8 @@ import 'package:test/test.dart';
 import 'fakes.dart';
 import 'helpers.dart';
 import 'mocks.dart';
+
+class _MockPreviewLock extends Mock implements RandomAccessFile {}
 
 void main() {
   useTempWorkingDirectory();
@@ -66,6 +69,9 @@ void main() {
           shorebirdEnvRef.overrideWith(() => shorebirdEnv),
           shorebirdFlutterRef.overrideWith(() => shorebirdFlutter),
           shorebirdTracerRef.overrideWith(ShorebirdTracer.new),
+          toolchainSecurityRef.overrideWith(
+            () => ToolchainSecurity.load(shorebirdRoot),
+          ),
         },
       );
     }
@@ -382,6 +388,30 @@ void main() {
         );
       });
 
+      test(
+        'leaves staged extractions outside the preview limit and age sweep',
+        () {
+          final stage = preview(
+            'app',
+            '${Cache.previewStagingPrefix}test',
+            age: const Duration(days: 31),
+            isDirectory: true,
+          );
+          final entries = [
+            for (var i = 0; i < Cache.maxCachedPreviews; i++)
+              preview(
+                'app',
+                'linux_1.0.${i}_$i.preview',
+                age: Duration(days: i),
+              ),
+          ];
+
+          expect(prune(), isEmpty);
+          expect(stage.existsSync(), isTrue);
+          expect(entries.every((entry) => entry.existsSync()), isTrue);
+        },
+      );
+
       test('counts artifacts that share a name as one preview', () {
         final aab = preview(
           'app',
@@ -454,6 +484,87 @@ void main() {
         expect(orphan.existsSync(), isFalse);
         expect(kept.existsSync(), isTrue);
         expect(emptied.parent.existsSync(), isFalse);
+      });
+
+      test('preserves a stage created after the empty-directory check', () {
+        final stale = preview(
+          'app',
+          'linux_1.0.0_1.preview',
+          age: const Duration(days: 31),
+          isDirectory: true,
+        );
+        final app = stale.parent;
+        final root = app.parent;
+        final stage = Directory(
+          p.join(app.path, '${Cache.previewStagingPrefix}test'),
+        );
+        final appView = MockDirectory();
+        when(() => appView.path).thenReturn(app.path);
+        when(appView.listSync).thenAnswer((_) {
+          final snapshot = app.listSync();
+          if (snapshot.isEmpty) stage.createSync();
+          return snapshot;
+        });
+        when(
+          () => appView.deleteSync(recursive: any(named: 'recursive')),
+        ).thenAnswer((invocation) {
+          app.deleteSync(
+            recursive: invocation.namedArguments[#recursive] as bool,
+          );
+        });
+        final rootView = MockDirectory();
+        when(() => rootView.path).thenReturn(root.path);
+        when(rootView.existsSync).thenReturn(true);
+        when(rootView.listSync).thenReturn([appView]);
+
+        final io = IOOverrides.current!;
+        final removed = IOOverrides.runZoned(
+          prune,
+          createDirectory: (path) =>
+              path == root.path ? rootView : io.createDirectory(path),
+        );
+
+        expect(removed, [stale.path]);
+        expect(stage.existsSync(), isTrue);
+        verify(
+          () => appView.deleteSync(recursive: any(named: 'recursive')),
+        ).called(1);
+      });
+
+      test('ranks previews after a publisher releases the shared lock', () {
+        final stale = preview(
+          'app',
+          'linux_1.0.0_1.preview',
+          age: const Duration(days: 31),
+          isDirectory: true,
+        );
+        final app = stale.parent;
+        final lock = File(p.join(app.parent.path, '.shorebird-preview.lock'));
+        final stamp = File('${stale.path}${Cache.previewLastUsedSuffix}');
+        final replacement = Directory(
+          p.join(app.path, '${Cache.previewStagingPrefix}test'),
+        )..createSync();
+        File(p.join(replacement.path, 'replacement')).createSync();
+        final lockView = MockFile();
+        final handle = _MockPreviewLock();
+        when(() => lockView.openSync(mode: FileMode.append)).thenReturn(handle);
+        when(() => handle.lockSync(FileLock.blockingExclusive)).thenAnswer((_) {
+          // Publish while pruning waits to enter the critical section.
+          stale.deleteSync(recursive: true);
+          replacement.renameSync(stale.path);
+          stamp.setLastModifiedSync(now);
+        });
+
+        final io = IOOverrides.current!;
+        final removed = IOOverrides.runZoned(
+          prune,
+          createFile: (path) =>
+              path == lock.path ? lockView : io.createFile(path),
+        );
+
+        expect(removed, isEmpty);
+        expect(File(p.join(stale.path, 'replacement')).existsSync(), isTrue);
+        verify(() => handle.lockSync(FileLock.blockingExclusive)).called(1);
       });
 
       test('does nothing when no previews have been downloaded', () {

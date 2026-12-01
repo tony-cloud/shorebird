@@ -3,9 +3,7 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
-import 'dart:isolate';
 
-import 'package:archive/archive_io.dart';
 import 'package:collection/collection.dart';
 import 'package:mason_logger/mason_logger.dart';
 import 'package:meta/meta.dart';
@@ -13,6 +11,7 @@ import 'package:path/path.dart' as p;
 import 'package:retry/retry.dart';
 import 'package:shorebird_cli/src/artifact_manager.dart';
 import 'package:shorebird_cli/src/cache.dart';
+import 'package:shorebird_cli/src/cache_pruning.dart';
 import 'package:shorebird_cli/src/code_push_client_wrapper.dart';
 import 'package:shorebird_cli/src/commands/app_scoped_command.dart';
 import 'package:shorebird_cli/src/common_arguments.dart';
@@ -20,6 +19,7 @@ import 'package:shorebird_cli/src/config/shorebird_yaml.dart';
 import 'package:shorebird_cli/src/deployment_track.dart';
 import 'package:shorebird_cli/src/executables/devicectl/apple_device.dart';
 import 'package:shorebird_cli/src/executables/executables.dart';
+import 'package:shorebird_cli/src/extensions/directory.dart';
 import 'package:shorebird_cli/src/logging/logging.dart';
 import 'package:shorebird_cli/src/platform.dart';
 import 'package:shorebird_cli/src/platform/desktop_architecture.dart';
@@ -32,7 +32,8 @@ import 'package:shorebird_cli/src/shorebird_validator.dart';
 import 'package:shorebird_cli/src/third_party/flutter_tools/lib/flutter_tools.dart';
 import 'package:shorebird_code_push_client/shorebird_code_push_client.dart';
 import 'package:yaml/yaml.dart';
-import 'package:yaml_edit/yaml_edit.dart';
+
+typedef _ExtractedPreview = ({Directory app, File executable});
 
 /// Signals that the device being waited on has not come back yet, so [retry]
 /// schedules another look.
@@ -112,7 +113,7 @@ This is only applicable when previewing Android releases.''',
       ..addOption(
         'track',
         aliases: const ['channel'],
-        help: 'The track to preview.',
+        help: 'The track configured in the release to preview.',
         defaultsTo: DeploymentTrack.stable.channel,
       );
   }
@@ -514,7 +515,7 @@ This is only applicable when previewing Android releases.''',
     required DeploymentTrack track,
   }) async {
     const platform = ReleasePlatform.linux;
-    final appDirectory = await _downloadReleaseApp(
+    final preview = await _downloadReleaseApp(
       appId: appId,
       release: release,
       platform: platform,
@@ -526,21 +527,15 @@ This is only applicable when previewing Android releases.''',
 
     if (!await _useTrackOnApp(
       platform: platform,
-      appDirectory: appDirectory,
+      appDirectory: preview.app,
       track: track,
     )) {
       return ExitCode.software.code;
     }
 
-    DesktopArchitecture.validateBinary(
-      File(p.join(appDirectory.path, 'lib', 'libapp.so')),
-      DesktopArchitecture.native('linux'),
-    );
-    final executableFile = appDirectory.listSync().whereType<File>().first;
+    await process.run('chmod', ['+x', preview.executable.path]);
 
-    await process.run('chmod', ['+x', executableFile.path]);
-
-    return startAndForwardOutput(executableFile.path);
+    return startAndForwardOutput(preview.executable.path);
   }
 
   /// Downloads and runs the given [release] the given [appId] on Windows.
@@ -553,7 +548,7 @@ This is only applicable when previewing Android releases.''',
     required DeploymentTrack track,
   }) async {
     const platform = ReleasePlatform.windows;
-    final appDirectory = await _downloadReleaseApp(
+    final preview = await _downloadReleaseApp(
       appId: appId,
       release: release,
       platform: platform,
@@ -566,21 +561,13 @@ This is only applicable when previewing Android releases.''',
 
     if (!await _useTrackOnApp(
       platform: platform,
-      appDirectory: appDirectory,
+      appDirectory: preview.app,
       track: track,
     )) {
       return ExitCode.software.code;
     }
 
-    DesktopArchitecture.validateBinary(
-      File(p.join(appDirectory.path, 'data', 'app.so')),
-      DesktopArchitecture.native('windows'),
-    );
-    final exeFile = windows.findExecutable(
-      releaseDirectory: appDirectory,
-    );
-
-    return startAndForwardOutput(exeFile.path);
+    return startAndForwardOutput(preview.executable.path);
   }
 
   /// Installs and launches the release on macOS.
@@ -593,7 +580,7 @@ This is only applicable when previewing Android releases.''',
     required DeploymentTrack track,
   }) async {
     const platform = ReleasePlatform.macos;
-    final appDirectory = await _downloadReleaseApp(
+    final (app: appDirectory, executable: _) = await _downloadReleaseApp(
       appId: appId,
       release: release,
       platform: platform,
@@ -682,7 +669,7 @@ This is only applicable when previewing Android releases.''',
         release: release,
         artifact: releaseAabArtifact,
         platform: platform,
-        fileExtension: 'aab',
+        fileExtension: 'preview.aab',
       ),
     );
 
@@ -700,21 +687,22 @@ This is only applicable when previewing Android releases.''',
       }
     }
 
+    if (!await _useTrack(
+      track,
+      () => _requireAabTrack(aabFile, track),
+    )) {
+      return ExitCode.software.code;
+    }
+
     final apksPath = getArtifactPath(
       appId: appId,
       release: release,
       artifact: releaseAabArtifact,
       platform: platform,
-      fileExtension: 'apks',
+      fileExtension: 'preview.apks',
     );
 
     if (File(apksPath).existsSync()) File(apksPath).deleteSync();
-    if (!await _useTrack(
-      track,
-      () => setChannelOnAab(aabFile: aabFile, channel: track.channel),
-    )) {
-      return ExitCode.software.code;
-    }
 
     late String package;
     if (!await _runStep('Extracting metadata', () async {
@@ -786,10 +774,8 @@ This is only applicable when previewing Android releases.''',
     required DeploymentTrack track,
     String? deviceId,
   }) async {
-    await iosDeploy.installIfNeeded();
-
     const platform = ReleasePlatform.ios;
-    final runnerDirectory = await _downloadReleaseApp(
+    final (app: runnerDirectory, executable: _) = await _downloadReleaseApp(
       appId: appId,
       release: release,
       platform: platform,
@@ -805,6 +791,7 @@ This is only applicable when previewing Android releases.''',
       return ExitCode.software.code;
     }
 
+    await iosDeploy.installIfNeeded();
     try {
       var deviceLocateProgress = logger.progress('Locating device for run');
       AppleDevice? deviceForLaunch;
@@ -960,15 +947,14 @@ Skipping the ios-deploy fallback because it does not support iOS 17 or later.'''
     }
   }
 
-  /// Resolves the artifact path for the given parameters, and records the
-  /// artifact as used so [Cache.pruneUnusedPreviews] keeps it. Every preview
-  /// reaches its cached artifact through this path.
+  /// Resolves the artifact path and optionally records its use for pruning.
   String getArtifactPath({
     required String appId,
     required Release release,
     required ReleaseArtifact artifact,
     required ReleasePlatform platform,
     String? fileExtension,
+    bool recordUse = true,
   }) {
     final previewDirectory = cache.getPreviewDirectory(appId);
     final ext = fileExtension != null ? '.$fileExtension' : '';
@@ -976,15 +962,15 @@ Skipping the ios-deploy fallback because it does not support iOS 17 or later.'''
       previewDirectory.path,
       '${platform.name}_${release.version}_${artifact.id}$ext',
     );
-    cache.markPreviewUsed(path);
+    if (recordUse) cache.markPreviewUsed(path);
     return path;
   }
 
   /// Downloads the app artifact [arch] of [release] for [platform] into the
-  /// preview cache, unless it is already there, and returns its directory.
+  /// preview cache and returns the app and its validated executable.
   ///
   /// Throws [ProcessExit] if the artifact can't be fetched or downloaded.
-  Future<Directory> _downloadReleaseApp({
+  Future<_ExtractedPreview> _downloadReleaseApp({
     required String appId,
     required Release release,
     required ReleasePlatform platform,
@@ -1000,22 +986,28 @@ Skipping the ios-deploy fallback because it does not support iOS 17 or later.'''
       platform: platform,
     );
 
-    final appDirectory = Directory(
+    final cacheDirectory = Directory(
       getArtifactPath(
         appId: appId,
         release: release,
         artifact: artifact,
         platform: platform,
-        fileExtension: fileExtension,
+        fileExtension: 'preview',
+        recordUse: false,
       ),
     );
+    final appName =
+        '${p.basenameWithoutExtension(cacheDirectory.path)}'
+        '${fileExtension == null ? '' : '.$fileExtension'}';
 
-    await downloadAndExtractIfNeeded(
+    return _downloadAndExtractIfNeeded(
       artifact: artifact,
-      outputDirectory: appDirectory,
+      releaseId: release.id,
+      platform: platform,
+      cacheDirectory: cacheDirectory,
+      appName: appName,
       extract: extract,
     );
-    return appDirectory;
   }
 
   /// Runs [body] under a progress labeled [message], completing it with
@@ -1037,31 +1029,28 @@ Skipping the ios-deploy fallback because it does not support iOS 17 or later.'''
     }
   }
 
-  /// Points the app at [track]'s channel via [setChannel], under a
-  /// "Using <track> track" progress. Every platform goes through here so they
-  /// report the track, and fail, the same way.
+  /// Checks that [track] matches the track configured in the release.
   Future<bool> _useTrack(
     DeploymentTrack track,
-    Future<void> Function() setChannel,
-  ) => _runStep('Using $track track', setChannel);
+    Future<void> Function() verifyTrack,
+  ) => _runStep('Using $track track', verifyTrack);
 
-  /// [_useTrack] for an extracted [platform] app, see [setChannelOnApp].
   Future<bool> _useTrackOnApp({
     required ReleasePlatform platform,
     required Directory appDirectory,
     required DeploymentTrack track,
-  }) => _useTrack(
-    track,
-    () => setChannelOnApp(
-      platform: platform,
-      appDirectory: appDirectory,
-      channel: track.channel,
-    ),
-  );
+  }) => _useTrack(track, () async {
+    withPreviewCacheLock(appDirectory.parent.parent.parent, () {
+      final yaml = File(
+        p.joinAll([appDirectory.path, ..._shorebirdYamlPaths[platform]!]),
+      );
+      _requireBundledTrack(yaml, track);
+    });
+  });
 
   /// The path of shorebird.yaml inside an extracted app, relative to the
   /// app's root directory. Android is not listed: its shorebird.yaml lives
-  /// inside the .aab, see [setChannelOnAab].
+  /// inside the .aab, see [_requireAabTrack].
   static const _shorebirdYamlPaths = <ReleasePlatform, List<String>>{
     ReleasePlatform.linux: ['data', 'flutter_assets', 'shorebird.yaml'],
     ReleasePlatform.windows: ['data', 'flutter_assets', 'shorebird.yaml'],
@@ -1081,145 +1070,340 @@ Skipping the ios-deploy fallback because it does not support iOS 17 or later.'''
     ],
   };
 
-  /// Sets the channel property in the shorebird.yaml file inside the
-  /// extracted [platform] app whose root directory is [appDirectory].
-  Future<void> setChannelOnApp({
-    required ReleasePlatform platform,
-    required Directory appDirectory,
-    required String channel,
-  }) async {
-    await _maybeSetChannelInShorebirdYaml(
-      channel: channel,
-      shorebirdYamlFile: File(
-        p.joinAll([appDirectory.path, ..._shorebirdYamlPaths[platform]!]),
-      ),
-    );
-  }
-
-  /// Unzips the `.aab` and sets the channel property in the shorebird.yaml
-  /// file inside the base module and then re-zips the `.aab`.
-  Future<void> setChannelOnAab({
-    required File aabFile,
-    required String channel,
-  }) async {
-    // Getting the reference here since we cannot inside the isolate.
-    final extractZip = artifactManager.extractZip;
-
-    await Isolate.run(() async {
-      final tempDir = Directory.systemTemp.createTempSync();
-      final outputPath = p.join(tempDir.path, 'tmp.aab');
-
-      await extractZip(
+  /// Reads the configured track from a temporary extraction of the AAB.
+  Future<void> _requireAabTrack(File aabFile, DeploymentTrack track) async {
+    final temporary = Directory.systemTemp.createTempSync();
+    try {
+      await artifactManager.extractZip(
         zipFile: aabFile,
-        outputDirectory: Directory(outputPath),
+        outputDirectory: temporary,
       );
-
-      final shorebirdYamlFile = File(
+      final yaml = File(
         p.join(
-          outputPath,
+          temporary.path,
           'base',
           'assets',
           'flutter_assets',
           'shorebird.yaml',
         ),
       );
+      _requireBundledTrack(yaml, track);
+    } finally {
+      temporary.deleteTemporarySync();
+    }
+  }
 
-      final didUpdateShorebirdYaml = await _maybeSetChannelInShorebirdYaml(
-        channel: channel,
-        shorebirdYamlFile: shorebirdYamlFile,
+  static void _requireBundledTrack(File yaml, DeploymentTrack track) {
+    final channel = _readBundledChannel(yaml);
+    if (channel != track.channel) {
+      throw FormatException(
+        'This release uses the ${jsonEncode(channel)} track. '
+        'Set --track to that track, or choose a release configured for '
+        '${jsonEncode(track.channel)}.',
       );
-
-      if (!didUpdateShorebirdYaml) {
-        return;
-      }
-
-      // This is equivalent to `zip --no-dir-entries`
-      // Which does NOT create entries in the zip archive for directories.
-      // It's important to do this because bundletool expects the
-      // .aab not to contain any directories.
-      final tmpAabFile = File(p.join(tempDir.path, p.basename(aabFile.path)));
-      final encoder = ZipFileEncoder()..create(tmpAabFile.path);
-      for (final file in Directory(outputPath).listSync(recursive: true)) {
-        if (file is File) {
-          await encoder.addFile(
-            file,
-            file.path.replaceFirst('$outputPath${p.separator}', ''),
-          );
-        }
-      }
-      await encoder.close();
-
-      // Replace the existing preview artifact with the updated one.
-      tmpAabFile.copySync(aabFile.path);
-      tempDir.deleteSync(recursive: true);
-    });
+    }
   }
 
-  /// Sets the channel property in the shorebird.yaml file if none is set or
-  /// different from the provided channel.
-  static Future<bool> _maybeSetChannelInShorebirdYaml({
-    required String channel,
-    required File shorebirdYamlFile,
-  }) async {
-    if (!shorebirdYamlFile.existsSync()) {
-      throw Exception('Unable to find shorebird.yaml');
-    }
-
-    final yamlText = shorebirdYamlFile.readAsStringSync();
-    final yaml = loadYaml(yamlText) as YamlMap;
-    final yamlChannel = yaml['channel'];
-
-    if (yamlChannel == null && channel == DeploymentTrack.stable.channel) {
-      // We would be updating the channel to the default value.
-      return false;
-    }
-
-    if (yamlChannel == channel) {
-      // Updating this channel would be a no-op.
-      return false;
-    }
-
-    final yamlEditor = YamlEditor(yamlText)..update(['channel'], channel);
-    shorebirdYamlFile.writeAsStringSync(yamlEditor.toString(), flush: true);
-    return true;
-  }
-
-  /// Downloads the zipped [artifact] and extracts it into [outputDirectory]
-  /// (with [extract], defaulting to [ArtifactManager.extractZip]) unless the
-  /// directory already exists.
-  ///
-  /// Removes [outputDirectory] if the download or extraction fails so the
-  /// next run does not treat the partial download as a cached artifact.
-  /// Throws [ProcessExit] on failure.
-  @visibleForTesting
-  Future<void> downloadAndExtractIfNeeded({
+  /// Stages the archive and extracted app next to the cache entry. The
+  /// completion record and app are published together with a directory rename.
+  /// The record stays outside the app bundle and describes cache readiness.
+  Future<_ExtractedPreview> _downloadAndExtractIfNeeded({
     required ReleaseArtifact artifact,
-    required Directory outputDirectory,
+    required int releaseId,
+    required ReleasePlatform platform,
+    required Directory cacheDirectory,
+    required String appName,
     Future<void> Function(File archive, Directory outputDirectory)? extract,
   }) async {
-    if (outputDirectory.existsSync()) return;
+    const readyFileName = 'ready.json';
+    final readiness = jsonEncode({
+      'schema': 1,
+      'release_id': releaseId,
+      'artifact_id': artifact.id,
+      'platform': platform.name,
+      'arch': artifact.arch,
+      'hash': artifact.hash,
+      'size': artifact.size,
+    });
+    final appDirectory = Directory(p.join(cacheDirectory.path, appName));
+    final readyFile = File(p.join(cacheDirectory.path, readyFileName));
+
+    File? readReadyExecutable() {
+      try {
+        if (!readyFile.existsSync() ||
+            readyFile.readAsStringSync() != readiness) {
+          return null;
+        }
+        return _validatePreviewLayout(platform, appDirectory);
+      } on Object {
+        return null;
+      }
+    }
+
+    final parent = cacheDirectory.parent;
+    final previewsRoot = parent.parent;
+    Directory? stagingDirectory;
     try {
-      outputDirectory.createSync(recursive: true);
+      final cached = withPreviewCacheLock(previewsRoot, () {
+        final executable = readReadyExecutable();
+        if (executable != null) {
+          cache.markPreviewUsed(cacheDirectory.path);
+        } else {
+          // Pruning can remove an empty app directory before staging starts.
+          parent.createSync(recursive: true);
+          stagingDirectory = parent.createTempSync(Cache.previewStagingPrefix);
+        }
+        return executable;
+      });
+      if (cached != null) return (app: appDirectory, executable: cached);
+
+      final staging = stagingDirectory!;
+      final entry = Directory(p.join(staging.path, 'entry'));
+      final stagedApp = Directory(p.join(entry.path, appName))
+        ..createSync(recursive: true);
       final archiveFile = await artifactManager.downloadPresignedArtifact(
         artifact.url,
         expectedSize: artifact.size,
         message: 'Downloading ${artifact.arch}',
+        outputPath: p.join(staging.path, 'artifact.zip'),
       );
       if (extract != null) {
-        await extract(archiveFile, outputDirectory);
+        await extract(archiveFile, stagedApp);
       } else {
         await artifactManager.extractZip(
           zipFile: archiveFile,
-          outputDirectory: outputDirectory,
+          outputDirectory: stagedApp,
         );
       }
+      final stagedExecutable = _validatePreviewLayout(platform, stagedApp);
+      File(p.join(entry.path, readyFileName)).writeAsStringSync(
+        readiness,
+        flush: true,
+      );
+
+      final executable = withPreviewCacheLock(previewsRoot, () {
+        final cached = readReadyExecutable();
+        if (cached != null) {
+          cache.markPreviewUsed(cacheDirectory.path);
+          return cached;
+        }
+
+        // Replacing a nonempty directory is not portable. Move an invalid
+        // entry into our private workspace under the lock before publishing.
+        final path = cacheDirectory.path;
+        final existing = switch (FileSystemEntity.typeSync(
+          path,
+          followLinks: false,
+        )) {
+          FileSystemEntityType.directory => cacheDirectory,
+          FileSystemEntityType.file => File(path),
+          FileSystemEntityType.link => Link(path),
+          _ => null,
+        };
+        existing?.renameSync(p.join(staging.path, 'previous'));
+        entry.renameSync(path);
+        cache.markPreviewUsed(path);
+        return File(
+          p.join(
+            appDirectory.path,
+            p.relative(stagedExecutable.path, from: stagedApp.path),
+          ),
+        );
+      });
+      return (app: appDirectory, executable: executable);
     } on Exception catch (error) {
-      if (outputDirectory.existsSync()) {
-        outputDirectory.deleteSync(recursive: true);
-      }
       reportDownloadFailure(artifact, error);
+    } finally {
+      stagingDirectory?.deleteTemporarySync();
     }
   }
+
+  static File _linuxPreviewExecutable(Directory appDirectory) {
+    for (final file
+        in appDirectory.listSync(followLinks: false).whereType<File>()) {
+      final input = file.openSync();
+      try {
+        final magic = input.readSync(4);
+        if (const ListEquality<int>().equals(magic, [0x7f, 0x45, 0x4c, 0x46])) {
+          return file;
+        }
+      } finally {
+        input.closeSync();
+      }
+    }
+    throw const FormatException('The Linux app is missing its executable.');
+  }
+
+  static File _validatePreviewLayout(
+    ReleasePlatform platform,
+    Directory appDirectory,
+  ) {
+    File appFile(List<String> path) =>
+        File(p.joinAll([appDirectory.path, ...path]));
+
+    void requireFile(File file) {
+      if (!file.existsSync()) {
+        throw FormatException(
+          'The ${platform.displayName} app is missing '
+          '${p.relative(file.path, from: appDirectory.path)}.',
+        );
+      }
+    }
+
+    void requireExecutable(File file) {
+      if (FileSystemEntity.typeSync(file.path, followLinks: false) !=
+              FileSystemEntityType.file ||
+          file.lengthSync() == 0) {
+        throw FormatException(
+          'The ${platform.displayName} app has an invalid executable.',
+        );
+      }
+    }
+
+    final File executable;
+    switch (platform) {
+      case ReleasePlatform.linux:
+        final architecture = DesktopArchitecture.native('linux');
+        executable = _linuxPreviewExecutable(appDirectory);
+        DesktopArchitecture.validateBinary(executable, architecture);
+        DesktopArchitecture.validateBinary(
+          appFile(['lib', 'libapp.so']),
+          architecture,
+        );
+      case ReleasePlatform.windows:
+        final architecture = DesktopArchitecture.native('windows');
+        executable = windows.findExecutable(releaseDirectory: appDirectory);
+        requireExecutable(executable);
+        DesktopArchitecture.validateBinary(
+          executable,
+          architecture,
+          portableExecutable: true,
+        );
+        DesktopArchitecture.validateBinary(
+          appFile(['data', 'app.so']),
+          architecture,
+        );
+      case ReleasePlatform.ios:
+      case ReleasePlatform.macos:
+        final isMacos = platform == ReleasePlatform.macos;
+        final infoPlist = appFile([if (isMacos) 'Contents', 'Info.plist']);
+        requireFile(infoPlist);
+        final Object? executableName;
+        try {
+          executableName = Plist(
+            file: infoPlist,
+          ).properties['CFBundleExecutable'];
+        } on Object {
+          throw const FormatException('The app has an invalid Info.plist.');
+        }
+        if (executableName is! String ||
+            executableName.isEmpty ||
+            executableName == '.' ||
+            executableName == '..' ||
+            executableName.contains(RegExp(r'[/\\]'))) {
+          throw FormatException(
+            'The ${platform.displayName} app has an invalid '
+            'CFBundleExecutable.',
+          );
+        }
+        executable = appFile([
+          if (isMacos) ...['Contents', 'MacOS'],
+          executableName,
+        ]);
+        requireExecutable(executable);
+        final input = executable.openSync();
+        try {
+          final header = input.readSync(32);
+          if (header.length < 32 || !MachO.isMachOBytes(header)) {
+            throw const FormatException('The app executable is not Mach-O.');
+          }
+        } finally {
+          input.closeSync();
+        }
+      case ReleasePlatform.android:
+        throw ArgumentError.value(platform, 'platform');
+    }
+
+    _readBundledChannel(appFile(_shorebirdYamlPaths[platform]!));
+    return executable;
+  }
+
+  static String _readBundledChannel(File shorebirdYaml) {
+    if (!shorebirdYaml.existsSync()) {
+      throw Exception('Unable to find shorebird.yaml');
+    }
+    const invalidYaml = FormatException(
+      'The bundled shorebird.yaml is invalid. Rebuild the release with a '
+      'valid configuration.',
+    );
+    const invalidChannel = FormatException(
+      'The bundled shorebird.yaml has an invalid or ambiguous channel. '
+      'Rebuild the release with one unquoted top-level channel value, '
+      'such as "channel: staging", or omit the field for stable.',
+    );
+    final bytes = shorebirdYaml.readAsBytesSync();
+    final String source;
+    try {
+      source = utf8.decode(bytes);
+    } on FormatException {
+      throw invalidYaml;
+    }
+
+    // The updater reads physical lines and trims the parts at the first colon.
+    // Retain a BOM for that comparison because Dart's UTF-8 decoder drops it.
+    final lines = source.split('\n');
+    if (bytes.length >= 3 &&
+        bytes[0] == 0xef &&
+        bytes[1] == 0xbb &&
+        bytes[2] == 0xbf) {
+      lines[0] = '\uFEFF${lines.first}';
+    }
+    String? updaterChannel;
+    for (final line in lines) {
+      final colon = line.indexOf(':');
+      if (colon < 0 ||
+          line.substring(0, colon).replaceAll(_updaterYamlTrim, '') !=
+              'channel') {
+        continue;
+      }
+      if (updaterChannel != null) throw invalidChannel;
+      updaterChannel = line
+          .substring(colon + 1)
+          .replaceAll(_updaterYamlTrim, '');
+    }
+
+    final Object? yaml;
+    try {
+      yaml = loadYaml(source);
+    } on YamlException {
+      throw invalidYaml;
+    }
+    if (yaml is! YamlMap) throw invalidYaml;
+    final appId = yaml['app_id'];
+    if (appId is! String || appId.isEmpty) throw invalidYaml;
+
+    if (updaterChannel == null && !yaml.containsKey('channel')) {
+      return DeploymentTrack.stable.channel;
+    }
+    final channel = yaml['channel'];
+    if (channel is! String ||
+        channel != updaterChannel ||
+        CommonArguments.nameError(
+              label: 'Track name',
+              value: channel,
+              maxLength: CommonArguments.trackNameMaxLength,
+            ) !=
+            null) {
+      throw invalidChannel;
+    }
+    return channel;
+  }
+
+  // Rust's str::trim uses the Unicode White_Space property.
+  static final _updaterYamlTrim = RegExp(
+    r'^\p{White_Space}+|\p{White_Space}+$',
+    unicode: true,
+  );
 
   /// Logs a failed download of [artifact] and throws [ProcessExit].
   Never reportDownloadFailure(ReleaseArtifact artifact, Object error) {

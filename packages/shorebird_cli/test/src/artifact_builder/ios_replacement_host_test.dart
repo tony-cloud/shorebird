@@ -8,6 +8,7 @@ import 'package:scoped_deps/scoped_deps.dart';
 import 'package:shorebird_cli/src/artifact_builder/artifact_builder.dart';
 import 'package:shorebird_cli/src/artifact_builder/ios_replacement_host.dart';
 import 'package:shorebird_cli/src/engine_config.dart';
+import 'package:shorebird_cli/src/security_profile.dart';
 import 'package:shorebird_cli/src/shorebird_artifacts.dart';
 import 'package:shorebird_cli/src/shorebird_process.dart';
 import 'package:test/test.dart';
@@ -184,6 +185,9 @@ void main() {
         processRef.overrideWith(() => process),
         engineConfigRef.overrideWith(
           () => engineConfig ?? const EngineConfig.empty(),
+        ),
+        toolchainSecurityRef.overrideWith(
+          () => ToolchainSecurity.legacyToolchain,
         ),
       },
     );

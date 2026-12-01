@@ -3,6 +3,7 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:ffi' show Abi;
 import 'dart:io' hide Platform;
+import 'dart:typed_data';
 
 import 'package:archive/archive_io.dart';
 import 'package:args/args.dart';
@@ -36,6 +37,7 @@ import 'package:test/test.dart';
 
 import '../helpers.dart';
 import '../mocks.dart';
+import '../platform/apple/macho_fixture.dart' as macho_fixture;
 
 void main() {
   useTempWorkingDirectory();
@@ -48,6 +50,14 @@ void main() {
     const androidArtifactId = 21;
     const iosArtifactId = 12;
     const macosArtifactId = 13;
+    const stableTrackMismatch =
+        'FormatException: This release uses the "stable" track. '
+        'Set --track to that track, or choose a release configured '
+        'for "staging".';
+
+    String previewYaml({String? channel}) => channel == null
+        ? 'app_id: $appId'
+        : 'app_id: $appId\nchannel: $channel\n';
 
     late AppMetadata app;
     late AppleDevice appleDevice;
@@ -66,27 +76,86 @@ void main() {
     late ShorebirdValidator shorebirdValidator;
     late PreviewCommand command;
 
-    String iosRunnerPath() {
-      final platformName = ReleasePlatform.ios.name;
+    String previewEntryPath(ReleasePlatform platform, int artifactId) => p.join(
+      previewDirectory.path,
+      '${platform.name}_${releaseVersion}_$artifactId.preview',
+    );
+
+    String previewAppPath(
+      ReleasePlatform platform,
+      int artifactId, {
+      String extension = '',
+    }) {
+      final entryPath = previewEntryPath(platform, artifactId);
       return p.join(
-        previewDirectory.path,
-        '${platformName}_${releaseVersion}_$iosArtifactId.app',
+        entryPath,
+        '${p.basenameWithoutExtension(entryPath)}$extension',
       );
     }
 
-    String macosAppPath() {
-      final platformName = ReleasePlatform.macos.name;
-      return p.join(
-        previewDirectory.path,
-        '${platformName}_${releaseVersion}_$macosArtifactId.app',
-      );
+    String iosRunnerPath() =>
+        previewAppPath(ReleasePlatform.ios, iosArtifactId, extension: '.app');
+
+    String macosAppPath() => previewAppPath(
+      ReleasePlatform.macos,
+      macosArtifactId,
+      extension: '.app',
+    );
+
+    Future<File> stagePreviewDownload(Invocation invocation) async =>
+        File(invocation.namedArguments[#outputPath] as String)
+          ..writeAsStringSync('zip');
+
+    void stubPreviewDownload() {
+      when(
+        () => artifactManager.downloadPresignedArtifact(
+          any(),
+          expectedSize: any(named: 'expectedSize'),
+          message: any(named: 'message'),
+          outputPath: any(named: 'outputPath'),
+        ),
+      ).thenAnswer(stagePreviewDownload);
+    }
+
+    void writeApplePreviewApp(
+      Directory appDirectory,
+      List<String> yamlPath, {
+      bool macos = false,
+      bool includeYaml = true,
+      String? channel,
+    }) {
+      final contents = macos ? ['Contents'] : <String>[];
+      File(p.joinAll([appDirectory.path, ...contents, 'Info.plist']))
+        ..createSync(recursive: true)
+        ..writeAsStringSync('''
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict><key>CFBundleExecutable</key><string>Runner</string></dict>
+</plist>
+''');
+      File(
+          p.joinAll([
+            appDirectory.path,
+            ...contents,
+            if (macos) 'MacOS',
+            'Runner',
+          ]),
+        )
+        ..createSync(recursive: true)
+        ..writeAsBytesSync(macho_fixture.image());
+      if (includeYaml) {
+        File(p.joinAll([appDirectory.path, ...yamlPath]))
+          ..createSync(recursive: true)
+          ..writeAsStringSync(previewYaml(channel: channel), flush: true);
+      }
     }
 
     String aabPath() {
       final platformName = ReleasePlatform.android.name;
       return p.join(
         previewDirectory.path,
-        '${platformName}_${releaseVersion}_$androidArtifactId.aab',
+        '${platformName}_${releaseVersion}_$androidArtifactId.preview.aab',
       );
     }
 
@@ -94,22 +163,36 @@ void main() {
       final platformName = ReleasePlatform.android.name;
       return p.join(
         previewDirectory.path,
-        '${platformName}_${releaseVersion}_$androidArtifactId.apks',
+        '${platformName}_${releaseVersion}_$androidArtifactId.preview.apks',
       );
     }
 
-    File setupIOSShorebirdYaml() =>
-        File(
-            p.join(
-              iosRunnerPath(),
-              'Frameworks',
-              'App.framework',
-              'flutter_assets',
-              'shorebird.yaml',
-            ),
-          )
-          ..createSync(recursive: true)
-          ..writeAsStringSync('app_id: $appId', flush: true);
+    const iosYamlPath = [
+      'Frameworks',
+      'App.framework',
+      'flutter_assets',
+      'shorebird.yaml',
+    ];
+
+    File setupIOSShorebirdYaml({
+      bool includeYaml = true,
+      String? channel,
+    }) {
+      when(
+        () => artifactManager.extractZip(
+          zipFile: any(named: 'zipFile'),
+          outputDirectory: any(named: 'outputDirectory'),
+        ),
+      ).thenAnswer((invocation) async {
+        writeApplePreviewApp(
+          invocation.namedArguments[#outputDirectory] as Directory,
+          iosYamlPath,
+          includeYaml: includeYaml,
+          channel: channel,
+        );
+      });
+      return File(p.joinAll([iosRunnerPath(), ...iosYamlPath]));
+    }
 
     Future<void> setupAndroidShorebirdYaml(Invocation invocation) async {
       File(
@@ -125,14 +208,15 @@ void main() {
         ..writeAsStringSync('app_id: $appId', flush: true);
     }
 
-    Future<File> createAabFile({required String? channel}) async {
+    Future<File> createAabFile({
+      required String? channel,
+      String? yaml,
+    }) async {
       final tempDir = Directory.systemTemp.createTempSync();
+      addTearDown(() => tempDir.deleteSync(recursive: true));
       final aabDirectory = Directory(p.join(tempDir.path, 'app-release'))
         ..createSync(recursive: true);
-      final yamlContents = [
-        'app_id: $appId\n',
-        if (channel != null) 'channel: $channel\n',
-      ].join();
+      final yamlContents = yaml ?? previewYaml(channel: channel);
       File(
           p.join(
             aabDirectory.path,
@@ -160,26 +244,6 @@ void main() {
       await ZipFileEncoder().zipDirectory(aabDirectory, filename: aabPath());
 
       return File(aabPath());
-    }
-
-    Future<File> shorebirdYamlFileFromAab(File aab) async {
-      final tempDir = Directory.systemTemp.createTempSync();
-      final aabDirectory = Directory(p.join(tempDir.path, 'app-release'))
-        ..createSync(recursive: true);
-
-      await artifactManager.extractZip(
-        zipFile: aab,
-        outputDirectory: aabDirectory,
-      );
-      return File(
-        p.join(
-          aabDirectory.path,
-          'base',
-          'assets',
-          'flutter_assets',
-          'shorebird.yaml',
-        ),
-      );
     }
 
     R runWithOverrides<R>(
@@ -240,11 +304,15 @@ void main() {
       platform = TestNativePlatform(
         operatingSystem: unsupportedOperatingSystem,
       );
-      previewDirectory = Directory.systemTemp.createTempSync();
+      final previewsRoot = Directory.systemTemp.createTempSync();
+      addTearDown(() => previewsRoot.deleteSync(recursive: true));
+      previewDirectory = Directory(p.join(previewsRoot.path, appId))
+        ..createSync();
       progress = MockProgress();
       release = MockRelease();
       releaseArtifact = MockReleaseArtifact();
       when(() => releaseArtifact.size).thenReturn(3);
+      when(() => releaseArtifact.hash).thenReturn('release hash');
       shorebirdEnv = MockShorebirdEnv();
       shorebirdValidator = MockShorebirdValidator();
       command = PreviewCommand()
@@ -837,118 +905,124 @@ void main() {
         },
       );
 
-      group('setChannelOnAab', () {
-        late File aabFile;
-
+      group('bundled track', () {
         setUp(() {
           artifactManager = ArtifactManager();
         });
 
-        group('when channel is not set', () {
-          group('when target channel is  production', () {
-            test('does not change shorebird.yaml', () async {
-              aabFile = await createAabFile(channel: null);
-              await runWithOverrides(
-                () => command.setChannelOnAab(
-                  aabFile: aabFile,
-                  channel: DeploymentTrack.stable.channel,
+        final matching = [
+          (
+            'omitted channel',
+            track.channel,
+            'app_id: $appId\n# channel: staging\n',
+          ),
+          (
+            'plain custom channel',
+            'team-preview',
+            previewYaml(channel: 'team-preview'),
+          ),
+          (
+            'spaced channel with CRLF line endings',
+            DeploymentTrack.staging.channel,
+            '  app_id: $appId\r\n  channel  :   staging   \r\n',
+          ),
+        ];
+        for (final (label, channel, yaml) in matching) {
+          test('preserves the AAB for a matching $label', () async {
+            final aab = await createAabFile(channel: null, yaml: yaml);
+            final original = aab.readAsBytesSync();
+            when(() => argResults['track']).thenReturn(channel);
+
+            expect(await runWithOverrides(command.run), ExitCode.success.code);
+
+            expect(aab.readAsBytesSync(), original);
+            verify(
+              () => bundletool.buildApks(bundle: aab.path, output: apksPath()),
+            ).called(1);
+          });
+        }
+
+        test('rejects a different track before building APKs', () async {
+          final aab = await createAabFile(channel: null);
+          final original = aab.readAsBytesSync();
+          final cachedApks = File(apksPath())..writeAsStringSync('previous');
+          when(
+            () => argResults['track'],
+          ).thenReturn(DeploymentTrack.staging.channel);
+
+          expect(await runWithOverrides(command.run), ExitCode.software.code);
+
+          expect(aab.readAsBytesSync(), original);
+          expect(cachedApks.readAsStringSync(), 'previous');
+          verify(() => progress.fail(stableTrackMismatch)).called(1);
+          verifyNever(() => bundletool.getPackageName(any()));
+          verifyNever(() => bundletool.installApks(apks: any(named: 'apks')));
+        });
+
+        final ambiguous = [
+          ('inline comment', 'staging', 'channel: staging # team preview'),
+          ('explicit null', 'stable', 'channel: null'),
+          ('quoted channel', 'staging', 'channel: "staging"'),
+          ('multiline channel', 'staging', 'channel: >-\n  staging'),
+          (
+            'duplicate channel',
+            'staging',
+            'channel: staging\nchannel: staging',
+          ),
+          ('nested channel', 'stable', 'other:\n  channel: staging'),
+          ('quoted key', 'staging', '"channel": staging'),
+          ('U+0085 channel suffix', 'staging\u0085', 'channel: staging\u0085'),
+          ('U+00A0 channel suffix', 'staging\u00A0', 'channel: staging\u00A0'),
+          ('channel containing a sequence', 'stable', 'channel: [broken]'),
+        ];
+        for (final (label, requested, field) in ambiguous) {
+          test('rejects a bundled $label before building APKs', () async {
+            final aab = await createAabFile(
+              channel: null,
+              yaml: 'app_id: $appId\n$field\n',
+            );
+            final original = aab.readAsBytesSync();
+            final cachedApks = File(apksPath())..writeAsStringSync('previous');
+            when(() => argResults['track']).thenReturn(requested);
+
+            expect(await runWithOverrides(command.run), ExitCode.software.code);
+
+            expect(aab.readAsBytesSync(), original);
+            expect(cachedApks.readAsStringSync(), 'previous');
+            verify(
+              () => progress.fail(
+                any(
+                  that: contains(
+                    'Rebuild the release with one unquoted '
+                    'top-level channel value',
+                  ),
                 ),
-              );
-
-              final updatedShorebirdYamlFile = await shorebirdYamlFileFromAab(
-                aabFile,
-              );
-              expect(
-                updatedShorebirdYamlFile.readAsStringSync(),
-                'app_id: $appId\n',
-              );
-            });
-          });
-
-          group('when target channel is not production', () {
-            test('sets shorebird.yaml channel to target channel', () async {
-              aabFile = await createAabFile(channel: null);
-              await runWithOverrides(
-                () =>
-                    command.setChannelOnAab(aabFile: aabFile, channel: 'live'),
-              );
-
-              final updatedShorebirdYamlFile = await shorebirdYamlFileFromAab(
-                aabFile,
-              );
-              expect(updatedShorebirdYamlFile.readAsStringSync(), '''
-app_id: $appId
-channel: live
-''');
-            });
-          });
-        });
-
-        group('when channel is set to target channel', () {
-          test('does not attempt to set channel', () async {
-            aabFile = await createAabFile(channel: track.channel);
-            final originalModificationTime = aabFile.statSync().modified;
-            await runWithOverrides(
-              () => command.setChannelOnAab(
-                aabFile: aabFile,
-                channel: track.channel,
               ),
-            );
-
-            final updatedShorebirdYamlFile = await shorebirdYamlFileFromAab(
-              aabFile,
-            );
-            expect(updatedShorebirdYamlFile.readAsStringSync(), '''
-app_id: $appId
-channel: ${track.channel}
-''');
-            // Verify that we didn't touch the file.
-            expect(originalModificationTime, aabFile.statSync().modified);
+            ).called(1);
+            verifyNever(() => bundletool.getPackageName(any()));
+            verifyNever(() => bundletool.installApks(apks: any(named: 'apks')));
           });
-        });
+        }
 
-        group('when channel is set to a different channel', () {
-          test('sets shorebird.yaml channel to target channel', () async {
-            aabFile = await createAabFile(channel: 'dev');
-            await runWithOverrides(
-              () => command.setChannelOnAab(
-                aabFile: aabFile,
-                channel: track.channel,
-              ),
+        test(
+          'rejects a BOM-prefixed channel the updater does not see',
+          () async {
+            final aab = await createAabFile(
+              channel: null,
+              yaml: '\uFEFFchannel: staging\napp_id: $appId\n',
             );
+            final original = aab.readAsBytesSync();
+            when(
+              () => argResults['track'],
+            ).thenReturn(DeploymentTrack.staging.channel);
 
-            final updatedShorebirdYamlFile = await shorebirdYamlFileFromAab(
-              aabFile,
-            );
-            expect(updatedShorebirdYamlFile.readAsStringSync(), '''
-app_id: $appId
-channel: ${track.channel}
-''');
-          });
+            expect(await runWithOverrides(command.run), ExitCode.software.code);
 
-          test('re-zipped AAB uses forward slashes in entry names', () async {
-            aabFile = await createAabFile(channel: 'dev');
-            await runWithOverrides(
-              () => command.setChannelOnAab(
-                aabFile: aabFile,
-                channel: track.channel,
-              ),
-            );
-
-            // Verify all ZIP entry names use forward slashes per the
-            // ZIP spec. On Windows, without normalization, entries would
-            // contain backslashes which breaks bundletool.
-            final bytes = aabFile.readAsBytesSync();
-            final archive = ZipDecoder().decodeBytes(bytes);
-            for (final file in archive.files) {
-              expect(
-                file.name,
-                isNot(contains(r'\')),
-                reason: 'ZIP entry "${file.name}" contains backslash',
-              );
-            }
-          });
-        });
+            expect(aab.readAsBytesSync(), original);
+            verifyNever(() => bundletool.getPackageName(any()));
+            verifyNever(() => bundletool.installApks(apks: any(named: 'apks')));
+          },
+        );
       });
 
       group('when querying for release artifact fails', () {
@@ -1046,6 +1120,34 @@ channel: ${track.channel}
           ).called(1);
         });
       });
+
+      test(
+        'downloads a fresh AAB when only the older preview cache exists',
+        () async {
+          final oldAab = File(aabPath().replaceFirst('.preview.aab', '.aab'))
+            ..writeAsStringSync('older preview');
+          stubPreviewDownload();
+          when(
+            () => artifactManager.extractZip(
+              zipFile: any(named: 'zipFile'),
+              outputDirectory: any(named: 'outputDirectory'),
+            ),
+          ).thenAnswer(setupAndroidShorebirdYaml);
+
+          expect(await runWithOverrides(command.run), ExitCode.success.code);
+
+          expect(File(aabPath()).readAsStringSync(), 'zip');
+          expect(oldAab.readAsStringSync(), 'older preview');
+          verify(
+            () => artifactManager.downloadPresignedArtifact(
+              releaseArtifactUrl,
+              expectedSize: 3,
+              message: 'Downloading app',
+              outputPath: aabPath(),
+            ),
+          ).called(1);
+        },
+      );
 
       group('when extracting metadata fails', () {
         setUp(() {
@@ -1786,20 +1888,8 @@ channel: ${track.channel}
         when(() => appleDevice.name).thenReturn('iPhone 12');
         when(() => appleDevice.udid).thenReturn('12345678-1234567890ABCDEF');
         when(() => argResults['platform']).thenReturn(releasePlatform.name);
-        when(
-          () => artifactManager.downloadPresignedArtifact(
-            any(),
-            expectedSize: any(named: 'expectedSize'),
-            message: any(named: 'message'),
-            outputPath: any(named: 'outputPath'),
-          ),
-        ).thenAnswer((_) async => File(''));
-        when(
-          () => artifactManager.extractZip(
-            zipFile: any(named: 'zipFile'),
-            outputDirectory: any(named: 'outputDirectory'),
-          ),
-        ).thenAnswer((_) async {});
+        stubPreviewDownload();
+        setupIOSShorebirdYaml();
 
         when(
           () => devicectl.deviceForLaunch(deviceId: any(named: 'deviceId')),
@@ -1924,17 +2014,20 @@ channel: ${track.channel}
         });
       });
 
-      group('when unable to find shorebird.yaml', () {
-        test('exits with code 70', () async {
-          final result = await runWithOverrides(command.run);
-          expect(result, equals(ExitCode.software.code));
-          verify(
-            () => progress.fail('Exception: Unable to find shorebird.yaml'),
-          ).called(1);
-          verifyNever(
-            () => iosDeploy.installAndLaunchApp(bundlePath: iosRunnerPath()),
-          );
-        });
+      test('refuses to publish an iOS app without shorebird.yaml', () async {
+        setupIOSShorebirdYaml(includeYaml: false);
+
+        await expectLater(
+          runWithOverrides(command.run),
+          throwsA(isA<ProcessExit>()),
+        );
+        expect(previewDirectory.listSync(), isEmpty);
+        verifyNever(
+          () => iosDeploy.installAndLaunchApp(
+            bundlePath: any(named: 'bundlePath'),
+            deviceId: any(named: 'deviceId'),
+          ),
+        );
       });
 
       group('when device-id arg is provided', () {
@@ -2259,24 +2352,15 @@ channel: ${track.channel}
         });
       });
 
-      group('when install/launch succeeds (staging)', () {
+      group('when the iOS release uses staging', () {
         late File shorebirdYaml;
         setUp(() {
           when(
             () => argResults['track'],
           ).thenReturn(DeploymentTrack.staging.channel);
-          shorebirdYaml =
-              File(
-                  p.join(
-                    iosRunnerPath(),
-                    'Frameworks',
-                    'App.framework',
-                    'flutter_assets',
-                    'shorebird.yaml',
-                  ),
-                )
-                ..createSync(recursive: true)
-                ..writeAsStringSync('app_id: $appId', flush: true);
+          shorebirdYaml = setupIOSShorebirdYaml(
+            channel: DeploymentTrack.staging.channel,
+          );
           when(
             () => iosDeploy.installAndLaunchApp(
               bundlePath: any(named: 'bundlePath'),
@@ -2285,21 +2369,46 @@ channel: ${track.channel}
           ).thenAnswer((_) async => ExitCode.success.code);
         });
 
-        test('exits with code 0', () async {
+        test('installs and preserves the bundled config', () async {
           final result = await runWithOverrides(command.run);
           expect(result, equals(ExitCode.success.code));
           verify(
             () => iosDeploy.installAndLaunchApp(bundlePath: iosRunnerPath()),
           ).called(1);
           expect(
-            shorebirdYaml.readAsStringSync(),
-            equals('''
-app_id: $appId
-channel: ${DeploymentTrack.staging.channel}
-'''),
+            shorebirdYaml.readAsBytesSync(),
+            utf8.encode(previewYaml(channel: DeploymentTrack.staging.channel)),
           );
         });
       });
+
+      test(
+        'rejects a different track without changing the iOS bundle',
+        () async {
+          final shorebirdYaml = setupIOSShorebirdYaml();
+          when(
+            () => argResults['track'],
+          ).thenReturn(DeploymentTrack.staging.channel);
+
+          expect(await runWithOverrides(command.run), ExitCode.software.code);
+
+          expect(shorebirdYaml.readAsBytesSync(), utf8.encode(previewYaml()));
+          verify(() => progress.fail(stableTrackMismatch)).called(1);
+          verifyNever(() => iosDeploy.installIfNeeded());
+          verifyNever(
+            () => devicectl.installAndLaunchApp(
+              runnerAppDirectory: any(named: 'runnerAppDirectory'),
+              device: any(named: 'device'),
+            ),
+          );
+          verifyNever(
+            () => iosDeploy.installAndLaunchApp(
+              bundlePath: any(named: 'bundlePath'),
+              deviceId: any(named: 'deviceId'),
+            ),
+          );
+        },
+      );
 
       group('when fetching the artifact fails', () {
         setUp(() {
@@ -2356,7 +2465,7 @@ channel: ${DeploymentTrack.staging.channel}
 
         test('does not warn since the user explicitly asked for iOS', () async {
           final exitCode = await runWithOverrides(command.run);
-          expect(exitCode, equals(ExitCode.software.code));
+          expect(exitCode, equals(ExitCode.success.code));
 
           verifyNever(
             () => logger.warn(
@@ -2422,12 +2531,23 @@ channel: ${DeploymentTrack.staging.channel}
       const releaseArtifactUrl = 'https://example.com/Release.zip';
       const releaseArtifactId = 42;
 
-      late File releaseArtifactFile;
+      String entryPath() =>
+          previewEntryPath(ReleasePlatform.linux, releaseArtifactId);
+
+      String executablePath() => p.join(
+        previewAppPath(ReleasePlatform.linux, releaseArtifactId),
+        executableName,
+      );
+
       late ReleaseArtifact linuxReleaseArtifact;
       late ShorebirdProcess shorebirdProcess;
       late Process process;
 
-      void setupPreviewArtifact({required Directory baseDirectory}) {
+      void setupPreviewArtifact(
+        Directory baseDirectory, {
+        bool includeExecutable = true,
+        String? channel,
+      }) {
         File(p.join(baseDirectory.path, 'lib', 'libapp.so'))
           ..createSync(recursive: true)
           ..writeAsBytesSync(desktopElfHeader());
@@ -2440,10 +2560,12 @@ channel: ${DeploymentTrack.staging.channel}
             ),
           )
           ..createSync(recursive: true)
-          ..writeAsStringSync('app_id: $appId', flush: true);
-        File(
-          p.join(baseDirectory.path, executableName),
-        ).createSync(recursive: true);
+          ..writeAsStringSync(previewYaml(channel: channel), flush: true);
+        if (includeExecutable) {
+          File(p.join(baseDirectory.path, executableName))
+            ..createSync(recursive: true)
+            ..writeAsBytesSync(desktopElfHeader());
+        }
       }
 
       R runWithOverrides<R>(
@@ -2477,11 +2599,21 @@ channel: ${DeploymentTrack.staging.channel}
         process = MockProcess();
         linuxReleaseArtifact = MockReleaseArtifact();
         when(() => linuxReleaseArtifact.size).thenReturn(3);
+        when(() => linuxReleaseArtifact.hash).thenReturn('linux release hash');
 
         platform = platform.copyWith(operatingSystem: NativePlatform.linux);
 
-        final tempDir = Directory.systemTemp.createTempSync();
-        releaseArtifactFile = File(p.join(tempDir.path, 'Release.zip'));
+        stubPreviewDownload();
+        when(
+          () => artifactManager.extractZip(
+            zipFile: any(named: 'zipFile'),
+            outputDirectory: any(named: 'outputDirectory'),
+          ),
+        ).thenAnswer((invocation) async {
+          setupPreviewArtifact(
+            invocation.namedArguments[#outputDirectory] as Directory,
+          );
+        });
 
         when(
           () => process.stdout,
@@ -2580,8 +2712,9 @@ channel: ${DeploymentTrack.staging.channel}
         });
       });
 
-      group('when downloading release artifact fails', () {
-        setUp(() {
+      test(
+        'a failed download leaves no staged archive or ready entry',
+        () async {
           when(
             () => artifactManager.downloadPresignedArtifact(
               any(),
@@ -2589,11 +2722,11 @@ channel: ${DeploymentTrack.staging.channel}
               message: any(named: 'message'),
               outputPath: any(named: 'outputPath'),
             ),
-          ).thenThrow(Exception('oops'));
-        });
+          ).thenAnswer((invocation) async {
+            await stagePreviewDownload(invocation);
+            throw Exception('oops');
+          });
 
-        test('logs the failure, removes the partial download, and throws '
-            'ProcessExit', () async {
           await expectLater(
             runWithOverrides(command.run),
             throwsA(isA<ProcessExit>()),
@@ -2603,6 +2736,7 @@ channel: ${DeploymentTrack.staging.channel}
               releaseArtifactUrl,
               expectedSize: 3,
               message: 'Downloading app',
+              outputPath: any(named: 'outputPath'),
             ),
           ).called(1);
           verify(
@@ -2610,136 +2744,262 @@ channel: ${DeploymentTrack.staging.channel}
               'Failed to download the app artifact: Exception: oops',
             ),
           ).called(1);
-          verify(
-            () => logger.info('Re-run the command to try the download again.'),
-          ).called(1);
-          // Nothing should be left behind that a later run would treat as a
-          // cached artifact.
-          expect(previewDirectory.listSync(recursive: true), isEmpty);
-        });
-      });
+          expect(previewDirectory.listSync(), isEmpty);
+          verifyNever(() => shorebirdProcess.start(any(), any()));
+        },
+      );
 
-      group('when setting channel on app fails', () {
-        setUp(() {
-          when(
-            () => artifactManager.downloadPresignedArtifact(
-              any(),
-              expectedSize: any(named: 'expectedSize'),
-              message: any(named: 'message'),
-              outputPath: any(named: 'outputPath'),
-            ),
-          ).thenAnswer((_) async => releaseArtifactFile);
-          when(
-            () => artifactManager.extractZip(
-              zipFile: any(named: 'zipFile'),
-              outputDirectory: any(named: 'outputDirectory'),
-            ),
-          ).thenAnswer((_) async {});
-        });
-
-        test('returns code 70', () async {
-          final result = await runWithOverrides(command.run);
-          expect(result, equals(ExitCode.software.code));
-          verify(
-            () => progress.fail('Exception: Unable to find shorebird.yaml'),
-          ).called(1);
-        });
-      });
-
-      group('when preview artifact is not cached', () {
-        setUp(() {
-          when(
-            () => artifactManager.downloadPresignedArtifact(
-              any(),
-              expectedSize: any(named: 'expectedSize'),
-              message: any(named: 'message'),
-              outputPath: any(named: 'outputPath'),
-            ),
-          ).thenAnswer((_) async => releaseArtifactFile);
+      test(
+        'retries an interrupted extraction and reuses the ready entry',
+        () async {
+          var extractionCount = 0;
           when(
             () => artifactManager.extractZip(
               zipFile: any(named: 'zipFile'),
               outputDirectory: any(named: 'outputDirectory'),
             ),
           ).thenAnswer((invocation) async {
-            final outDirectory =
+            final archive = invocation.namedArguments[#zipFile] as File;
+            final output =
                 invocation.namedArguments[#outputDirectory] as Directory;
-            setupPreviewArtifact(baseDirectory: outDirectory);
+            expect(archive.existsSync(), isTrue);
+            expect(Directory(entryPath()).existsSync(), isFalse);
+            setupPreviewArtifact(output);
+            if (extractionCount++ == 0) throw Exception('interrupted');
           });
+
+          await expectLater(
+            runWithOverrides(command.run),
+            throwsA(isA<ProcessExit>()),
+          );
+          expect(previewDirectory.listSync(), isEmpty);
+          verifyNever(() => shorebirdProcess.start(any(), any()));
+
+          expect(await runWithOverrides(command.run), ExitCode.success.code);
+          expect(await runWithOverrides(command.run), ExitCode.success.code);
+
+          expect(extractionCount, 2);
+          expect(previewDirectory.listSync().map((entity) => entity.path), [
+            entryPath(),
+          ]);
+          verify(() => shorebirdProcess.start(executablePath(), [])).called(2);
+          verify(() => logger.info('hello world')).called(2);
+          verify(() => logger.err('hello error')).called(2);
+        },
+      );
+
+      test(
+        'rejects an archive without the Linux executable before publishing',
+        () async {
+          when(
+            () => artifactManager.extractZip(
+              zipFile: any(named: 'zipFile'),
+              outputDirectory: any(named: 'outputDirectory'),
+            ),
+          ).thenAnswer((invocation) async {
+            final output =
+                invocation.namedArguments[#outputDirectory] as Directory;
+            setupPreviewArtifact(output, includeExecutable: false);
+          });
+
+          await expectLater(
+            runWithOverrides(command.run),
+            throwsA(isA<ProcessExit>()),
+          );
+          expect(previewDirectory.listSync(), isEmpty);
+          verifyNever(() => shorebirdProcess.start(any(), any()));
+        },
+      );
+
+      test(
+        'rejects a different track and reuses the original Linux bundle',
+        () async {
+          final channel = DeploymentTrack.staging.channel;
+          when(
+            () => artifactManager.extractZip(
+              zipFile: any(named: 'zipFile'),
+              outputDirectory: any(named: 'outputDirectory'),
+            ),
+          ).thenAnswer((invocation) async {
+            final output =
+                invocation.namedArguments[#outputDirectory] as Directory;
+            setupPreviewArtifact(output, channel: channel);
+          });
+
+          expect(await runWithOverrides(command.run), ExitCode.software.code);
+          verifyNever(() => shorebirdProcess.run('chmod', any()));
+          verifyNever(() => shorebirdProcess.start(any(), any()));
+
+          final yaml = File(
+            p.join(
+              previewAppPath(ReleasePlatform.linux, releaseArtifactId),
+              'data',
+              'flutter_assets',
+              'shorebird.yaml',
+            ),
+          );
+          final original = utf8.encode(previewYaml(channel: channel));
+          expect(yaml.readAsBytesSync(), original);
+
+          when(() => argResults['track']).thenReturn(channel);
+          expect(await runWithOverrides(command.run), ExitCode.success.code);
+          expect(yaml.readAsBytesSync(), original);
+          verify(
+            () => artifactManager.extractZip(
+              zipFile: any(named: 'zipFile'),
+              outputDirectory: any(named: 'outputDirectory'),
+            ),
+          ).called(1);
+          verify(() => shorebirdProcess.start(executablePath(), [])).called(1);
+        },
+      );
+
+      final damagedFiles = {
+        'an empty AOT library': (path: ['lib', 'libapp.so'], contents: ''),
+        'a malformed config': (
+          path: ['data', 'flutter_assets', 'shorebird.yaml'],
+          contents: 'app_id: [',
+        ),
+        'a config without a mapping': (
+          path: ['data', 'flutter_assets', 'shorebird.yaml'],
+          contents: '- $appId',
+        ),
+        'an ambiguous channel': (
+          path: ['data', 'flutter_assets', 'shorebird.yaml'],
+          contents: 'app_id: $appId\nchannel: stable # note\n',
+        ),
+      };
+      for (final MapEntry(key: label, value: damage) in damagedFiles.entries) {
+        test('refuses to publish an extraction with $label', () async {
+          when(
+            () => artifactManager.extractZip(
+              zipFile: any(named: 'zipFile'),
+              outputDirectory: any(named: 'outputDirectory'),
+            ),
+          ).thenAnswer((invocation) async {
+            final output =
+                invocation.namedArguments[#outputDirectory] as Directory;
+            setupPreviewArtifact(output);
+            File(p.joinAll([output.path, ...damage.path])).writeAsStringSync(
+              damage.contents,
+            );
+          });
+
+          await expectLater(
+            runWithOverrides(command.run),
+            throwsA(isA<ProcessExit>()),
+          );
+          expect(previewDirectory.listSync(), isEmpty);
+          verifyNever(() => shorebirdProcess.start(any(), any()));
         });
 
-        test('downloads and launches artifact', () async {
-          final result = await runWithOverrides(command.run);
-          expect(result, equals(ExitCode.success.code));
+        test('redownloads a published extraction with $label', () async {
+          expect(await runWithOverrides(command.run), ExitCode.success.code);
+          final appPath = previewAppPath(
+            ReleasePlatform.linux,
+            releaseArtifactId,
+          );
+          File(p.joinAll([appPath, ...damage.path])).writeAsStringSync(
+            damage.contents,
+          );
+
+          expect(await runWithOverrides(command.run), ExitCode.success.code);
+
+          verify(
+            () => artifactManager.extractZip(
+              zipFile: any(named: 'zipFile'),
+              outputDirectory: any(named: 'outputDirectory'),
+            ),
+          ).called(2);
+          verify(() => shorebirdProcess.start(executablePath(), [])).called(2);
+        });
+      }
+
+      test(
+        'replaces an incomplete entry and rejects readiness for another hash',
+        () async {
+          final entry = Directory(entryPath())..createSync();
+          final partial = File(p.join(entry.path, 'partial'))..createSync();
+          expect(await runWithOverrides(command.run), ExitCode.success.code);
+          expect(partial.existsSync(), isFalse);
+
+          when(() => linuxReleaseArtifact.hash).thenReturn('different hash');
+          expect(await runWithOverrides(command.run), ExitCode.success.code);
 
           verify(
             () => artifactManager.downloadPresignedArtifact(
               releaseArtifactUrl,
               expectedSize: 3,
               message: 'Downloading app',
-            ),
-          ).called(1);
-          verify(
-            () =>
-                shorebirdProcess.start(any(that: endsWith(executableName)), []),
-          ).called(1);
-          verify(() => logger.info('hello world')).called(1);
-          verify(() => logger.err('hello error')).called(1);
-          // Recorded so that pruning keeps the preview just launched.
-          verify(
-            () => cache.markPreviewUsed(
-              p.join(
-                previewDirectory.path,
-                'linux_${releaseVersion}_$releaseArtifactId',
-              ),
-            ),
-          ).called(1);
-        });
-      });
-
-      group('when preview artifact is cached', () {
-        setUp(() {
-          setupPreviewArtifact(
-            baseDirectory: Directory(
-              p.join(
-                previewDirectory.path,
-                'linux_${releaseVersion}_$releaseArtifactId',
-              ),
-            ),
-          );
-        });
-
-        test('launches cached artifact', () async {
-          final result = await runWithOverrides(command.run);
-          expect(result, equals(ExitCode.success.code));
-
-          verifyNever(
-            () => artifactManager.downloadPresignedArtifact(
-              any(),
-              expectedSize: any(named: 'expectedSize'),
-              message: any(named: 'message'),
               outputPath: any(named: 'outputPath'),
             ),
-          );
-          verify(() => shorebirdProcess.run('chmod', any())).called(1);
-          verify(
-            () =>
-                shorebirdProcess.start(any(that: endsWith(executableName)), []),
-          ).called(1);
-          verify(() => logger.info('hello world')).called(1);
-          verify(() => logger.err('hello error')).called(1);
-        });
-      });
+          ).called(2);
+          verify(() => cache.markPreviewUsed(entry.path)).called(2);
+        },
+      );
+
+      for (final fail in [false, true]) {
+        test(
+          'preserves the winner when a peer ${fail ? 'fails' : 'finishes'}',
+          () async {
+            final firstExtractionStarted = Completer<void>();
+            final finishFirstExtraction = Completer<void>();
+            var extractions = 0;
+            when(
+              () => artifactManager.extractZip(
+                zipFile: any(named: 'zipFile'),
+                outputDirectory: any(named: 'outputDirectory'),
+              ),
+            ).thenAnswer((invocation) async {
+              final output =
+                  invocation.namedArguments[#outputDirectory] as Directory;
+              final first = extractions++ == 0;
+              setupPreviewArtifact(output);
+              if (first) {
+                firstExtractionStarted.complete();
+                await finishFirstExtraction.future;
+                if (fail) throw Exception('interrupted');
+              }
+              File(
+                p.join(output.path, 'publisher'),
+              ).writeAsStringSync(first ? 'first' : 'second');
+            });
+
+            final first = runWithOverrides(command.run);
+            final firstResult = expectLater(
+              first,
+              fail
+                  ? throwsA(isA<ProcessExit>())
+                  : completion(ExitCode.success.code),
+            );
+            await firstExtractionStarted.future;
+            try {
+              expect(Directory(entryPath()).existsSync(), isFalse);
+              expect(
+                await runWithOverrides(command.run),
+                ExitCode.success.code,
+              );
+            } finally {
+              finishFirstExtraction.complete();
+            }
+            await firstResult;
+
+            final app = File(executablePath()).parent;
+            expect(
+              File(p.join(app.path, 'publisher')).readAsStringSync(),
+              'second',
+            );
+            expect(previewDirectory.listSync().map((entity) => entity.path), [
+              entryPath(),
+            ]);
+            verify(
+              () => shorebirdProcess.start(executablePath(), []),
+            ).called(fail ? 1 : 2);
+          },
+        );
+      }
 
       test('handles non-UTF8 bytes in output without throwing', () async {
-        setupPreviewArtifact(
-          baseDirectory: Directory(
-            p.join(
-              previewDirectory.path,
-              'linux_${releaseVersion}_$releaseArtifactId',
-            ),
-          ),
-        );
         // Create byte sequences with invalid UTF-8: 0xFF is not valid in UTF-8
         // "Hello" + 0xFF + "!" for stdout, "Error" + 0xFF + "!" for stderr
         when(
@@ -2797,20 +3057,35 @@ channel: ${DeploymentTrack.staging.channel}
         );
       }
 
-      File setupMacosShorebirdYaml() =>
-          File(
-              p.join(
-                macosAppPath(),
-                'Contents',
-                'Frameworks',
-                'App.framework',
-                'Resources',
-                'flutter_assets',
-                'shorebird.yaml',
-              ),
-            )
-            ..createSync(recursive: true)
-            ..writeAsStringSync('app_id: $appId', flush: true);
+      const macosYamlPath = [
+        'Contents',
+        'Frameworks',
+        'App.framework',
+        'Resources',
+        'flutter_assets',
+        'shorebird.yaml',
+      ];
+
+      File setupMacosShorebirdYaml({
+        bool includeYaml = true,
+        String? channel,
+      }) {
+        when(
+          () => ditto.extract(
+            source: any(named: 'source'),
+            destination: any(named: 'destination'),
+          ),
+        ).thenAnswer((invocation) async {
+          writeApplePreviewApp(
+            Directory(invocation.namedArguments[#destination] as String),
+            macosYamlPath,
+            macos: true,
+            includeYaml: includeYaml,
+            channel: channel,
+          );
+        });
+        return File(p.joinAll([macosAppPath(), ...macosYamlPath]));
+      }
 
       setUp(() {
         ditto = MockDitto();
@@ -2818,26 +3093,8 @@ channel: ${DeploymentTrack.staging.channel}
 
         when(() => releaseArtifact.id).thenReturn(macosArtifactId);
         when(() => argResults['platform']).thenReturn(releasePlatform.name);
-        when(
-          () => artifactManager.downloadPresignedArtifact(
-            any(),
-            expectedSize: any(named: 'expectedSize'),
-            message: any(named: 'message'),
-            outputPath: any(named: 'outputPath'),
-          ),
-        ).thenAnswer((_) async => File(''));
-        when(
-          () => artifactManager.extractZip(
-            zipFile: any(named: 'zipFile'),
-            outputDirectory: any(named: 'outputDirectory'),
-          ),
-        ).thenAnswer((_) async {});
-        when(
-          () => ditto.extract(
-            source: any(named: 'source'),
-            destination: any(named: 'destination'),
-          ),
-        ).thenAnswer((_) async {});
+        stubPreviewDownload();
+        setupMacosShorebirdYaml();
         when(
           () => release.platforms,
         ).thenReturn({
@@ -2934,48 +3191,52 @@ channel: ${DeploymentTrack.staging.channel}
         });
       });
 
-      group('when setting channel on app fails', () {
-        test('returns code 70', () async {
-          final result = await runWithOverrides(command.run);
-          expect(result, equals(ExitCode.software.code));
-          verify(() => logger.progress('Using stable track')).called(1);
-          verify(
-            () => progress.fail('Exception: Unable to find shorebird.yaml'),
-          ).called(1);
-          verifyNever(() => open.newApplication(path: any(named: 'path')));
-        });
+      test('refuses to publish a macOS app without shorebird.yaml', () async {
+        setupMacosShorebirdYaml(includeYaml: false);
+        await expectLater(
+          runWithOverrides(command.run),
+          throwsA(isA<ProcessExit>()),
+        );
+        expect(previewDirectory.listSync(), isEmpty);
+        verifyNever(() => open.newApplication(path: any(named: 'path')));
       });
 
-      group('staging', () {
-        late File shorebirdYaml;
-        setUp(() {
+      test('opens and preserves the macOS staging bundle', () async {
+        final channel = DeploymentTrack.staging.channel;
+        final shorebirdYaml = setupMacosShorebirdYaml(channel: channel);
+        when(() => argResults['track']).thenReturn(channel);
+
+        expect(await runWithOverrides(command.run), ExitCode.success.code);
+
+        expect(
+          shorebirdYaml.readAsBytesSync(),
+          utf8.encode(previewYaml(channel: channel)),
+        );
+        verify(() => open.newApplication(path: macosAppPath())).called(1);
+      });
+
+      test(
+        'rejects a different track without changing the macOS bundle',
+        () async {
+          final shorebirdYaml = setupMacosShorebirdYaml();
           when(
             () => argResults['track'],
           ).thenReturn(DeploymentTrack.staging.channel);
-          shorebirdYaml = setupMacosShorebirdYaml();
-        });
 
-        test('sets channel in shorebird.yaml', () async {
-          final result = await runWithOverrides(command.run);
-          expect(result, equals(ExitCode.success.code));
+          expect(await runWithOverrides(command.run), ExitCode.software.code);
 
-          expect(
-            shorebirdYaml.readAsStringSync(),
-            equals('''
-app_id: $appId
-channel: ${DeploymentTrack.staging.channel}
-'''),
-          );
-        });
-      });
+          expect(shorebirdYaml.readAsBytesSync(), utf8.encode(previewYaml()));
+          verify(() => progress.fail(stableTrackMismatch)).called(1);
+          verifyNever(() => open.newApplication(path: any(named: 'path')));
+        },
+      );
 
       group('when process completes with exit code 0', () {
-        setUp(setupMacosShorebirdYaml);
-
         test('completes successfully', () async {
           final result = await runWithOverrides(command.run);
           expect(result, equals(ExitCode.success.code));
           verify(() => logger.info('hello world')).called(1);
+          verify(() => open.newApplication(path: macosAppPath())).called(1);
           verify(() => logger.progress('Using stable track')).called(1);
         });
       });
@@ -2993,7 +3254,6 @@ channel: ${DeploymentTrack.staging.channel}
                 .split('\n');
 
         setUp(() {
-          setupMacosShorebirdYaml();
           when(() => open.newApplication(path: any(named: 'path'))).thenAnswer(
             (_) async => Stream.fromIterable(rawLogOutput.map(utf8.encode)),
           );
@@ -3021,8 +3281,6 @@ channel: ${DeploymentTrack.staging.channel}
       });
 
       group('non-UTF8 handling', () {
-        setUp(setupMacosShorebirdYaml);
-
         test('handles non-UTF8 bytes in log stream without throwing', () async {
           // Create bytes with invalid UTF-8: 0xFF is not valid in UTF-8
           // Simulates a macOS log line with invalid bytes
@@ -3049,11 +3307,9 @@ channel: ${DeploymentTrack.staging.channel}
       const releaseArtifactUrl = 'https://example.com/Release.zip';
       const releaseArtifactId = 42;
 
-      late File releaseArtifactFile;
       late ReleaseArtifact windowsReleaseArtifact;
       late ShorebirdProcess shorebirdProcess;
       late Process process;
-      late Directory windowsReleaseDirectory;
       late Windows windowsMock;
 
       R runWithOverrides<R>(
@@ -3083,28 +3339,45 @@ channel: ${DeploymentTrack.staging.channel}
         );
       }
 
-      void createShorebirdYaml({String? channel}) {
-        File(p.join(windowsReleaseDirectory.path, 'data', 'app.so'))
-          ..createSync(recursive: true)
-          ..writeAsBytesSync(desktopElfHeader());
-        final shorebirdYaml =
+      String executablePath() => p.join(
+        previewAppPath(
+          ReleasePlatform.windows,
+          releaseArtifactId,
+          extension: '.exe',
+        ),
+        'runner.exe',
+      );
+
+      List<int> executableHeader() {
+        final bytes = Uint8List(72)..setAll(0, [0x4d, 0x5a]);
+        ByteData.sublistView(bytes)
+          ..setUint32(0x3c, 64, Endian.little)
+          ..setUint32(64, 0x4550, Endian.little)
+          ..setUint16(68, 0x8664, Endian.little);
+        return bytes;
+      }
+
+      void setupWindowsPreviewApp({bool includeExecutable = true}) {
+        when(
+          () => artifactManager.extractZip(
+            zipFile: any(named: 'zipFile'),
+            outputDirectory: any(named: 'outputDirectory'),
+          ),
+        ).thenAnswer((invocation) async {
+          final output =
+              invocation.namedArguments[#outputDirectory] as Directory;
+          File(p.join(output.path, 'data', 'app.so'))
+            ..createSync(recursive: true)
+            ..writeAsBytesSync(desktopElfHeader());
+          File(p.join(output.path, 'data', 'flutter_assets', 'shorebird.yaml'))
+            ..createSync(recursive: true)
+            ..writeAsStringSync('app_id: $appId');
+          if (includeExecutable) {
             File(
-                p.join(
-                  windowsReleaseDirectory.path,
-                  'data',
-                  'flutter_assets',
-                  'shorebird.yaml',
-                ),
-              )
-              ..createSync(recursive: true)
-              ..writeAsStringSync('app_id: $appId', flush: true);
-        if (channel != null) {
-          shorebirdYaml.writeAsStringSync(
-            'channel: $channel',
-            flush: true,
-            mode: FileMode.append,
-          );
-        }
+              p.join(output.path, 'runner.exe'),
+            ).writeAsBytesSync(executableHeader());
+          }
+        });
       }
 
       setUp(() {
@@ -3120,22 +3393,16 @@ channel: ${DeploymentTrack.staging.channel}
           ),
         ).thenAnswer((invocation) {
           final dir = invocation.namedArguments[#releaseDirectory] as Directory;
-          return dir.listSync().whereType<File>().firstWhere(
-            (f) => f.path.endsWith('.exe'),
-          );
+          return Windows().findExecutable(releaseDirectory: dir);
         });
         windowsReleaseArtifact = MockReleaseArtifact();
         when(() => windowsReleaseArtifact.size).thenReturn(3);
 
-        final tempDir = Directory.systemTemp.createTempSync();
-        releaseArtifactFile = File(p.join(tempDir.path, 'Release.zip'));
-
-        windowsReleaseDirectory = Directory(
-          p.join(
-            previewDirectory.path,
-            'windows_${releaseVersion}_$releaseArtifactId.exe',
-          ),
-        );
+        when(
+          () => windowsReleaseArtifact.hash,
+        ).thenReturn('windows release hash');
+        stubPreviewDownload();
+        setupWindowsPreviewApp();
 
         when(
           () => process.stdout,
@@ -3250,6 +3517,7 @@ channel: ${DeploymentTrack.staging.channel}
               releaseArtifactUrl,
               expectedSize: 3,
               message: 'Downloading app',
+              outputPath: any(named: 'outputPath'),
             ),
           ).called(1);
           verify(
@@ -3266,119 +3534,59 @@ channel: ${DeploymentTrack.staging.channel}
         });
       });
 
-      group('when setting channel on app fails', () {
-        setUp(() {
-          when(
-            () => artifactManager.downloadPresignedArtifact(
-              any(),
-              expectedSize: any(named: 'expectedSize'),
-              message: any(named: 'message'),
-              outputPath: any(named: 'outputPath'),
-            ),
-          ).thenAnswer((_) async => releaseArtifactFile);
-          when(
-            () => artifactManager.extractZip(
-              zipFile: any(named: 'zipFile'),
-              outputDirectory: any(named: 'outputDirectory'),
-            ),
-          ).thenAnswer((invocation) async {
-            final outDirectory =
-                invocation.namedArguments[#outputDirectory] as Directory;
-            File(
-              p.join(outDirectory.path, 'runner.exe'),
-            ).createSync(recursive: true);
-          });
-        });
+      test('rejects a Windows app without an executable', () async {
+        setupWindowsPreviewApp(includeExecutable: false);
 
-        test('returns code 70', () async {
-          final result = await runWithOverrides(command.run);
-          expect(result, equals(ExitCode.software.code));
-          verify(() => logger.progress('Using stable track')).called(1);
-          verify(
-            () => progress.fail('Exception: Unable to find shorebird.yaml'),
-          ).called(1);
-          verifyNever(() => shorebirdProcess.start(any(), any()));
-        });
+        await expectLater(
+          runWithOverrides(command.run),
+          throwsA(isA<ProcessExit>()),
+        );
+        expect(previewDirectory.listSync(), isEmpty);
+        verifyNever(() => shorebirdProcess.start(any(), any()));
       });
 
-      group('when preview artifact is not cached', () {
-        setUp(() {
-          when(
-            () => artifactManager.downloadPresignedArtifact(
-              any(),
-              expectedSize: any(named: 'expectedSize'),
-              message: any(named: 'message'),
-              outputPath: any(named: 'outputPath'),
-            ),
-          ).thenAnswer((_) async => releaseArtifactFile);
-          when(
-            () => artifactManager.extractZip(
-              zipFile: any(named: 'zipFile'),
-              outputDirectory: any(named: 'outputDirectory'),
-            ),
-          ).thenAnswer((invocation) async {
-            final outDirectory =
-                invocation.namedArguments[#outputDirectory] as Directory;
-            File(
-              p.join(outDirectory.path, 'runner.exe'),
-            ).createSync(recursive: true);
-            createShorebirdYaml();
-          });
-        });
+      test('downloads and launches the selected Windows executable', () async {
+        final result = await runWithOverrides(command.run);
+        expect(result, equals(ExitCode.success.code));
 
-        test('downloads and launches artifact', () async {
-          final result = await runWithOverrides(command.run);
-          expect(result, equals(ExitCode.success.code));
-
-          verify(
-            () => artifactManager.downloadPresignedArtifact(
-              releaseArtifactUrl,
-              expectedSize: 3,
-              message: 'Downloading app',
-            ),
-          ).called(1);
-          verify(
-            () => shorebirdProcess.start(any(that: endsWith('runner.exe')), []),
-          ).called(1);
-          verify(() => logger.info('hello world')).called(1);
-          verify(() => logger.err('hello error')).called(1);
-          verify(() => logger.progress('Using stable track')).called(1);
-        });
+        verify(
+          () => artifactManager.downloadPresignedArtifact(
+            releaseArtifactUrl,
+            expectedSize: 3,
+            message: 'Downloading app',
+            outputPath: any(named: 'outputPath'),
+          ),
+        ).called(1);
+        verify(() => shorebirdProcess.start(executablePath(), [])).called(1);
+        verify(() => logger.info('hello world')).called(1);
+        verify(() => logger.err('hello error')).called(1);
+        verify(() => logger.progress('Using stable track')).called(1);
       });
 
-      group('when preview artifact is cached', () {
-        setUp(() {
-          File(
-            p.join(windowsReleaseDirectory.path, 'runner.exe'),
-          ).createSync(recursive: true);
-          createShorebirdYaml();
-        });
+      test(
+        'rejects a different track without changing the Windows bundle',
+        () async {
+          when(
+            () => argResults['track'],
+          ).thenReturn(DeploymentTrack.staging.channel);
 
-        test('launches cached artifact', () async {
-          final result = await runWithOverrides(command.run);
-          expect(result, equals(ExitCode.success.code));
+          expect(await runWithOverrides(command.run), ExitCode.software.code);
 
-          verifyNever(
-            () => artifactManager.downloadPresignedArtifact(
-              any(),
-              expectedSize: any(named: 'expectedSize'),
-              message: any(named: 'message'),
-              outputPath: any(named: 'outputPath'),
+          final yaml = File(
+            p.join(
+              File(executablePath()).parent.path,
+              'data',
+              'flutter_assets',
+              'shorebird.yaml',
             ),
           );
-          verify(
-            () => shorebirdProcess.start(any(that: endsWith('runner.exe')), []),
-          ).called(1);
-          verify(() => logger.info('hello world')).called(1);
-          verify(() => logger.err('hello error')).called(1);
-        });
-      });
+          expect(yaml.readAsBytesSync(), utf8.encode(previewYaml()));
+          verify(() => progress.fail(stableTrackMismatch)).called(1);
+          verifyNever(() => shorebirdProcess.start(any(), any()));
+        },
+      );
 
       test('handles non-UTF8 bytes in output without throwing', () async {
-        File(
-          p.join(windowsReleaseDirectory.path, 'runner.exe'),
-        ).createSync(recursive: true);
-        createShorebirdYaml();
         // Create byte sequences with invalid UTF-8: 0xFF is not valid in UTF-8
         // "Hello" + 0xFF + "!" for stdout, "Error" + 0xFF + "!" for stderr
         when(
@@ -3454,6 +3662,8 @@ channel: ${DeploymentTrack.staging.channel}
         iosDeploy = MockIOSDeploy();
         iosReleaseArtifact = MockReleaseArtifact();
         when(() => iosReleaseArtifact.size).thenReturn(3);
+        when(() => iosReleaseArtifact.hash).thenReturn('ios release hash');
+        when(() => iosReleaseArtifact.arch).thenReturn('runner');
         androidReleaseArtifact = MockReleaseArtifact();
         when(() => androidReleaseArtifact.size).thenReturn(3);
         macosReleaseArtifact = MockReleaseArtifact();
@@ -3557,9 +3767,8 @@ channel: ${DeploymentTrack.staging.channel}
             ),
           ).thenReturn(ReleasePlatform.ios.displayName);
 
-          setupIOSShorebirdYaml()
-            ..createSync(recursive: true)
-            ..writeAsStringSync('app_id: $appId', flush: true);
+          stubPreviewDownload();
+          setupIOSShorebirdYaml();
 
           when(
             () => iosDeploy.installAndLaunchApp(

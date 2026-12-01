@@ -11,6 +11,7 @@ import 'package:shorebird_cli/src/commands/release/releaser.dart';
 import 'package:shorebird_cli/src/logging/logging.dart';
 import 'package:shorebird_cli/src/platform/platform.dart';
 import 'package:shorebird_cli/src/release_type.dart';
+import 'package:shorebird_cli/src/security_profile.dart';
 import 'package:shorebird_cli/src/shorebird_android_artifacts.dart';
 import 'package:shorebird_cli/src/shorebird_env.dart';
 import 'package:shorebird_cli/src/third_party/flutter_tools/lib/flutter_tools.dart';
@@ -125,6 +126,52 @@ class AarReleaser extends Releaser {
     final targetLibraryDirectory = Directory(
       p.join(shorebirdEnv.getShorebirdProjectRoot()!.path, 'release'),
     );
+    final security = toolchainSecurity;
+    if (security.profile.isHardened) {
+      final toolchainHex = security.toolchainId!.substring('sha256:'.length);
+      final sdkPath = shorebirdEnv.flutterDirectory.path
+          .replaceAll(r'\', r'\\')
+          .replaceAll("'", r"\'");
+      final repoPath = p
+          .join(
+            '..',
+            p.basename(shorebirdEnv.getShorebirdProjectRoot()!.path),
+            p.relative(targetLibraryDirectory.path),
+          )
+          .replaceAll(r'\', r'\\')
+          .replaceAll("'", r"\'");
+      return '''
+
+1. Add the AAR repository and the verified Flutter engine repositories to your
+   app's settings.gradle. If you build on another host, set shorebirdFlutterSdk
+   to its installation of the same Shorebird toolchain. The repository path
+   assumes the Flutter module and host app are sibling directories.
+
+${lightCyan.wrap('''
+def shorebirdFlutterSdk = new File('$sdkPath')
+apply from: new File(shorebirdFlutterSdk, 'packages/flutter_tools/gradle/shorebird_android_maven.gradle')
+if (!gradle.ext.has('shorebirdAndroidMaven') ||
+    gradle.ext.shorebirdAndroidMaven.releaseVersion != '1.0.0-sb.$toolchainHex') {
+    throw new GradleException('Use the Shorebird Flutter SDK that built this AAR.')
+}
+dependencyResolutionManagement {
+    repositoriesMode.set(RepositoriesMode.FAIL_ON_PROJECT_REPOS)
+    repositories {
+        google()
+        mavenCentral()
+        maven { url = uri('$repoPath') }
+    }
+}
+''')}
+
+2. Add the module to your app's build.gradle.
+
+${lightCyan.wrap('''
+dependencies {
+    releaseImplementation '${shorebirdEnv.androidPackageName}:flutter_release:$buildNumber'
+}''')}
+''';
+    }
 
     return '''
 

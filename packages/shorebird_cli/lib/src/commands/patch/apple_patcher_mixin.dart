@@ -181,8 +181,8 @@ mixin AppleLinkerPatcherMixin on Patcher, ApplePatcherMixin {
     final File patchFile;
     if (useLinker && await aotTools.isGeneratePatchDiffBaseSupported()) {
       final patchBaseProgress = logger.progress('Generating patch diff base');
-      final analyzeSnapshotPath = shorebirdArtifacts.getArtifactPath(
-        artifact: ShorebirdArtifact.analyzeSnapshotIos,
+      final analyzeSnapshotPath = await resolveShorebirdArtifactPath(
+        ShorebirdArtifact.analyzeSnapshotIos,
       );
 
       final patchBaseDirectory = Directory.systemTemp.createTempSync();
