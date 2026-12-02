@@ -740,7 +740,7 @@ Either run `flutter pub get` manually, or follow the steps in ${cannotRunInVSCod
     }
   }
 
-  /// Re-verifies the final distributable of a hardened release
+  /// Re-verifies a hardened artifact at the requested evidence stage
   /// (docs/HARDENING_CONTRACTS.md §12): `flutter shorebird-verify-artifact`
   /// checks, with the toolchain's compiled policy in
   /// [securityBuildEnvironment], that every bundled `shorebird.yaml` carries
@@ -752,6 +752,9 @@ Either run `flutter pub get` manually, or follow the steps in ${cannotRunInVSCod
     required String artifactPath,
     required String platform,
     List<String> recordManifests = const [],
+    Map<String, String> recordTargets = const {},
+    String stage = 'build',
+    List<String> targetArches = const [],
   }) async {
     final result = await process.run(
       'flutter',
@@ -760,7 +763,11 @@ Either run `flutter pub get` manually, or follow the steps in ${cannotRunInVSCod
         'shorebird-verify-artifact',
         '--artifact=$artifactPath',
         '--platform=$platform',
+        '--stage=$stage',
+        for (final arch in targetArches) '--target-arch=$arch',
         for (final manifest in recordManifests) '--record-manifest=$manifest',
+        for (final MapEntry(key: path, value: digest) in recordTargets.entries)
+          '--target-record=$path=$digest',
       ],
       environment: securityBuildEnvironment,
       runInShell: false,
@@ -785,7 +792,10 @@ Either run `flutter pub get` manually, or follow the steps in ${cannotRunInVSCod
         'The hardened release artifact verifier printed no report.',
       );
     }
-    if (report is! Map<String, Object?> || report['verified'] != true) {
+    if (report is! Map<String, Object?> ||
+        report['content_verified'] != true ||
+        report['stage'] != stage ||
+        report['distribution_verified'] != (stage == 'final-host')) {
       throw ArtifactBuildException(
         'The hardened release artifact verifier did not verify $artifactPath.',
       );

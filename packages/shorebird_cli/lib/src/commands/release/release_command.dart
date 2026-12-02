@@ -30,6 +30,7 @@ import 'package:shorebird_cli/src/platform.dart';
 import 'package:shorebird_cli/src/platform/platform.dart';
 import 'package:shorebird_cli/src/release_type.dart';
 import 'package:shorebird_cli/src/security_profile.dart';
+import 'package:shorebird_cli/src/shorebird_android_artifacts.dart';
 import 'package:shorebird_cli/src/shorebird_command.dart';
 import 'package:shorebird_cli/src/shorebird_documentation.dart';
 import 'package:shorebird_cli/src/shorebird_env.dart';
@@ -59,6 +60,11 @@ class ReleaseCommand extends ShorebirdCommand {
       ..addMultiOption(
         CommonArguments.dartDefineFromFileArg.name,
         help: CommonArguments.dartDefineFromFileArg.description,
+      )
+      ..addMultiOption(
+        'target-record',
+        splitCommas: false,
+        help: 'Expected iOS loader path relative to the app, as PATH=SHA256.',
       )
       ..addOption(
         'target',
@@ -225,6 +231,15 @@ of the iOS app that is using this module. (aar and ios-framework only)''',
   @override
   String get name => 'release';
 
+  Set<String> _selectedReleasePlatforms = const {};
+
+  Map<String, String> _deploymentEnvironment(Releaser releaser) =>
+      deploymentSignerEnvironment(
+        platform.environment,
+        platform: releaser.releaseType.releasePlatform.name,
+        selectedPlatforms: _selectedReleasePlatforms,
+      );
+
   @override
   Future<int> run() async {
     final releaseTypes = releaseTypesOrUsageError(
@@ -233,10 +248,13 @@ of the iOS app that is using this module. (aar and ios-framework only)''',
     );
     assertHttpsPublicationEndpoints();
     final releasers = releaseTypes.map(_resolveReleaser).toList();
-    BytecodeProfile? bytecodeProfile;
+    _selectedReleasePlatforms = {
+      for (final type in releaseTypes) type.releasePlatform.name,
+    };
+    final profiles = <Releaser, BytecodeProfile?>{};
     for (final releaser in releasers) {
       await releaser.assertPreconditions();
-      bytecodeProfile = await assertArgsAreValid(releaser);
+      profiles[releaser] = await assertArgsAreValid(releaser);
       assertReleaseRuntimeConfiguration(releaser);
       await _validateFlavors(releaser);
     }
@@ -255,13 +273,16 @@ of the iOS app that is using this module. (aar and ios-framework only)''',
     await cache.updateAll();
     final app = await codePushClientWrapper.getApp(appId: appId);
     await _installTargetFlutter(flutterRevision);
-    _configureReleaseBuild(securityEnvironment, bytecodeProfile);
 
     // One Release can carry several platforms, so releases are collected by
     // id: each platform's pass re-fetches the release, and the last fetch is
     // the one whose platform statuses are complete.
     final releases = <int, Release>{};
     for (final releaser in releasers) {
+      _configureReleaseBuild(
+        {...securityEnvironment, ..._deploymentEnvironment(releaser)},
+        profiles[releaser],
+      );
       releaser.requireManagedSigning = true;
       final release = await _buildAndPublishRelease(
         releaser: releaser,
@@ -489,40 +510,131 @@ of the iOS app that is using this module. (aar and ios-framework only)''',
     }
   }
 
-  /// Re-verifies what a hardened release distributes (P6,
-  /// docs/HARDENING_CONTRACTS.md §12) before anything is uploaded: the
-  /// packaged engine modules and bundled `shorebird.yaml` must be exactly
-  /// what the build signed and recorded. Legacy releases are untouched.
-  ///
-  /// An Android archive (`shorebird release aar`) packages no engine library
-  /// (the host app resolves it), so it is not re-verified here.
+  /// Verifies build, component, and distribution artifacts before upload.
   Future<void> _verifyHardenedArtifact(
     Releaser releaser,
     FileSystemEntity artifact,
   ) async {
     final record = _releaseRecord;
     if (record == null) return;
-    final platform = hardenedArtifactPlatform(releaser.releaseType);
-    if (platform == null) {
-      logger.warn(
-        'The hardened Android archive packages no engine library, so it is '
-        'not re-verified; the host app build binds it.',
-      );
-      return;
-    }
+    final type = releaser.releaseType;
+    final platform = type.releasePlatform.name;
     final manifests = [
-      for (final manifest
-          in (record['build_manifests'] as List<Object?>? ?? const []))
+      for (final manifest in record['build_manifests']! as List<Object?>)
         if (manifest case {'manifest_sha256': final String digest}) digest,
     ];
-    final progress = logger.progress('Re-verifying the hardened release');
-    try {
-      await artifactBuilder.verifyHardenedArtifact(
-        artifactPath: artifact.path,
-        platform: platform,
-        recordManifests: manifests,
+    final targetRecords = <String, String>{};
+    if (type == ReleaseType.ios) {
+      for (final entry
+          in (results['target-record'] as List<String>? ?? const <String>[])) {
+        final separator = entry.lastIndexOf('=');
+        if (separator <= 0 ||
+            targetRecords.containsKey(entry.substring(0, separator))) {
+          throw ArtifactBuildException(
+            'Expected distinct --target-record=PATH=SHA256 options.',
+          );
+        }
+        targetRecords[entry.substring(0, separator)] = entry.substring(
+          separator + 1,
+        );
+      }
+    }
+    if (manifests.isEmpty ||
+        (targetRecords.isEmpty && manifests.length != 1) ||
+        (targetRecords.isNotEmpty &&
+            (targetRecords.values.toSet().length != manifests.length ||
+                !targetRecords.values.toSet().containsAll(manifests)))) {
+      throw ArtifactBuildException(
+        'The build must register a manifest for each loader. '
+        'For multiple iOS loaders, supply one --target-record=PATH=SHA256 '
+        'per loader.',
       );
+    }
+    final arches = switch (type) {
+      ReleaseType.android || ReleaseType.aar => [
+        for (final arch in AndroidArch.fromTargetPlatformArgs(
+          results['target-platform'] as List<String>,
+        ))
+          arch.arch,
+      ]..sort(),
+      ReleaseType.ios || ReleaseType.iosFramework => ['aarch64'],
+      _ => <String>[],
+    };
+    final progress = logger.progress('Verifying the hardened release package');
+    Future<void> verify(String path, String stage) async {
+      await artifactBuilder.verifyHardenedArtifact(
+        artifactPath: path,
+        platform: platform,
+        stage: stage,
+        targetArches: arches,
+        recordManifests: targetRecords.isEmpty ? manifests : const [],
+        recordTargets: targetRecords,
+      );
+    }
+
+    try {
+      switch (type) {
+        case ReleaseType.aar:
+          final source = ShorebirdAndroidArtifacts.aarArtifactPath(
+            packageName: shorebirdEnv.androidPackageName!,
+            buildNumber: results['build-number'] as String,
+          );
+          final published = p.join(
+            artifact.path,
+            p.relative(source, from: ShorebirdAndroidArtifacts.aarLibraryPath),
+          );
+          await verify(published, 'component');
+          if (p.normalize(source) != p.normalize(published)) {
+            await verify(source, 'component');
+          }
+        case ReleaseType.iosFramework:
+          await verify(artifact.path, 'component');
+        case ReleaseType.android:
+          await verify(artifact.path, 'build');
+          if (results['artifact'] == 'apk') {
+            final apk = shorebirdAndroidArtifacts.findApk(
+              project: shorebirdEnv.getFlutterProjectRoot()!,
+              flavor: results['flavor'] as String?,
+            );
+            await verify(apk.path, 'final-host');
+          }
+        case ReleaseType.ios:
+          await verify(artifact.path, 'build');
+          if (results.appleCodesign) {
+            final ipa = artifactManager.getIpa();
+            if (ipa == null) {
+              throw ArtifactBuildException(
+                'The signed iOS distribution IPA is missing.',
+              );
+            }
+            await verify(ipa.path, 'final-host');
+          }
+        case ReleaseType.macos:
+          await verify(
+            artifact.path,
+            results.appleCodesign ? 'final-host' : 'build',
+          );
+        case ReleaseType.windows:
+          await verify(artifact.path, 'final-host');
+        case ReleaseType.linux:
+          await verify(artifact.path, 'build');
+      }
       progress.complete();
+      if (type == ReleaseType.aar || type == ReleaseType.iosFramework) {
+        logger.info(
+          'Component content verified. Verify the signed consuming app '
+          'before distribution.',
+        );
+      } else if (type == ReleaseType.android) {
+        logger.info(
+          'App bundle content verified. Verify the APKs signed for Play '
+          'distribution.',
+        );
+      } else if (type == ReleaseType.linux) {
+        logger.info(
+          'Linux bundle content verified. Installer enrollment is pending.',
+        );
+      }
     } on ArtifactBuildException {
       progress.fail();
       rethrow;
@@ -935,7 +1047,7 @@ For more information see: ${supportedFlutterVersionsUrl.toLink()}''');
     }
 
     final manifestProblems = hardenedBuildManifestProblems(
-      platform.environment,
+      {...platform.environment, ..._deploymentEnvironment(releaser)},
       platform: releaser.releaseType.releasePlatform.name,
     );
     if (manifestProblems.isNotEmpty) {
@@ -1022,9 +1134,9 @@ For more information see: ${supportedFlutterVersionsUrl.toLink()}''');
       ...securityEnvironment,
       buildManifestRecordDirEnvironmentVariable: recordDirectory.path,
     };
+    _diversificationProfileId = bytecodeProfile?.id;
     if (bytecodeProfile != null) {
       artifactBuilder.bytecodeProfile = bytecodeProfile;
-      _diversificationProfileId = bytecodeProfile.id;
     }
   }
 
@@ -1491,16 +1603,3 @@ ${summary.join('\n')}
     );
   }
 }
-
-/// The platform `flutter shorebird-verify-artifact` re-verifies for a
-/// hardened release of [type], or null for an Android archive, which
-/// packages no engine library (docs/HARDENING_CONTRACTS.md §12).
-@visibleForTesting
-String? hardenedArtifactPlatform(ReleaseType type) => switch (type) {
-  ReleaseType.android => 'android',
-  ReleaseType.ios || ReleaseType.iosFramework => 'ios',
-  ReleaseType.macos => 'macos',
-  ReleaseType.windows => 'windows',
-  ReleaseType.linux => 'linux',
-  ReleaseType.aar => null,
-};

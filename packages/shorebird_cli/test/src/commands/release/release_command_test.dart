@@ -163,6 +163,7 @@ void main() {
         buildManifestSigningKeyEnvironmentVariable:
             writeBuildManifestSigningKey(),
         releaseTrustEnvironmentVariable: writeReleaseTrust(),
+        androidSigningCertEnvironmentVariable: 'a' * 64,
       };
       when(
         () => shorebirdProcess.run(
@@ -252,11 +253,18 @@ void main() {
         () => releaser.postReleaseInstructions,
       ).thenReturn(postReleaseInstructions);
       when(() => releaser.releaseType).thenReturn(ReleaseType.android);
+      when(() => argResults['target-platform']).thenReturn(
+        <String>['android-arm', 'android-arm64', 'android-x64'],
+      );
+      when(() => argResults['build-number']).thenReturn('1.0');
       when(
         () => artifactBuilder.verifyHardenedArtifact(
           artifactPath: any(named: 'artifactPath'),
           platform: any(named: 'platform'),
           recordManifests: any(named: 'recordManifests'),
+          recordTargets: any(named: 'recordTargets'),
+          stage: any(named: 'stage'),
+          targetArches: any(named: 'targetArches'),
         ),
       ).thenAnswer((_) async => {'verified': true});
       when(() => releaser.useObfuscation).thenReturn(false);
@@ -570,6 +578,7 @@ void main() {
           when(
             () => shorebirdEnv.getFlutterProjectRoot(),
           ).thenReturn(projectRoot);
+          when(() => argResults['codesign']).thenReturn(false);
           when(() => releaser.releaseType).thenReturn(ReleaseType.ios);
           // A contract v3 `flutter build` writes a release-record v3.
           when(() => releaser.buildReleaseArtifacts()).thenAnswer((_) async {
@@ -641,6 +650,10 @@ void main() {
         });
 
         test('admits a macOS full replacement interpreter release', () {
+          platformEnvironment = {
+            ...platformEnvironment!,
+            appleTeamIdsEnvironmentVariable: 'ABCDE12345',
+          };
           when(() => releaser.releaseType).thenReturn(ReleaseType.macos);
           when(() => shorebirdEnv.getShorebirdYaml()).thenReturn(
             ShorebirdYaml.fromJson({
@@ -708,6 +721,15 @@ void main() {
           for (final MapEntry(key: name, value: configure) in cases.entries) {
             test(name, () async {
               configure();
+              platformEnvironment = {
+                ...platformEnvironment!,
+                if (name == 'android')
+                  androidSigningCertEnvironmentVariable: 'a' * 64,
+                if (name == 'windows')
+                  windowsSigningCertEnvironmentVariable: 'a' * 64,
+                if (name.startsWith('macOS'))
+                  appleTeamIdsEnvironmentVariable: 'ABCDE12345',
+              };
               await expectRefused('needs a bytecode interpreter release');
             });
           }
@@ -822,6 +844,7 @@ void main() {
             buildManifestSigningKeyEnvironmentVariable:
                 writeBuildManifestSigningKey(),
             releaseTrustEnvironmentVariable: writeReleaseTrust(),
+            androidSigningCertEnvironmentVariable: 'a' * 64,
           };
           when(
             () => shorebirdEnv.getFlutterProjectRoot(),
@@ -958,10 +981,10 @@ void main() {
             final secondReleaser = MockReleaser();
             when(
               () => argResults['platforms'],
-            ).thenReturn(['android', 'linux']);
+            ).thenReturn(['android', 'windows']);
             when(
               () => secondReleaser.releaseType,
-            ).thenReturn(ReleaseType.linux);
+            ).thenReturn(ReleaseType.windows);
             when(secondReleaser.assertPreconditions).thenAnswer((_) async {});
             when(
               () => secondReleaser.minimumFlutterVersion,
@@ -970,14 +993,14 @@ void main() {
             when(secondReleaser.assertArgsAreValid).thenAnswer((_) async {});
             command = ReleaseCommand(
               resolveReleaser: (type) =>
-                  type == ReleaseType.linux ? secondReleaser : releaser,
+                  type == ReleaseType.windows ? secondReleaser : releaser,
             )..testArgResults = argResults;
             platformEnvironment = {
               ...platformEnvironment!,
               androidSigningCertEnvironmentVariable: 'a' * 64,
             };
 
-            await expectRefused('applies only to Android releases');
+            await expectRefused(windowsSigningCertEnvironmentVariable);
             verify(releaser.assertArgsAreValid).called(1);
             verifyZeroInteractions(shorebirdProcess);
             verifyNever(secondReleaser.buildReleaseArtifacts);
@@ -1030,6 +1053,48 @@ void main() {
           },
         );
 
+        test(
+          'scopes Android signing pins while preparing Android and iOS',
+          () async {
+            final ios = MockReleaser();
+            when(() => argResults['platforms']).thenReturn(['android', 'ios']);
+            when(() => argResults['codesign']).thenReturn(false);
+            when(() => ios.releaseType).thenReturn(ReleaseType.ios);
+            when(ios.assertPreconditions).thenAnswer((_) async {});
+            when(ios.assertArgsAreValid).thenAnswer((_) async {});
+            when(() => ios.useObfuscation).thenReturn(false);
+            when(() => ios.minimumFlutterVersion).thenReturn(Version(0, 0, 0));
+            when(() => shorebirdEnv.getShorebirdYaml()).thenReturn(
+              const ShorebirdYaml(
+                appId: appId,
+                baseUrl: 'https://updates.example.com',
+                aotPatchRuntimeMode: 'native-aot',
+              ),
+            );
+            // Both targets must pass admission before this trust check.
+            when(
+              () => shorebirdProcess.run(
+                'flutter',
+                trustOnlyArguments,
+                environment: any(named: 'environment'),
+                runInShell: false,
+              ),
+            ).thenAnswer(
+              (_) async => const ShorebirdProcessResult(
+                exitCode: 1,
+                stdout: '',
+                stderr: 'test reached trust verification',
+              ),
+            );
+            command = ReleaseCommand(
+              resolveReleaser: (type) =>
+                  type == ReleaseType.ios ? ios : releaser,
+            )..testArgResults = argResults;
+            await expectRefused('test reached trust verification');
+            verify(ios.assertArgsAreValid).called(1);
+          },
+        );
+
         test('admits a hardened release with the managed key and an https '
             'base_url and passes exactly the hardened variables', () async {
           // A stale record of an earlier build is never attributed.
@@ -1069,6 +1134,7 @@ void main() {
               'SHOREBIRD_SECURITY_DEVELOPMENT_EXCEPTIONS': 'false',
               'SHOREBIRD_RELEASE_ROOT': releaseRoot,
               'SHOREBIRD_RELEASE_MIN_DELEGATIONS_VERSION': '1',
+              androidSigningCertEnvironmentVariable: 'a' * 64,
               'SHOREBIRD_BUILD_MANIFEST_RECORD_DIR': stale.path,
             },
           ).called(1);
@@ -1095,42 +1161,32 @@ void main() {
               artifactPath: any(named: 'artifactPath'),
               platform: 'android',
               recordManifests: ['a' * 64],
+              targetArches: ['aarch64', 'arm', 'x86_64'],
             ),
           ).called(1);
         });
 
-        test('maps each release type to the platform it re-verifies', () {
-          expect(
-            {
-              for (final type in ReleaseType.values)
-                type: hardenedArtifactPlatform(type),
-            },
-            {
-              ReleaseType.android: 'android',
-              ReleaseType.ios: 'ios',
-              ReleaseType.iosFramework: 'ios',
-              ReleaseType.macos: 'macos',
-              ReleaseType.windows: 'windows',
-              ReleaseType.linux: 'linux',
-              ReleaseType.aar: null,
-            },
-          );
-        });
-
-        test('an Android archive is not re-verified', () async {
+        test('verifies the uploaded and published AAR as components', () async {
           when(() => releaser.releaseType).thenReturn(ReleaseType.aar);
-          try {
-            await runWithOverrides(command.run);
-          } on Exception {
-            // Only the re-verification decision is under test.
-          }
-          verifyNever(
+          when(
+            () => shorebirdEnv.androidPackageName,
+          ).thenReturn('com.example.flutter');
+          when(
+            () => shorebirdEnv.getShorebirdProjectRoot(),
+          ).thenReturn(projectRoot);
+          await runWithOverrides(command.run);
+          verify(
             () => artifactBuilder.verifyHardenedArtifact(
-              artifactPath: any(named: 'artifactPath'),
-              platform: any(named: 'platform'),
-              recordManifests: any(named: 'recordManifests'),
+              artifactPath: any(
+                named: 'artifactPath',
+                that: endsWith('flutter_release-1.0.aar'),
+              ),
+              platform: 'android',
+              recordManifests: ['a' * 64],
+              stage: 'component',
+              targetArches: ['aarch64', 'arm', 'x86_64'],
             ),
-          );
+          ).called(2);
         });
 
         test('a distributable that fails re-verification is never '
@@ -1140,6 +1196,9 @@ void main() {
               artifactPath: any(named: 'artifactPath'),
               platform: any(named: 'platform'),
               recordManifests: any(named: 'recordManifests'),
+              recordTargets: any(named: 'recordTargets'),
+              stage: any(named: 'stage'),
+              targetArches: any(named: 'targetArches'),
             ),
           ).thenThrow(
             ArtifactBuildException(
@@ -1184,6 +1243,39 @@ void main() {
             ),
           );
         });
+
+        test(
+          'refuses before upload when the record has no manifest bindings',
+          () async {
+            when(() => releaser.buildReleaseArtifacts()).thenAnswer((_) async {
+              final directory = command.releaseRecordDirectory!;
+              writeReleaseRecord(directory, toolchainId);
+              final file = directory.listSync().whereType<File>().single;
+              final record =
+                  jsonDecode(file.readAsStringSync()) as Map<String, Object?>;
+              file.writeAsStringSync(
+                jsonEncode({...record, 'build_manifests': <Object?>[]}),
+              );
+              return File('');
+            });
+            await expectLater(
+              runWithOverrides(command.run),
+              throwsA(
+                isA<PreconditionFailedExit>().having(
+                  (e) => e.failure.message,
+                  'message',
+                  contains('has no build manifest bindings'),
+                ),
+              ),
+            );
+            verifyNever(
+              () => releaser.uploadReleaseArtifacts(
+                release: any(named: 'release'),
+                appId: any(named: 'appId'),
+              ),
+            );
+          },
+        );
 
         test('refuses a release without a release-trust bundle', () async {
           platformEnvironment = {
@@ -2280,6 +2372,7 @@ Did you mean --release-version=1.0.0+1?''',
       });
 
       test('exits with code 64 if flutter version is not supported', () async {
+        platformEnvironment!.remove(androidSigningCertEnvironmentVariable);
         final releaser = MockReleaser();
         when(
           () => releaser.releaseType,
@@ -2319,6 +2412,7 @@ For more information see: ${supportedFlutterVersionsUrl.toLink()}'''),
         });
 
         test('exits for iOS, whose patches link against the release', () async {
+          platformEnvironment!.remove(androidSigningCertEnvironmentVariable);
           when(() => releaser.releaseType).thenReturn(ReleaseType.ios);
           await expectLater(
             () => runWithOverrides(() => command.assertArgsAreValid(releaser)),
@@ -2340,6 +2434,7 @@ For more information see: ${supportedFlutterVersionsUrl.toLink()}'''),
         });
 
         test('checks the CLI pin when no --flutter-version is given', () async {
+          platformEnvironment!.remove(androidSigningCertEnvironmentVariable);
           when(() => releaser.releaseType).thenReturn(ReleaseType.ios);
           await expectLater(
             () => runWithOverrides(() => command.assertArgsAreValid(releaser)),

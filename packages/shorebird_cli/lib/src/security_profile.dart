@@ -66,6 +66,7 @@ const reservedSecurityYamlKeys = {
   'security_development_exceptions',
   'shorebird_build_manifest',
   'diversification_profile_id',
+  'deployment_trust',
 };
 
 /// The path of the PKCS#8 PEM Ed25519 key that signs the build manifest of a
@@ -103,19 +104,40 @@ const buildManifestRecordDirEnvironmentVariable =
     'SHOREBIRD_BUILD_MANIFEST_RECORD_DIR';
 
 /// Comma-separated SHA-256 digests of the Android signer certificate(s) a
-/// hardened Android install must carry (optional; enables repack detection).
+/// hardened Android install must carry (required for Android releases).
 const androidSigningCertEnvironmentVariable =
     'SHOREBIRD_ANDROID_SIGNING_CERT_SHA256';
 
 /// Comma-separated Apple team identifiers a hardened macOS app must be signed
-/// by (optional; enables repack detection).
+/// by (required for macOS releases).
 const appleTeamIdsEnvironmentVariable = 'SHOREBIRD_APPLE_TEAM_IDS';
 
 /// Comma-separated SHA-256 digests of the DER leaf certificate(s) that may
 /// Authenticode-sign a hardened Windows release's `flutter_windows.dll`
-/// (optional; enables re-signing detection, docs/HARDENING_CONTRACTS.md §12).
+/// (required for Windows releases, docs/HARDENING_CONTRACTS.md §12).
 const windowsSigningCertEnvironmentVariable =
     'SHOREBIRD_WINDOWS_SIGNING_CERT_SHA256';
+
+/// Signed deployment pins passed to this target's subprocesses. Blanking
+/// other selected targets' inputs also overrides inherited process variables.
+Map<String, String> deploymentSignerEnvironment(
+  Map<String, String> environment, {
+  required String platform,
+  required Set<String> selectedPlatforms,
+}) {
+  const variables = {
+    'android': androidSigningCertEnvironmentVariable,
+    'macos': appleTeamIdsEnvironmentVariable,
+    'windows': windowsSigningCertEnvironmentVariable,
+  };
+  return {
+    for (final MapEntry(key: target, value: variable) in variables.entries)
+      if (environment.containsKey(variable))
+        variable: target != platform && selectedPlatforms.contains(target)
+            ? ''
+            : environment[variable]!,
+  };
+}
 
 /// The path of the lineage's diversification profile (contract v3,
 /// docs/HARDENING_CONTRACTS.md §11.2), which a hardened-diversified release or
@@ -205,6 +227,13 @@ List<String> hardenedBuildManifestProblems(
     }
   }
   final certs = _list(environment[androidSigningCertEnvironmentVariable]);
+  if (platform == 'android' && certs.isEmpty) {
+    problems.add(
+      'Set $androidSigningCertEnvironmentVariable to the SHA-256 digests '
+      'of the installed app signing certificates, such as the Play app '
+      'signing certificates.',
+    );
+  }
   if (certs.isNotEmpty && platform != 'android') {
     problems.add(
       '$androidSigningCertEnvironmentVariable applies only to Android '
@@ -224,6 +253,13 @@ List<String> hardenedBuildManifestProblems(
   final windowsCerts = _list(
     environment[windowsSigningCertEnvironmentVariable],
   );
+  if (platform == 'windows' && windowsCerts.isEmpty) {
+    problems.add(
+      'Set $windowsSigningCertEnvironmentVariable to the SHA-256 digests '
+      'of the permitted Authenticode signing certificates for '
+      'flutter_windows.dll.',
+    );
+  }
   if (windowsCerts.isNotEmpty && platform != 'windows') {
     problems.add(
       '$windowsSigningCertEnvironmentVariable applies only to Windows '
@@ -241,6 +277,12 @@ List<String> hardenedBuildManifestProblems(
     }
   }
   final teams = _list(environment[appleTeamIdsEnvironmentVariable]);
+  if (platform == 'macos' && teams.isEmpty) {
+    problems.add(
+      'Set $appleTeamIdsEnvironmentVariable to the permitted macOS signing '
+      'team IDs.',
+    );
+  }
   if (teams.isNotEmpty && platform != 'macos') {
     problems.add(
       '$appleTeamIdsEnvironmentVariable applies only to macOS releases (iOS '
@@ -254,6 +296,17 @@ List<String> hardenedBuildManifestProblems(
         'identifier.',
       );
     }
+  }
+  if (!const {
+    'android',
+    'ios',
+    'linux',
+    'macos',
+    'windows',
+  }.contains(platform)) {
+    problems.add(
+      'The hardened profile does not support deployment on $platform.',
+    );
   }
   return problems;
 }
@@ -751,7 +804,7 @@ Map<String, Object?> readReleaseRecord(
   for (final file in files) {
     final Object? decoded;
     try {
-      decoded = jsonDecode(file.readAsStringSync());
+      decoded = decodeJsonWithoutDuplicateKeys(file.readAsStringSync());
     } on FormatException {
       throw ReleaseRecordException('${file.path} is not JSON.');
     }
@@ -761,6 +814,12 @@ Map<String, Object?> readReleaseRecord(
         decoded['build_manifests'] is! List<Object?>) {
       throw ReleaseRecordException(
         '${file.path} is not a contract v$expectedVersion release record.',
+      );
+    }
+    final entries = decoded['build_manifests']! as List<Object?>;
+    if (entries.isEmpty) {
+      throw ReleaseRecordException(
+        '${file.path} has no build manifest bindings.',
       );
     }
     if (diversificationProfileId == null) {
@@ -788,12 +847,22 @@ Map<String, Object?> readReleaseRecord(
         'release must be signed under the same delegations.',
       );
     }
-    for (final manifest in decoded['build_manifests']! as List<Object?>) {
+    for (final manifest in entries) {
       if (manifest is! Map<String, Object?> ||
-          manifest['manifest_sha256'] is! String) {
+          manifest['manifest_sha256'] is! String ||
+          !RegExp(
+            r'^[0-9a-f]{64}$',
+          ).hasMatch(manifest['manifest_sha256']! as String)) {
         throw ReleaseRecordException('${file.path} has a malformed entry.');
       }
-      manifests[manifest['manifest_sha256']! as String] = manifest;
+      final digest = manifest['manifest_sha256']! as String;
+      final prior = manifests[digest];
+      if (prior != null && _canonicalJson(prior) != _canonicalJson(manifest)) {
+        throw ReleaseRecordException(
+          '${file.path} has a conflicting record for $digest.',
+        );
+      }
+      manifests[digest] = manifest;
     }
   }
   final digests = manifests.keys.toList()..sort();

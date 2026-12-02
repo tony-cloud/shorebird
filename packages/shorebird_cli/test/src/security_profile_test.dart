@@ -655,8 +655,7 @@ base_url: https://example.com
         );
         for (final (platform, value) in [
           ('linux', 'ab' * 32),
-          ('android', 'ab' * 32),
-          ('macos', 'ab' * 32),
+          ('ios', 'ab' * 32),
           ('windows', 'abc'),
         ]) {
           expect(
@@ -671,6 +670,31 @@ base_url: https://example.com
         }
       },
     );
+
+    test('requires signer evidence for the deployment platform', () {
+      for (final (platform, variable) in [
+        ('android', androidSigningCertEnvironmentVariable),
+        ('macos', appleTeamIdsEnvironmentVariable),
+        ('windows', windowsSigningCertEnvironmentVariable),
+      ]) {
+        expect(
+          hardenedBuildManifestProblems({
+            buildManifestSigningKeyEnvironmentVariable: keyPath,
+            releaseTrustEnvironmentVariable: trustPath,
+          }, platform: platform),
+          [contains(variable)],
+        );
+      }
+    });
+
+    test('reserves the installed deployment declaration', () {
+      expect(
+        reservedSecurityKeysIn(
+          'app_id: a\ndeployment_trust: linux-protected-deployment\n',
+        ),
+        ['deployment_trust'],
+      );
+    });
 
     test('requires a contract v2 release-trust bundle', () {
       final notTrust = File('${File(keyPath).parent.path}/other.json')

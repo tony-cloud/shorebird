@@ -3031,7 +3031,10 @@ Reason: Exited with code 70.'''),
         stub(
           const ShorebirdProcessResult(
             exitCode: 0,
-            stdout: 'note\n{"verified":true,"manifests":[],"modules":[]}\n',
+            stdout:
+                'note\n'
+                '{"verified":true,"content_verified":true,"stage":"build",'
+                '"distribution_verified":false,"manifests":[],"modules":[]}\n',
             stderr: '',
           ),
         );
@@ -3052,6 +3055,7 @@ Reason: Exited with code 70.'''),
               'shorebird-verify-artifact',
               '--artifact=/out/app.aab',
               '--platform=android',
+              '--stage=build',
               '--record-manifest=${'a' * 64}',
             ],
             environment: hardenedEnvironment,

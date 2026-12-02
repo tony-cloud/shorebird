@@ -248,9 +248,14 @@ NOTE: this is ${styleBold.wrap('not')} recommended. Asset changes cannot be incl
   /// The deployment track to publish the patch to.
   DeploymentTrack get track => DeploymentTrack(results['track'] as String);
 
+  Set<String> _selectedPatchPlatforms = const {};
+
   @override
   Future<int> run() async {
     final releaseTypes = releaseTypesOrUsageError(siblingCommand: 'patches');
+    _selectedPatchPlatforms = {
+      for (final type in releaseTypes) type.releasePlatform.name,
+    };
 
     final ddMaxBytes = results[CommonArguments.ddMaxBytesArg.name] as String?;
     if (ddMaxBytes != null && (int.tryParse(ddMaxBytes) ?? -1) < 0) {
@@ -584,8 +589,13 @@ NOTE: this is ${styleBold.wrap('not')} recommended. Asset changes cannot be incl
     // The patch build rewrites the bundled shorebird.yaml like the release
     // did; with the release's signing inputs it is byte-identical, so the
     // asset diff stays clean.
-    final manifestProblems = hardenedBuildManifestProblems(
+    final deploymentEnvironment = deploymentSignerEnvironment(
       platform.environment,
+      platform: releasePlatform,
+      selectedPlatforms: _selectedPatchPlatforms,
+    );
+    final manifestProblems = hardenedBuildManifestProblems(
+      {...platform.environment, ...deploymentEnvironment},
       platform: releasePlatform,
     );
     if (manifestProblems.isNotEmpty) {
@@ -599,7 +609,8 @@ NOTE: this is ${styleBold.wrap('not')} recommended. Asset changes cannot be incl
             '$buildManifestSigningKeyEnvironmentVariable or '
             '$buildManifestSignerEnvironmentVariable, '
             '$androidSigningCertEnvironmentVariable, '
-            '$appleTeamIdsEnvironmentVariable).',
+            '$appleTeamIdsEnvironmentVariable, '
+            '$windowsSigningCertEnvironmentVariable).',
       );
       logger
         ..err(failure.message)
@@ -644,7 +655,10 @@ NOTE: this is ${styleBold.wrap('not')} recommended. Asset changes cannot be incl
     }
 
     _hardenedToolchain = true;
-    artifactBuilder.securityBuildEnvironment = toolchain.buildEnvironment;
+    artifactBuilder.securityBuildEnvironment = {
+      ...toolchain.buildEnvironment,
+      ...deploymentEnvironment,
+    };
     if (bytecodeProfile != null) {
       artifactBuilder.bytecodeProfile = bytecodeProfile;
     }

@@ -1119,6 +1119,7 @@ To have signatures checked, remove `patch_verification` from shorebird.yaml (or 
             buildManifestSigningKeyEnvironmentVariable:
                 writeBuildManifestSigningKey(),
             releaseTrustEnvironmentVariable: writeReleaseTrust(),
+            androidSigningCertEnvironmentVariable: 'a' * 64,
           };
           when(() => shorebirdEnv.getShorebirdYaml()).thenReturn(
             const ShorebirdYaml(
@@ -1184,6 +1185,7 @@ To have signatures checked, remove `patch_verification` from shorebird.yaml (or 
             verify(
               () => artifactBuilder.securityBuildEnvironment = {
                 'SHOREBIRD_SECURITY_PROFILE': 'hardened',
+                androidSigningCertEnvironmentVariable: 'a' * 64,
                 'SHOREBIRD_TOOLCHAIN_ID': toolchainId,
                 'SHOREBIRD_RELEASE_ROOT': releaseRoot,
                 'SHOREBIRD_RELEASE_MIN_DELEGATIONS_VERSION': '1',
@@ -1334,6 +1336,7 @@ To have signatures checked, remove `patch_verification` from shorebird.yaml (or 
             buildManifestSigningKeyEnvironmentVariable:
                 writeBuildManifestSigningKey(),
             releaseTrustEnvironmentVariable: writeReleaseTrust(),
+            androidSigningCertEnvironmentVariable: 'a' * 64,
             diversificationProfileEnvironmentVariable: profilePath,
           };
           when(() => shorebirdEnv.getShorebirdYaml()).thenReturn(
@@ -1380,6 +1383,7 @@ To have signatures checked, remove `patch_verification` from shorebird.yaml (or 
           verify(
             () => artifactBuilder.securityBuildEnvironment = {
               'SHOREBIRD_SECURITY_PROFILE': 'hardened-diversified',
+              androidSigningCertEnvironmentVariable: 'a' * 64,
               'SHOREBIRD_TOOLCHAIN_ID': toolchainId,
               'SHOREBIRD_RELEASE_ROOT': releaseRoot,
               'SHOREBIRD_RELEASE_MIN_DELEGATIONS_VERSION': '1',
