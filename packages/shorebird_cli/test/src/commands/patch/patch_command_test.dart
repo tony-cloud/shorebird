@@ -36,6 +36,7 @@ import 'package:shorebird_cli/src/shorebird_env.dart';
 import 'package:shorebird_cli/src/shorebird_flutter.dart';
 import 'package:shorebird_cli/src/shorebird_validator.dart';
 import 'package:shorebird_code_push_client/shorebird_code_push_client.dart';
+import 'package:shorebird_code_push_protocol/selection_v3.dart';
 import 'package:test/test.dart';
 
 import '../../fakes.dart';
@@ -1085,29 +1086,6 @@ To have signatures checked, remove `patch_verification` from shorebird.yaml (or 
       group('on a hardened toolchain', () {
         final toolchainId = 'sha256:${'b' * 64}';
 
-        void stubReleaseSigning(ArtifactSigning? signing) {
-          when(
-            () => codePushClientWrapper.getReleaseArtifact(
-              appId: any(named: 'appId'),
-              releaseId: any(named: 'releaseId'),
-              arch: 'aab',
-              platform: ReleasePlatform.android,
-            ),
-          ).thenAnswer(
-            (_) async => ReleaseArtifact(
-              id: aabArtifact.id,
-              releaseId: aabArtifact.releaseId,
-              arch: aabArtifact.arch,
-              platform: aabArtifact.platform,
-              hash: aabArtifact.hash,
-              size: aabArtifact.size,
-              url: aabArtifact.url,
-              canSideload: aabArtifact.canSideload,
-              signing: signing,
-            ),
-          );
-        }
-
         setUp(() {
           toolchainFloor = ToolchainSecurity(
             profile: SecurityProfile.hardened,
@@ -1130,13 +1108,6 @@ To have signatures checked, remove `patch_verification` from shorebird.yaml (or 
           when(
             () => shorebirdEnv.artifactOrigins,
           ).thenReturn((mode: ArtifactOriginMode.split, mirrorUrl: null));
-          stubReleaseSigning(
-            const ArtifactSigning(
-              mode: 'managed',
-              keyId: 7,
-              publicKeyPem: 'managed-public-key-pem',
-            ),
-          );
         });
 
         test('refuses the legacy all-in-one artifact mirror', () async {
@@ -1179,9 +1150,12 @@ To have signatures checked, remove `patch_verification` from shorebird.yaml (or 
         );
 
         test(
-          'passes the profile and toolchain ID for a managed release',
+          'uses the pinned producer profile before rejecting a legacy release',
           () async {
-            await runWithOverrides(() => command.createPatch(patcher));
+            await expectLater(
+              runWithOverrides(() => command.createPatch(patcher)),
+              throwsA(isA<UsageException>()),
+            );
             verify(
               () => artifactBuilder.securityBuildEnvironment = {
                 'SHOREBIRD_SECURITY_PROFILE': 'hardened',
@@ -1189,12 +1163,17 @@ To have signatures checked, remove `patch_verification` from shorebird.yaml (or 
                 'SHOREBIRD_TOOLCHAIN_ID': toolchainId,
                 'SHOREBIRD_RELEASE_ROOT': releaseRoot,
                 'SHOREBIRD_RELEASE_MIN_DELEGATIONS_VERSION': '1',
+                'SHOREBIRD_SECURITY_DEVELOPMENT_EXCEPTIONS': 'false',
+                'SHOREBIRD_SELECTION_PROTOCOL': '3',
               },
             ).called(1);
-            verify(
-              () =>
-                  patcher.releaseManagedPublicKeyPem = 'managed-public-key-pem',
-            ).called(1);
+            verifyNever(() => patcher.releaseManagedPublicKeyPem = any());
+            verifyNever(cache.updateAll);
+            verifyNever(
+              () => shorebirdFlutter.installRevision(
+                revision: any(named: 'revision'),
+              ),
+            );
             // Hardened patches stay canonical: no diversification profile.
             verifyNever(() => artifactBuilder.bytecodeProfile = any());
           },
@@ -1237,7 +1216,7 @@ To have signatures checked, remove `patch_verification` from shorebird.yaml (or 
                   (e) => e.message,
                   'message',
                   allOf(
-                    contains('Shorebird signs their patches'),
+                    contains('independently delegated artifact signing'),
                     contains('--$arg'),
                   ),
                 ),
@@ -1252,32 +1231,88 @@ To have signatures checked, remove `patch_verification` from shorebird.yaml (or 
           });
         }
 
-        test('refuses a release without a managed key', () async {
-          stubReleaseSigning(const ArtifactSigning(mode: 'customer'));
-          await expectLater(
-            runWithOverrides(() => command.createPatch(patcher)),
-            throwsA(isA<PreconditionFailedExit>()),
-          );
-          verify(
-            () => logger.err(any(that: contains('not a hardened release'))),
-          ).called(1);
-          verifyNever(
-            () => patcher.buildPatchArtifact(
-              releaseVersion: any(named: 'releaseVersion'),
-            ),
-          );
-        });
+        test(
+          'refuses source protocol downgrade before resolving the release',
+          () async {
+            when(() => shorebirdEnv.getShorebirdYaml()).thenReturn(
+              const ShorebirdYaml(
+                appId: appId,
+                baseUrl: 'https://updates.example.com',
+                selectionProtocol: 2,
+              ),
+            );
+            await expectLater(
+              runWithOverrides(() => command.createPatch(patcher)),
+              throwsA(
+                isA<UsageException>().having(
+                  (e) => e.message,
+                  'message',
+                  contains('Hardened patches require selection_protocol: 3'),
+                ),
+              ),
+            );
+            verifyNever(cache.updateAll);
+            verifyNever(
+              () => codePushClientWrapper.getApp(appId: any(named: 'appId')),
+            );
+            verifyNever(
+              () => patcher.buildPatchArtifact(
+                releaseVersion: any(named: 'releaseVersion'),
+              ),
+            );
+          },
+        );
 
-        test('refuses an unsigned release', () async {
-          stubReleaseSigning(null);
-          await expectLater(
-            runWithOverrides(() => command.createPatch(patcher)),
-            throwsA(isA<PreconditionFailedExit>()),
-          );
-          verify(
-            () => logger.err(any(that: contains('(signing: none)'))),
-          ).called(1);
-        });
+        test(
+          'refuses a foreign v3 producer before cache and compilation',
+          () async {
+            when(
+              () => argResults.wasParsed('release-version'),
+            ).thenReturn(true);
+            when(() => argResults['variant']).thenReturn('pro');
+            when(() => shorebirdEnv.getShorebirdYaml()).thenReturn(
+              const ShorebirdYaml(
+                appId: appId,
+                baseUrl: 'https://updates.example.com',
+                aotPatchLicenseType: 'pro',
+              ),
+            );
+            when(
+              () => codePushClientWrapper.getRelease(
+                appId: appId,
+                releaseVersion: releaseVersion,
+              ),
+            ).thenAnswer(
+              (_) async => Release.fromJson({
+                ...release.toJson(),
+                'flutter_revision': 'foreign-producer',
+                'selection_protocol': 3,
+              }),
+            );
+
+            await expectLater(
+              runWithOverrides(() => command.createPatch(patcher)),
+              throwsA(
+                isA<SelectionV3Exception>().having(
+                  (e) => e.code,
+                  'code',
+                  'scope_mismatch',
+                ),
+              ),
+            );
+            verifyNever(cache.updateAll);
+            verifyNever(
+              () => shorebirdFlutter.installRevision(
+                revision: any(named: 'revision'),
+              ),
+            );
+            verifyNever(
+              () => patcher.buildPatchArtifact(
+                releaseVersion: any(named: 'releaseVersion'),
+              ),
+            );
+          },
+        );
 
         test('refuses a shorebird.yaml below the hardened floor', () async {
           when(() => shorebirdEnv.getShorebirdYaml()).thenReturn(
@@ -1379,7 +1414,10 @@ To have signatures checked, remove `patch_verification` from shorebird.yaml (or 
         });
 
         test('passes the diversified variables and the profile', () async {
-          await runWithOverrides(() => command.createPatch(patcher));
+          await expectLater(
+            runWithOverrides(() => command.createPatch(patcher)),
+            throwsA(isA<UsageException>()),
+          );
           verify(
             () => artifactBuilder.securityBuildEnvironment = {
               'SHOREBIRD_SECURITY_PROFILE': 'hardened-diversified',
@@ -1387,6 +1425,8 @@ To have signatures checked, remove `patch_verification` from shorebird.yaml (or 
               'SHOREBIRD_TOOLCHAIN_ID': toolchainId,
               'SHOREBIRD_RELEASE_ROOT': releaseRoot,
               'SHOREBIRD_RELEASE_MIN_DELEGATIONS_VERSION': '1',
+              'SHOREBIRD_SECURITY_DEVELOPMENT_EXCEPTIONS': 'false',
+              'SHOREBIRD_SELECTION_PROTOCOL': '3',
               'SHOREBIRD_DIVERSIFICATION_PROFILE_ID': profileId,
             },
           ).called(1);
@@ -1399,8 +1439,7 @@ To have signatures checked, remove `patch_verification` from shorebird.yaml (or 
           expect(profile.path, p.absolute(profilePath));
         });
 
-        test('a development toolchain patches with the DEVELOPMENT-ONLY '
-            'profile', () async {
+        test('refuses the development toolchain before patching', () async {
           toolchainFloor = diversifiedToolchain(
             id: developmentDiversificationProfileId,
             development: true,
@@ -1410,8 +1449,12 @@ To have signatures checked, remove `patch_verification` from shorebird.yaml (or 
             diversificationProfileEnvironmentVariable:
                 developmentDiversificationProfilePath,
           };
-          await runWithOverrides(() => command.createPatch(patcher));
-          verify(() => artifactBuilder.bytecodeProfile = any()).called(1);
+          await expectLater(
+            runWithOverrides(() => command.createPatch(patcher)),
+            throwsA(isA<PreconditionFailedExit>()),
+          );
+          verifyNever(() => artifactBuilder.bytecodeProfile = any());
+          verifyNever(cache.updateAll);
         });
 
         test('refuses a non-interpreter patch', () async {

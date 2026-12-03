@@ -6,6 +6,7 @@ import 'package:crypto/crypto.dart';
 import 'package:mason_logger/mason_logger.dart';
 import 'package:open_aot_patch_tools/open_aot_patch_tools.dart';
 import 'package:path/path.dart' as p;
+import 'package:shorebird_cli/src/archive_analysis/native_selection_archive.dart';
 import 'package:shorebird_cli/src/artifact_builder/artifact_builder.dart';
 import 'package:shorebird_cli/src/common_arguments.dart';
 import 'package:shorebird_cli/src/config/shorebird_yaml.dart';
@@ -200,13 +201,14 @@ class IosBytecodeBuilder {
 
   /// Cross-checks supplement identity against a bundled policy, when present.
   static void validateCompiledPolicy(
-    File release,
+    FileSystemEntity release,
     Map<String, Object?> manifest,
   ) {
     final structuralUpdates = structuralUpdatesForManifest(manifest);
     final fullReplacement = fullReplacementForManifest(manifest);
     // Some legacy release archives do not contain bundled Flutter assets.
-    if (!release.existsSync() || release.lengthSync() < 4) {
+    if (!release.existsSync() ||
+        (release is File && release.lengthSync() < 4)) {
       if (structuralUpdates || fullReplacement) {
         throw ArtifactBuildException(
           'Structural updates require a release with a compiled profile.',
@@ -214,9 +216,11 @@ class IosBytecodeBuilder {
       }
       return;
     }
-    final stream = InputFileStream(release.path);
+    final stream = release is File ? InputFileStream(release.path) : null;
     try {
-      final archive = ZipDecoder().decodeStream(stream);
+      final archive = stream == null
+          ? NativeSelectionArchive.read(release)
+          : ZipDecoder().decodeStream(stream);
       var foundPolicy = false;
       for (final file in archive.files) {
         if (!file.isFile ||
@@ -297,8 +301,10 @@ class IosBytecodeBuilder {
         if (yaml['aot_patch_runtime_mode'] != 'dart-bytecode-interpreter' ||
             yaml['patch_verification'] != 'strict' ||
             yaml['patch_response_verification'] != 'required' ||
-            yaml['patch_public_key'] is! String ||
-            (yaml['patch_public_key'] as String).trim().isEmpty ||
+            ((yaml['selection_protocol'] != 3 ||
+                    yaml['patch_public_key'] != null) &&
+                (yaml['patch_public_key'] is! String ||
+                    (yaml['patch_public_key'] as String).trim().isEmpty)) ||
             yaml['aot_patch_key_hex'] != null) {
           throw ArtifactBuildException(
             'Release does not contain a secure interpreter '
@@ -316,7 +322,7 @@ class IosBytecodeBuilder {
         'Unable to parse the release compiled interpreter policy.',
       );
     } finally {
-      stream.closeSync();
+      stream?.closeSync();
     }
   }
 

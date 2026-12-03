@@ -1,6 +1,7 @@
 import 'package:http/http.dart' as http;
 import 'package:scoped_deps/scoped_deps.dart';
 import 'package:shorebird_cli/src/http_client/logging_client.dart';
+import 'package:shorebird_cli/src/http_client/publication_http_client.dart';
 import 'package:shorebird_cli/src/http_client/retrying_client.dart';
 import 'package:shorebird_cli/src/http_client/tracing_client.dart';
 import 'package:shorebird_cli/src/http_client/user_agent_client.dart';
@@ -14,7 +15,9 @@ export 'user_agent_client.dart';
 final httpClientRef = create<http.Client>(
   () => TracingClient(
     httpClient: retryingHttpClient(
-      LoggingClient(httpClient: UserAgentClient(httpClient: http.Client())),
+      LoggingClient(
+        httpClient: UserAgentClient(httpClient: publicationHttpClient()),
+      ),
     ),
   ),
 );
@@ -28,7 +31,7 @@ http.Client get httpClient => read(httpClientRef);
 final nonRetryingHttpClientRef = create<http.Client>(
   () => TracingClient(
     httpClient: LoggingClient(
-      httpClient: UserAgentClient(httpClient: http.Client()),
+      httpClient: UserAgentClient(httpClient: publicationHttpClient()),
     ),
   ),
 );

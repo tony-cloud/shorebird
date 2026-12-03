@@ -157,7 +157,12 @@ void main() {
         final result = await runWithOverrides(command.run);
 
         expect(result, equals(ExitCode.software.code));
-        verify(() => logger.err(error.toString())).called(1);
+        verify(
+          () => logger.err(
+            error.message,
+          ),
+        ).called(1);
+        verifyNever(() => logger.err(any(that: contains(error.toString()))));
       });
 
       test('is not used when a browser can be opened', () async {
@@ -355,7 +360,7 @@ Waiting for your authorization (the code expires in $expiry)...''';
               'service.',
             ),
           ).called(1);
-          verify(() => logger.err('$error')).called(1);
+          verifyNever(() => logger.err(any(that: contains('$error'))));
           verify(
             () => logger.info('Check your network connection and try again.'),
           ).called(1);
@@ -392,7 +397,12 @@ Waiting for your authorization (the code expires in $expiry)...''';
       expect(result, equals(ExitCode.software.code));
 
       verify(() => auth.login(prompt: any(named: 'prompt'))).called(1);
-      verify(() => logger.err(error.toString())).called(1);
+      verify(
+        () => logger.err(
+          'Authentication failed. Run `shorebird login` to try again.',
+        ),
+      ).called(1);
+      verifyNever(() => logger.err(any(that: contains(error.toString()))));
     });
 
     test('exits with code 0 when logged in successfully', () async {

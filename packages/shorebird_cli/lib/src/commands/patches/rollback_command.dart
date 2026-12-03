@@ -3,9 +3,10 @@ import 'package:shorebird_cli/src/commands/patches/patch_rollback_state_command.
 
 /// {@template rollback_command}
 /// Rolls back a patch on a release. Devices on this release that next call
-/// the patch-check endpoint will receive the patch number in
+/// the legacy patch-check endpoint will receive the patch number in
 /// `rolled_back_patch_numbers`, prompting them to revert to the prior patch
 /// (or the base release if no other patch is available on the channel).
+/// Protocol 3 retires assignments to the rolled-back patch.
 ///
 /// Sample usage:
 /// ```sh
@@ -35,7 +36,7 @@ class RollbackCommand extends PatchRollbackStateCommand {
   String get requireChangeHelp =>
       'Exit with a non-zero status if the patch is already rolled back. '
       'Without this flag, an already rolled-back patch is reported and '
-      'exits successfully.';
+      'exits successfully. This flag applies only to protocol 1 and 2.';
 
   @override
   String alreadyInStateMessage(int patchNumber) =>

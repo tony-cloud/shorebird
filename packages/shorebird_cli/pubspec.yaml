@@ -11,6 +11,7 @@ environment:
 
 dependencies:
   archive: ^4.3.0
+  asn1lib: 1.6.5
   args: ^2.7.0
   checked_yaml: ^2.0.4
   cli_completion: ^0.6.0
@@ -49,6 +50,7 @@ dependencies:
     path: ../shorebird_code_push_protocol
   stream_transform: ^2.1.2
   uuid: ^4.6.0
+  x509: 0.2.4+3
   xml: ^7.1.0
   yaml: ^3.1.4
   yaml_edit: ^2.2.4

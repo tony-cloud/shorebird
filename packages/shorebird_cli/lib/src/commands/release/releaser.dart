@@ -102,6 +102,15 @@ To change the version of this release, change your app's version in your pubspec
       ? Arch.x86_64
       : Arch.arm64;
 
+  /// Selection protocol admitted by the stock release command.
+  int? publicationSelectionProtocol;
+
+  /// Required selection protocol for this release build.
+  int get selectionProtocol =>
+      publicationSelectionProtocol ??
+      shorebirdEnv.getShorebirdYaml()?.selectionProtocol ??
+      1;
+
   /// Native package and architecture set produced by this releaser.
   FileSystemEntity? get nativeSelectionPackage => null;
 
@@ -169,19 +178,20 @@ To change the version of this release, change your app's version in your pubspec
           ReleaseType.macos,
         }.contains(releaseType) &&
         yaml?.aotPatchRuntimeMode == 'dart-bytecode-interpreter';
-    if (yaml?.selectionProtocol == 2 &&
+    if (selectionProtocol >= 2 &&
         NativeSelectionArchive.platforms.contains(
           releaseType.releasePlatform.name,
         )) {
-      final version = yaml!.aotPatchAppBuildId;
-      if (version == null || version.isEmpty || base64PublicKey == null) {
+      final version = yaml?.aotPatchAppBuildId;
+      if (version == null ||
+          version.isEmpty ||
+          (selectionProtocol == 2 && base64PublicKey == null)) {
         throw ArtifactBuildException(
-          'Native protocol 2 requires aot_patch_app_build_id '
-          'and managed signing.',
+          'The native selection build requires an exact aot_patch_app_build_id.',
         );
       }
       final manifest = NativeSelectionManifest(
-        appId: yaml.getAppId(flavor: flavor),
+        appId: yaml!.getAppId(flavor: flavor),
         version: version,
         platform: releaseType.releasePlatform.name,
         arches: nativeSelectionArches,
@@ -198,6 +208,7 @@ To change the version of this release, change your app's version in your pubspec
           nativeSelectionPackage!,
           manifest.platform,
           manifest.arches,
+          component: releaseType == ReleaseType.aar,
         );
         final scopes = {
           for (final entry in libraries.entries)
@@ -217,6 +228,7 @@ To change the version of this release, change your app's version in your pubspec
           nativeSelectionPackage!,
           manifest.platform,
           manifest.arches,
+          component: releaseType == ReleaseType.aar,
         );
         for (final arch in manifest.arches) {
           if (sha256.convert(sealedLibraries[arch]!).toString() !=
@@ -235,6 +247,8 @@ To change the version of this release, change your app's version in your pubspec
           arches: manifest.arches,
           expectedPublicKey: base64PublicKey,
           expectedNativePatchMaxBytes: yaml.nativePatchMaxBytes,
+          protocol: selectionProtocol,
+          component: releaseType == ReleaseType.aar,
           expectedScopes: scopes,
         );
         verifyObfuscationMap();
@@ -317,11 +331,11 @@ To change the version of this release, change your app's version in your pubspec
         );
       }
       ReleaseSelectionScope? selectionScope;
-      if (yaml.selectionProtocol == 2) {
+      if (selectionProtocol >= 2) {
         final version = yaml.aotPatchAppBuildId;
         if (version == null || version.isEmpty) {
           throw ArtifactBuildException(
-            'Protocol 2 requires aot_patch_app_build_id equal to the exact '
+            'The selection protocol requires aot_patch_app_build_id equal to the exact '
             'release version (including build number).',
           );
         }
@@ -375,8 +389,8 @@ To change the version of this release, change your app's version in your pubspec
         ).writeAsStringSync(
           jsonEncode({
             'version': 1,
-            if (yaml!.selectionProtocol == 2) 'selection_protocol': 2,
-            'structural_updates': yaml.aotPatchStructuralUpdates ?? false,
+            if (selectionProtocol >= 2) 'selection_protocol': selectionProtocol,
+            'structural_updates': yaml!.aotPatchStructuralUpdates ?? false,
             if (replacementHost != null) ...{
               'full_replacement': true,
               ...replacementHost.manifest,
@@ -469,6 +483,7 @@ To change the version of this release, change your app's version in your pubspec
   /// patch; a failed fetch fails the release, so it never silently goes
   /// unsigned. With --no-patch-signing the build embeds no key.
   Future<String?> resolvePatchSigningKey() async {
+    if (selectionProtocol == 3) return null;
     final customerKey = await getEncodedPublicKey();
     if (customerKey != null) {
       signing = const ArtifactSigningRequest(

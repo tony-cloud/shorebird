@@ -1,4 +1,6 @@
 // cspell:words rundll32 FileProtocolHandler
+import 'dart:io';
+
 import 'package:scoped_deps/scoped_deps.dart';
 import 'package:shorebird_cli/src/logging/logging.dart';
 import 'package:shorebird_cli/src/platform.dart';
@@ -47,14 +49,19 @@ class Browser {
       _ => ('xdg-open', [url.toString()]),
     };
     try {
-      final result = await process.run(executable, arguments);
-      if (result.exitCode != 0) {
-        logger.detail('$executable exited with code ${result.exitCode}');
+      final confidential = url.queryParameters.keys.any(
+        const {'state', 'code_challenge', 'code', 'token'}.contains,
+      );
+      final exitCode = confidential
+          ? (await Process.run(executable, arguments)).exitCode
+          : (await process.run(executable, arguments)).exitCode;
+      if (exitCode != 0) {
+        logger.detail('$executable exited with code $exitCode');
         return false;
       }
       return true;
-    } on Exception catch (error) {
-      logger.detail('Unable to open a browser: $error');
+    } on Exception {
+      logger.detail('Unable to open a browser.');
       return false;
     }
   }

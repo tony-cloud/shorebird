@@ -1,13 +1,18 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
+import 'dart:typed_data';
 
 import 'package:http/http.dart' as http;
+import 'package:http/io_client.dart';
 import 'package:meta/meta.dart';
 import 'package:path/path.dart' as p;
 import 'package:shorebird_code_push_client/shorebird_code_push_client.dart';
 import 'package:shorebird_code_push_client/src/version.dart';
+import 'package:shorebird_code_push_protocol/selection_v3.dart';
 import 'package:shorebird_code_push_protocol/shorebird_code_push_protocol.dart';
+
+part 'selection_v3_api.dart';
 
 /// {@template code_push_exception}
 /// Base class for all CodePush exceptions.
@@ -182,6 +187,7 @@ class CodePushClient {
   CodePushClient({
     http.Client? httpClient,
     @visibleForTesting http.Client? uploadHttpClient,
+    http.Client Function()? storageHttpClientFactory,
     Uri? hostedUri,
     Map<String, String>? customHeaders,
     @visibleForTesting
@@ -192,6 +198,8 @@ class CodePushClient {
          {...standardHeaders, ...?customHeaders},
        ),
        _uploadHttpClient = uploadHttpClient,
+       _storageHttpClientFactory =
+           storageHttpClientFactory ?? _newStorageHttpClient,
        _uploadRetryBaseDelay = uploadRetryBaseDelay,
        hostedUri = hostedUri ?? defaultHostedUri;
 
@@ -231,6 +239,10 @@ class CodePushClient {
 
   final http.Client _httpClient;
   final http.Client? _uploadHttpClient;
+  final http.Client Function() _storageHttpClientFactory;
+
+  static http.Client _newStorageHttpClient() =>
+      IOClient(HttpClient()..connectionTimeout = const Duration(seconds: 10));
 
   /// The base delay for exponential backoff between resumable upload retries.
   /// Doubles with each consecutive failure.
@@ -242,7 +254,16 @@ class CodePushClient {
   Uri get _v1 => apiBaseUri;
 
   /// The base URI of every API route: [hostedUri] followed by `/api/v1`.
-  Uri get apiBaseUri => Uri.parse('$hostedUri/api/v1');
+  Uri get apiBaseUri {
+    if (hostedUri.hasQuery || hostedUri.hasFragment) {
+      throw const CodePushException(
+        message:
+            'The CodePush API base URL cannot include a query or fragment.',
+      );
+    }
+    final base = hostedUri.toString().replaceFirst(RegExp(r'/$'), '');
+    return Uri.parse('$base/api/v1');
+  }
 
   /// Sends [request] to the configured API origin with the usual headers and
   /// authentication. Redirects are refused and other responses are unchecked.
@@ -259,11 +280,16 @@ class CodePushClient {
     if (response.statusCode == HttpStatus.notFound) {
       return null;
     } else if (!response.isSuccess) {
-      throw _parseErrorResponse(response.statusCode, response.body);
+      throw _parseErrorResponse(response.statusCode, null);
     }
 
-    final json = jsonDecode(response.body) as Map<String, dynamic>;
-    return PrivateUser.fromJson(json);
+    return _decodePrivateResponse(
+      () => response.body,
+      PrivateUser.fromJson,
+      invalidResponse: const CodePushException(
+        message: 'The server returned invalid current user information.',
+      ),
+    );
   }
 
   /// Fetches the plan level for the currently logged-in user, e.g. `free`,
@@ -352,10 +378,10 @@ class CodePushClient {
     final body = await response.stream.bytesToString();
 
     if (!response.isSuccess) {
-      throw _parseErrorResponse(response.statusCode, body);
+      throw _parseErrorResponse(response.statusCode, null);
     }
 
-    final decoded = _decodeArtifactResponse(
+    final decoded = _decodePrivateResponse(
       () => body,
       CreatePatchArtifactResponse.fromJson,
       invalidResponse: _invalidArtifactRegistration,
@@ -413,10 +439,10 @@ class CodePushClient {
     final body = await response.stream.bytesToString();
 
     if (!response.isSuccess) {
-      throw _parseErrorResponse(response.statusCode, body);
+      throw _parseErrorResponse(response.statusCode, null);
     }
 
-    final decoded = _decodeArtifactResponse(
+    final decoded = _decodePrivateResponse(
       () => body,
       CreateReleaseArtifactResponse.fromJson,
       invalidResponse: _invalidArtifactRegistration,
@@ -433,7 +459,7 @@ class CodePushClient {
     message: 'The server returned an invalid artifact registration.',
   );
 
-  T _decodeArtifactResponse<T>(
+  T _decodePrivateResponse<T>(
     String Function() readBody,
     T Function(Map<String, dynamic>) fromJson, {
     required CodePushException invalidResponse,
@@ -442,7 +468,7 @@ class CodePushClient {
       final decoded = jsonDecode(readBody());
       if (decoded is Map<String, dynamic>) return fromJson(decoded);
     } on FormatException {
-      // Decoding errors can include the response and its artifact grant.
+      // Decoding errors can include private response contents.
     }
     throw invalidResponse;
   }
@@ -469,7 +495,7 @@ class CodePushClient {
       );
     }
 
-    final client = _uploadHttpClient ?? http.Client();
+    final client = _uploadHttpClient ?? _storageHttpClientFactory();
     try {
       if (uploadMethod == ArtifactUploadMethod.resumable) {
         await _resumableUpload(
@@ -1067,7 +1093,7 @@ class CodePushClient {
       throw _parseErrorResponse(response.statusCode, null);
     }
 
-    final decoded = _decodeArtifactResponse(
+    final decoded = _decodePrivateResponse(
       () => response.body,
       GetReleaseArtifactsResponse.fromJson,
       invalidResponse: const CodePushException(

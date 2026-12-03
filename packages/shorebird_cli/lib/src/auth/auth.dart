@@ -13,6 +13,7 @@ import 'package:shorebird_cli/src/auth/github_actions_oidc.dart';
 import 'package:shorebird_cli/src/auth/oidc_credential_source.dart';
 import 'package:shorebird_cli/src/auth/shorebird_oauth.dart' as shorebird_oauth;
 import 'package:shorebird_cli/src/http_client/http_client.dart';
+import 'package:shorebird_cli/src/http_client/publication_http_client.dart';
 import 'package:shorebird_cli/src/logging/logging.dart';
 import 'package:shorebird_cli/src/platform.dart';
 import 'package:shorebird_cli/src/shorebird_command.dart';
@@ -121,18 +122,14 @@ class StoredLoginSource extends CredentialSource {
     } on oauth2.AuthorizationException catch (e, s) {
       // The auth service answered with an OAuth error: these credentials
       // will not refresh again, whichever error code it was.
-      logger
-        ..detail(e.toString())
-        ..detail(s.toString());
+      logger.detail(s.toString());
       throw CredentialSourceException(
         'The Shorebird auth service rejected your stored credentials '
         '(${_describeOAuthError(e)}).',
         hint: _logInAgain,
       );
-    } on oauth2.ExpirationException catch (e, s) {
-      logger
-        ..detail(e.toString())
-        ..detail(s.toString());
+    } on oauth2.ExpirationException catch (_, s) {
+      logger.detail(s.toString());
       throw CredentialSourceException(
         'Your Shorebird login has expired.',
         hint: _logInAgain,
@@ -141,9 +138,7 @@ class StoredLoginSource extends CredentialSource {
       // No OAuth answer: no answer at all, a 5xx, a 429, or a body that is
       // not a token response. That says nothing about the stored
       // credentials, so keep them and let the next command try again.
-      logger
-        ..detail(e.toString())
-        ..detail(s.toString());
+      logger.detail(s.toString());
       throw CredentialSourceException(
         'Could not refresh your Shorebird credentials: '
         '${_describeTransientFailure(e)}',
@@ -192,12 +187,21 @@ class StoredLoginSource extends CredentialSource {
   }
 }
 
-/// The OAuth `error` code of [error], with its `error_description` where the
-/// auth service sent one.
-String _describeOAuthError(oauth2.AuthorizationException error) {
-  final description = error.description;
-  return [error.error, if (description != null) ': $description'].join();
-}
+/// Uses registered OAuth error codes in diagnostics.
+String _describeOAuthError(oauth2.AuthorizationException error) =>
+    const {
+      'invalid_request',
+      'invalid_client',
+      'invalid_grant',
+      'unauthorized_client',
+      'unsupported_grant_type',
+      'invalid_scope',
+      'access_denied',
+      'temporarily_unavailable',
+      'server_error',
+    }.contains(error.error)
+    ? error.error
+    : 'authentication_rejected';
 
 /// Why a refresh got no OAuth answer, as a sentence, without echoing a
 /// response body.
@@ -475,10 +479,12 @@ class Auth {
       await _currentClient(force: true);
       return true;
     } on oauth2.AuthorizationException catch (error) {
-      logger.detail('Stored credentials are no longer valid: $error');
+      logger.detail(
+        'Stored credentials were rejected (${_describeOAuthError(error)}).',
+      );
       return false;
-    } on oauth2.ExpirationException catch (error) {
-      logger.detail('Stored credentials are no longer valid: $error');
+    } on oauth2.ExpirationException {
+      logger.detail('Stored credentials have expired.');
       return false;
     }
   }
@@ -612,7 +618,7 @@ class Auth {
     }
 
     final client = UserAgentClient(
-      httpClient: _CredentialHttpClient(http.Client()),
+      httpClient: _CredentialHttpClient(publicationHttpClient()),
     );
     try {
       await obtainCredentials(client, (credentials) async {
@@ -667,8 +673,11 @@ class Auth {
         authBaseUrl: _authServiceUri,
       );
       return true;
-    } on Exception catch (e) {
-      logger.detail('Failed to revoke session: $e');
+    } on shorebird_oauth.ShorebirdAuthException catch (error) {
+      logger.detail(error.message);
+      return false;
+    } on Exception {
+      logger.detail('Could not confirm session revocation.');
       return false;
     }
   }
@@ -760,8 +769,8 @@ class Auth {
       ).getCurrentUser();
       if (user == null) return null;
       email = user.email;
-    } on Exception catch (error) {
-      logger.detail('Could not fetch the current user: $error');
+    } on Exception {
+      logger.detail('Could not fetch the current user.');
       return null;
     }
     _email = email;

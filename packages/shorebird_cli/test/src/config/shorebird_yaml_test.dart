@@ -1,4 +1,5 @@
 import 'dart:convert';
+import 'dart:io';
 
 import 'package:checked_yaml/checked_yaml.dart';
 import 'package:json_annotation/json_annotation.dart';
@@ -7,8 +8,64 @@ import 'package:test/test.dart';
 import '../helpers.dart';
 
 void main() {
+  final certificate = File(
+    'test/src/selection_v3/fixtures/first-party-tls/ca-values/valid-root.txt',
+  ).readAsStringSync();
   useTempWorkingDirectory();
   group('ShorebirdYaml', () {
+    test('round-trips an explicit protocol 3 CA policy', () {
+      final yaml = ShorebirdYaml.fromJson({
+        'app_id': 'app',
+        'selection_protocol': 3,
+        'base_url': 'https://127.0.0.1:8443/team/',
+        'update_service_ca_der': certificate,
+      });
+      expect(yaml.selectionProtocol, 3);
+      expect(yaml.updateServiceCaDer, certificate);
+      final json = yaml.toJson();
+      expect(json['update_service_ca_der'], certificate);
+      expect(ShorebirdYaml.fromJson(json).toJson(), json);
+    });
+
+    for (final value in <Object?>[
+      null,
+      123,
+      true,
+      <String>[],
+      '',
+      'AQ',
+      'AR==',
+    ]) {
+      test('rejects noncanonical CA source value $value', () {
+        expect(
+          () => ShorebirdYaml.fromJson({
+            'app_id': 'app',
+            'selection_protocol': 3,
+            'update_service_ca_der': value,
+          }),
+          throwsA(
+            isA<CheckedFromJsonException>().having(
+              (error) => error.key,
+              'key',
+              'update_service_ca_der',
+            ),
+          ),
+        );
+      });
+    }
+
+    for (final protocol in <Object?>['3', 3.0, 4, null]) {
+      test('rejects nonprotocol value $protocol', () {
+        expect(
+          () => ShorebirdYaml.fromJson({
+            'app_id': 'app',
+            'selection_protocol': protocol,
+          }),
+          throwsFormatException,
+        );
+      });
+    }
+
     group('nativePatchMaxBytes', () {
       test('leaves the legacy JSON unchanged when absent', () {
         final yaml = ShorebirdYaml.fromJson({'app_id': 'app'});

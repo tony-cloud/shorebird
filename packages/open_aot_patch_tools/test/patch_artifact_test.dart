@@ -313,6 +313,220 @@ void main() {
     );
   });
 
+  group('P4 interpreter envelope', () {
+    const expiry = '2030-01-01T00:10:00.987654321Z';
+    const plaintext = 'public DEVELOPMENT-ONLY bytecode payload bytes';
+    final fixtureKey = readKey(
+      '96678e5da07a44ce3d5390310d3e014a0d0e10b68159ecbba241bf8e52bd9ce2',
+    );
+    final file = File(
+      '../shorebird_code_push_protocol/test/fixtures/selection-v3/content/'
+      'interpreter-artifact.json',
+    );
+    late List<int> bytes;
+    late String source;
+
+    setUp(() {
+      bytes = file.readAsBytesSync();
+      source = utf8.decode(bytes);
+    });
+
+    test(
+      'authenticates the frozen bytes and preserves the original expiry',
+      () {
+        expect(
+          sha256Hex(bytes),
+          'd7895ecc743c39ca2d6fd941ed1884c73104ca1970eb357709bd43dd9b8ab51f',
+        );
+        final envelope = EncryptedPatchArtifact.fromBytes(bytes);
+        expect(envelope.metadata.appBuildId, '1.0-汉e\u0301/<>&\u2028\u2029\\"');
+        expect(envelope.metadata.offlineExpiresAt, expiry);
+        expect(utf8.decode(envelope.decrypt(fixtureKey).payload), plaintext);
+        expect(utf8.encode(canonicalJson(envelope.toJson())), bytes);
+      },
+    );
+
+    test('authenticates alternate JSON escapes and layout', () {
+      final alternative = source
+          .replaceFirst('"metadata":{', r'"\u006detadata" : {')
+          .replaceFirst('1.0-汉e\u0301/', r'1.0-\u6c49e\u0301\/')
+          .replaceFirst('LbECgFD/', r'LbECgFD\/')
+          .replaceFirst(
+            'fixture-content-key',
+            r'fixture-content-key\ud83d\ude00',
+          );
+      final parsed = EncryptedPatchArtifact.fromBytes(
+        utf8.encode(' \r\n$alternative\t'),
+      );
+      expect(parsed.keyId, 'fixture-content-key\u{1f600}');
+      expect(utf8.decode(parsed.decrypt(fixtureKey).payload), plaintext);
+    });
+
+    test('dump-blobs rejects mixed formats before writing output', () async {
+      final directory = Directory.systemTemp.createTempSync('aot_formats_');
+      addTearDown(() => directory.deleteSync(recursive: true));
+      final input = File('${directory.path}/input.json');
+      final output = File('${directory.path}/output.bin');
+      const sentinel = 'existing contents';
+      output.writeAsStringSync(sentinel);
+      final encoded = base64Encode(utf8.encode(plaintext));
+      final mixed =
+          '${source.substring(0, source.length - 1)},"payload_base64":"$encoded"';
+      const plainFormat = '"$artifactFormat"';
+      for (final (artifact, error) in [
+        (
+          '$mixed,"format":$plainFormat}',
+          'Malformed patch artifact JSON envelope',
+        ),
+        (
+          '$mixed,${r'"\u0066ormat"'}:$plainFormat}',
+          'Malformed patch artifact JSON envelope',
+        ),
+        (
+          '${mixed.replaceFirst('"$encryptedArtifactFormat"', plainFormat)}}',
+          'Unexpected field for patch artifact format',
+        ),
+      ]) {
+        input.writeAsStringSync(artifact);
+        final failure = await _runToolExpectFailure([
+          'dump-blobs',
+          '--input=${input.path}',
+          '--output=${output.path}',
+          '--now=2029-01-01T00:00:00Z',
+        ]);
+        expect(failure.stderr, contains(error));
+        expect(output.readAsStringSync(), sentinel);
+      }
+    });
+
+    test('rejects ambiguous or malformed wire strings before decrypting', () {
+      final variants = [
+        source.replaceFirst('"app_id":', r'"\u0061pp_id":"x","app_id":'),
+        source.replaceFirst('"metadata":{', '"metadata":{"format":"x",'),
+        source.replaceFirst('"metadata":{', '"metadata":{"unknown":"x",'),
+        source.replaceFirst('"key_id":', r'"\u006bey_id":"x","key_id":'),
+        source.replaceFirst('"format":', r'"\u0066ormat":"x","format":'),
+        source.replaceFirst(
+          '"reconstructed_size":46',
+          '"reconstructed_size":046',
+        ),
+        source.replaceFirst(
+          '"reconstructed_size":46',
+          '"reconstructed_size":46.0',
+        ),
+        '$source{}',
+        '\ufeff$source',
+        for (final invalid in [
+          r'\ud800',
+          r'\udc00',
+          r'\ud800\u0041',
+          r'\u0000',
+          r'\u007f',
+          r'\n',
+          r'\q',
+          '\u0000',
+        ])
+          source.replaceFirst('fixture-content-key', invalid),
+      ];
+      for (final invalid in variants) {
+        expect(
+          () => EncryptedPatchArtifact.fromBytes(utf8.encode(invalid)),
+          throwsFormatException,
+        );
+      }
+      final prefix = source.indexOf('fixture-content-key');
+      final suffix = prefix + 'fixture-content-key'.length;
+      for (final invalid in [
+        [0xc0, 0x80], // Overlong encoding.
+        [0xed, 0xa0, 0x80], // UTF-8-encoded surrogate.
+        [0xf4, 0x90, 0x80, 0x80], // Above the scalar range.
+        [0xf0, 0x9f], // Truncated sequence.
+      ]) {
+        expect(
+          () => EncryptedPatchArtifact.fromBytes([
+            ...bytes.take(prefix),
+            ...invalid,
+            ...bytes.skip(suffix),
+          ]),
+          throwsFormatException,
+        );
+      }
+    });
+
+    test('compares valid UTC calendar values at microsecond resolution', () {
+      for (final (suffix, micros) in [
+        ('', 0),
+        ('.1', 100000),
+        ('.123456', 123456),
+        ('.1234567', 123456),
+        ('.987654321', 987654),
+      ]) {
+        final timestamp = '2030-01-01T00:10:00${suffix}Z';
+        final parsed = EncryptedPatchArtifact.fromBytes(
+          utf8.encode(source.replaceFirst(expiry, timestamp)),
+        );
+        final deadline = DateTime.utc(
+          2030,
+          1,
+          1,
+          0,
+          10,
+        ).add(Duration(microseconds: micros));
+        expect(parsed.metadata.offlineExpiresAt, timestamp);
+        expect(parsed.metadata.offlineExpiresAtDateTime, deadline);
+        expect(
+          parsed.metadata.isOfflineExpired(
+            now: deadline.subtract(const Duration(microseconds: 1)),
+          ),
+          isFalse,
+        );
+        expect(parsed.metadata.isOfflineExpired(now: deadline), isTrue);
+      }
+      for (final timestamp in [
+        '1970-01-01T00:00:00Z',
+        '2400-02-29T23:59:59.000000001Z',
+        '9999-12-31T23:59:59.999999999Z',
+      ]) {
+        final parsed = EncryptedPatchArtifact.fromBytes(
+          utf8.encode(source.replaceFirst(expiry, timestamp)),
+        );
+        expect(parsed.metadata.offlineExpiresAt, timestamp);
+      }
+      for (final timestamp in [
+        '1969-12-31T23:59:59.999999999Z',
+        '2030-01-01T00:10:00.9876543210Z',
+        '2030-01-01T00:10:00.98765432xZ',
+        '2030-01-01T00:10:00.Z',
+        '2030-01-01T00:10:00+00:00',
+        '2030-01-01t00:10:00z',
+        '2100-02-29T00:00:00Z',
+        '9999-12-31T23:59:60Z',
+        '10000-01-01T00:00:00Z',
+      ]) {
+        expect(
+          () => EncryptedPatchArtifact.fromBytes(
+            utf8.encode(source.replaceFirst(expiry, timestamp)),
+          ),
+          throwsFormatException,
+          reason: timestamp,
+        );
+      }
+    });
+
+    test('rejects an altered AAD or tag', () {
+      for (final changed in [
+        source.replaceFirst(expiry, '2030-01-01T00:10:00.987654320Z'),
+        source.replaceFirst(
+          '4v5CwiT1YA81XR5h7HgxNA==',
+          'Av5CwiT1YA81XR5h7HgxNA==',
+        ),
+      ]) {
+        final parsed = EncryptedPatchArtifact.fromBytes(utf8.encode(changed));
+        expect(() => parsed.decrypt(fixtureKey), throwsFormatException);
+      }
+    });
+  });
+
   test('artifact json round trips', () {
     final base = utf8.encode('free');
     final patch = utf8.encode('pro');

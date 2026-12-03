@@ -77,7 +77,7 @@ const reservedSecurityYamlKeys = {
 const buildManifestSigningKeyEnvironmentVariable =
     'SHOREBIRD_BUILD_MANIFEST_SIGNING_KEY';
 
-/// An external signer executable (KMS/HSM adapter) used instead of
+/// An external signer argv or executable path (KMS/HSM adapter) used instead of
 /// [buildManifestSigningKeyEnvironmentVariable] (contract v2 §10).
 const buildManifestSignerEnvironmentVariable =
     'SHOREBIRD_BUILD_MANIFEST_SIGNER';

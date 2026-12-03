@@ -38,6 +38,18 @@ class AarReleaser extends Releaser {
   );
 
   @override
+  File get nativeSelectionPackage => File(
+    ShorebirdAndroidArtifacts.aarArtifactPath(
+      packageName: shorebirdEnv.androidPackageName!,
+      buildNumber: buildNumber,
+    ),
+  );
+
+  @override
+  List<String> get nativeSelectionArches =>
+      architectures.map((arch) => arch.arch).toList()..sort();
+
+  @override
   ReleaseType get releaseType => ReleaseType.aar;
 
   @override

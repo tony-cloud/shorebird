@@ -71,6 +71,46 @@ void main() {
       );
     });
 
+    for (final (basePath, apiPath) in [
+      ('', '/api/v1'),
+      ('/', '/api/v1'),
+      ('/team/~stable', '/team/~stable/api/v1'),
+      ('/team/~stable/', '/team/~stable/api/v1'),
+    ]) {
+      test(
+        'uses the exact API path for a hosted base of "$basePath"',
+        () async {
+          const origin = 'https://api.example.com:8443';
+          final client = CodePushClient(
+            hostedUri: Uri.parse('$origin$basePath'),
+            httpClient: httpClient,
+          );
+          when(() => httpClient.send(any())).thenAnswer(
+            (_) async => http.StreamedResponse(const Stream.empty(), 404),
+          );
+          expect(await client.getCurrentUser(), isNull);
+          final request =
+              verify(() => httpClient.send(captureAny())).captured.single
+                  as http.BaseRequest;
+          expect(request.url, Uri.parse('$origin$apiPath/users/me'));
+        },
+      );
+    }
+
+    for (final suffix in ['?capability=secret', '#private-value']) {
+      test('rejects query and fragment suffixes in the hosted base', () async {
+        final client = CodePushClient(
+          hostedUri: Uri.parse('https://api.example.com/team/$suffix'),
+          httpClient: httpClient,
+        );
+        await expectLater(
+          client.getCurrentUser(),
+          throwsA(isA<CodePushException>()),
+        );
+        verifyNever(() => httpClient.send(any()));
+      });
+    }
+
     group('send', () {
       test('sends the request with the standard and custom headers', () async {
         final request = http.Request('POST', v1('apps'))..body = '{}';
@@ -260,18 +300,19 @@ void main() {
         );
       });
 
-      group('when the error body is not JSON', () {
-        test('surfaces the status code and the body as details', () {
+      for (final body in [
+        '<html>profile-secret-sentinel</html>',
+        '{"message":"profile-secret-sentinel"}',
+        ' ',
+      ]) {
+        test('redacts the user API error body ${body.length}', () async {
           when(() => httpClient.send(any())).thenAnswer(
             (_) async => http.StreamedResponse(
-              Stream.value(
-                utf8.encode('<html><body>\n  502 Bad Gateway\n</body></html>'),
-              ),
+              Stream.value(utf8.encode(body)),
               HttpStatus.badGateway,
             ),
           );
-
-          expect(
+          await expectLater(
             codePushClient.getCurrentUser(),
             throwsA(
               isA<CodePushException>()
@@ -282,61 +323,18 @@ void main() {
                       HttpStatus.badGateway,
                     ),
                   )
+                  .having((e) => e.details, 'details', isNull)
+                  .having((e) => e.statusCode, 'status', HttpStatus.badGateway)
+                  .having((e) => e.response, 'response', isNull)
                   .having(
-                    (e) => e.details,
-                    'details',
-                    '<html><body> 502 Bad Gateway </body></html>',
-                  )
-                  .having(
-                    (e) => e.statusCode,
-                    'statusCode',
-                    HttpStatus.badGateway,
-                  )
-                  .having((e) => e.response, 'response', isNull),
+                    (e) => e.toString(),
+                    'formatted',
+                    isNot(contains('profile-secret-sentinel')),
+                  ),
             ),
           );
         });
-
-        test('truncates a long body', () {
-          when(() => httpClient.send(any())).thenAnswer(
-            (_) async => http.StreamedResponse(
-              Stream.value(utf8.encode('x' * 500)),
-              HttpStatus.badGateway,
-            ),
-          );
-
-          expect(
-            codePushClient.getCurrentUser(),
-            throwsA(
-              isA<CodePushException>().having(
-                (e) => e.details,
-                'details',
-                '${'x' * 200}...',
-              ),
-            ),
-          );
-        });
-
-        test('omits details when the body is empty', () {
-          when(() => httpClient.send(any())).thenAnswer(
-            (_) async => http.StreamedResponse(
-              Stream.value(utf8.encode('   \n  ')),
-              HttpStatus.badGateway,
-            ),
-          );
-
-          expect(
-            codePushClient.getCurrentUser(),
-            throwsA(
-              isA<CodePushException>().having(
-                (e) => e.details,
-                'details',
-                isNull,
-              ),
-            ),
-          );
-        });
-      });
+      }
 
       test('returns a deserialize user if the request succeeds', () async {
         when(() => httpClient.send(any())).thenAnswer(
@@ -507,7 +505,7 @@ void main() {
         );
       });
 
-      test('throws an exception if the http request fails', () async {
+      test('keeps the artifact registration failure body private', () async {
         when(() => httpClient.send(any())).thenAnswer((_) async {
           return http.StreamedResponse(
             Stream.value(utf8.encode(json.encode(errorResponse.toJson()))),
@@ -532,7 +530,9 @@ void main() {
             isA<CodePushException>().having(
               (e) => e.message,
               'message',
-              errorResponse.message,
+              CodePushClient.unknownErrorMessageFor(
+                HttpStatus.failedDependency,
+              ),
             ),
           ),
         );
@@ -1179,7 +1179,7 @@ void main() {
         },
       );
 
-      test('throws an exception if the http request fails', () async {
+      test('keeps the artifact registration failure body private', () async {
         when(() => httpClient.send(any())).thenAnswer((_) async {
           return http.StreamedResponse(
             Stream.value(utf8.encode(json.encode(errorResponse.toJson()))),
@@ -1206,7 +1206,9 @@ void main() {
             isA<CodePushException>().having(
               (e) => e.message,
               'message',
-              errorResponse.message,
+              CodePushClient.unknownErrorMessageFor(
+                HttpStatus.failedDependency,
+              ),
             ),
           ),
         );

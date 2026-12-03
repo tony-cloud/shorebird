@@ -26,6 +26,7 @@ mixin AndroidPatcherMixin on Patcher {
     required String appId,
     required Release release,
   }) async {
+    if (selectionProtocol == 3) return;
     _releaseArtifacts = (
       releaseId: release.id,
       artifacts: await _fetchReleaseArtifacts(
@@ -55,7 +56,11 @@ mixin AndroidPatcherMixin on Patcher {
   /// patch builds beyond the release's are never diffed, so building them
   /// only costs time.
   Iterable<Arch>? get releaseTargetPlatforms {
-    final archs = _releaseArtifacts?.artifacts.keys;
+    final archs = selectionProtocol == 3
+        ? AndroidArch.availableAndroidArchs.where(
+            (arch) => nativeBaselinePaths.containsKey(arch.arch),
+          )
+        : _releaseArtifacts?.artifacts.keys;
     if (archs == null || archs.isEmpty) return null;
     final userTargetPlatform = argResults.forwardedArgs.any(
       (arg) =>
@@ -79,6 +84,12 @@ mixin AndroidPatcherMixin on Patcher {
     required int releaseId,
     required Duration downloadMessageTimeout,
   }) async {
+    if (selectionProtocol == 3) {
+      return {
+        for (final arch in AndroidArch.availableAndroidArchs)
+          if (nativeBaselinePaths[arch.arch] case final path?) arch: path,
+      };
+    }
     final releaseArtifacts = switch (_releaseArtifacts) {
       (releaseId: final id, :final artifacts) when id == releaseId => artifacts,
       _ => await _fetchReleaseArtifacts(appId: appId, releaseId: releaseId),
@@ -109,11 +120,12 @@ Please refer to ${link(uri: Uri.parse(troubleshootingUrl))} for potential workar
               releaseArtifact.value,
               message: 'Downloading release artifact ${i + 1}/$numArtifacts',
             );
-        if (selectionProtocol == 2) {
+        if (selectionProtocol >= 2) {
           final artifact = releaseArtifact.value;
           final scope = nativeSelectionScopes[releaseArtifact.key.arch];
           if (scope == null ||
-              artifact.signing != nativeReleaseSigning ||
+              (selectionProtocol == 2 &&
+                  artifact.signing != nativeReleaseSigning) ||
               releaseArtifactFile.lengthSync() != artifact.size ||
               sha256
                       .convert(releaseArtifactFile.readAsBytesSync())
@@ -132,7 +144,7 @@ Please refer to ${link(uri: Uri.parse(troubleshootingUrl))} for potential workar
       }
     }
 
-    if (selectionProtocol == 2 &&
+    if (selectionProtocol >= 2 &&
         (releaseArtifactPaths.length != nativeSelectionScopes.length ||
             !releaseArtifactPaths.keys
                 .map((a) => a.arch)
@@ -176,7 +188,7 @@ Please refer to ${link(uri: Uri.parse(troubleshootingUrl))} for potential workar
           'Skipping ${arch.arch}: no libapp.so at $patchArtifactPath. '
           'This is expected if the project excludes this ABI from packaging.',
         );
-        if (selectionProtocol == 2) {
+        if (selectionProtocol >= 2) {
           throw const FormatException(
             'Missing required native patch architecture',
           );

@@ -42,7 +42,7 @@ class LoginCommand extends ShorebirdCommand {
       final bool hasValidCredentials;
       try {
         hasValidCredentials = await auth.hasValidCredentials();
-      } on Exception catch (error) {
+      } on Exception {
         // No answer, or one that is not an OAuth error response, says
         // nothing about the stored credentials. Discarding them here would
         // log a user out for running this off wifi.
@@ -50,9 +50,7 @@ class LoginCommand extends ShorebirdCommand {
           'Could not check your credentials with the Shorebird '
           'auth service.',
         );
-        logger
-          ..err('$error')
-          ..info('Check your network connection and try again.');
+        logger.info('Check your network connection and try again.');
         return ExitCode.tempFail.code;
       }
       if (hasValidCredentials) {
@@ -115,8 +113,11 @@ class LoginCommand extends ShorebirdCommand {
           """If you have not yet created an account, you can do so at "${link(uri: consoleUri)}". If you believe this is an error, please reach out to us via Discord, we're happy to help!""",
         );
       return ExitCode.software.code;
-    } on Exception catch (error) {
-      logger.err(error.toString());
+    } on ShorebirdAuthException catch (error) {
+      logger.err(error.message);
+      return ExitCode.software.code;
+    } on Exception {
+      logger.err('Authentication failed. Run `shorebird login` to try again.');
       return ExitCode.software.code;
     }
 
@@ -134,6 +135,14 @@ class LoginCommand extends ShorebirdCommand {
   /// did not open (or an agent relaying the URL) can still follow it.
   void prompt(String url) {
     final openBrowser = browser.canOpen;
+    final uri = Uri.parse(url);
+    if (uri.queryParameters.containsKey('code_challenge')) {
+      logger.info(
+        'Opening your browser. If it does not open, run `shorebird login --device`.',
+      );
+      unawaited(browser.open(uri));
+      return;
+    }
     final instruction = openBrowser
         ? 'Opening your browser to log in. If it does not open, visit this URL:'
         : 'In a browser, visit this URL to log in:';
@@ -145,7 +154,7 @@ $instruction
 ${styleBold.wrap(styleUnderlined.wrap(lightCyan.wrap(url)))}
 
 Waiting for your authorization...''');
-    if (openBrowser) unawaited(browser.open(Uri.parse(url)));
+    if (openBrowser) unawaited(browser.open(uri));
   }
 
   /// Prompt the user to approve [authorization] in a browser on any device.
@@ -156,14 +165,20 @@ Waiting for your authorization...''');
   /// read off this terminal.
   void devicePrompt(DeviceAuthorization authorization) {
     final minutes = authorization.expiresIn.inMinutes;
-    final url = '${authorization.verificationUri}';
+    final verification = authorization.verificationUri;
+    final url = Uri(
+      scheme: verification.scheme,
+      host: verification.host,
+      port: verification.hasPort ? verification.port : null,
+      path: verification.path,
+    );
     logger.info(
       '''
 The Shorebird CLI needs your authorization to manage apps, releases, and patches on your behalf.
 
 In a browser on any device, visit:
 
-  ${styleBold.wrap(styleUnderlined.wrap(lightCyan.wrap(url)))}
+  ${styleBold.wrap(styleUnderlined.wrap(lightCyan.wrap(url.toString())))}
 
 and enter this code:
 

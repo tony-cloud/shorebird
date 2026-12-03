@@ -162,6 +162,45 @@ void main() {
       expect(command.description, startsWith('Sets the track of a patch.'));
     });
 
+    test('refuses protocol 3 before using legacy channels', () async {
+      when(
+        () => codePushClientWrapper.getRelease(
+          appId: appId,
+          releaseVersion: releaseVersion,
+        ),
+      ).thenAnswer(
+        (_) async => Release.fromJson({
+          ...release.toJson(),
+          'selection_protocol': 3,
+        }),
+      );
+      when(() => argResults['track']).thenReturn(patch.channel);
+
+      expect(await runWithOverrides(command.run), ExitCode.usage.code);
+      verify(
+        () => logger.err('Protocol 3 releases use scoped variant mappings.'),
+      ).called(1);
+      verifyNever(
+        () => codePushClientWrapper.maybeGetChannel(
+          appId: any(named: 'appId'),
+          name: any(named: 'name'),
+        ),
+      );
+      verifyNever(
+        () => codePushClientWrapper.createChannel(
+          appId: any(named: 'appId'),
+          name: any(named: 'name'),
+        ),
+      );
+      verifyNever(
+        () => codePushClientWrapper.promotePatch(
+          appId: any(named: 'appId'),
+          patchId: any(named: 'patchId'),
+          channel: any(named: 'channel'),
+        ),
+      );
+    });
+
     group('flags', () {
       test('takes --release-version and --patch-number', () {
         final parsed = SetTrackCommand().argParser.parse([

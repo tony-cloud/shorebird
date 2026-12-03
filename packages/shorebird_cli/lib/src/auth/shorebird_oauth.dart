@@ -174,8 +174,8 @@ Future<oauth2.Credentials> obtainCredentialsViaLegacyLoopbackLogin({
       final code = request.uri.queryParameters['code'];
       final error = request.uri.queryParameters['error'];
       if (error != null || code == null || code.isEmpty) {
-        throw ShorebirdAuthException(
-          'Authentication failed: ${error ?? 'no auth code received'}.',
+        throw const ShorebirdAuthException(
+          'Authentication failed. Start a new login and try again.',
         );
       }
       final requestedAt = clock.now();
@@ -185,7 +185,7 @@ Future<oauth2.Credentials> obtainCredentialsViaLegacyLoopbackLogin({
       );
       if (response.statusCode != HttpStatus.ok) {
         throw ShorebirdAuthException(
-          'Token exchange failed (${response.statusCode}): ${response.body}',
+          'Token exchange failed (${response.statusCode}).',
         );
       }
       final credentials = _parseTokenResponse(
@@ -332,10 +332,10 @@ Future<oauth2.Credentials> obtainCredentialsViaDeviceLogin({
           'client_id': shorebirdCliClientId,
         },
       );
-    } on Exception catch (e) {
-      throw ShorebirdAuthException(
+    } on Exception {
+      throw const ShorebirdAuthException(
         'Could not reach the Shorebird auth service while waiting for '
-        'approval ($e). Check your network connection and run '
+        'approval. Check your network connection and run '
         '`shorebird login` again.',
       );
     }
@@ -369,7 +369,7 @@ Future<oauth2.Credentials> obtainCredentialsViaDeviceLogin({
         );
       default:
         throw ShorebirdAuthException(
-          'Login failed (${response.statusCode}): ${response.body}',
+          'Login failed (${response.statusCode}).',
         );
     }
   }
@@ -398,9 +398,9 @@ Future<DeviceAuthorization> _startDeviceAuthorization({
       _endpoint(authBaseUrl, 'device_authorization'),
       body: {'client_id': shorebirdCliClientId, 'scope': shorebirdCliScope},
     );
-  } on Exception catch (e) {
-    throw ShorebirdAuthException(
-      'Could not reach the Shorebird auth service ($e). Check your network '
+  } on Exception {
+    throw const ShorebirdAuthException(
+      'Could not reach the Shorebird auth service. Check your network '
       'connection and try again.',
     );
   }
@@ -429,7 +429,7 @@ String? _oauthError(String body) {
       if (value is String) return value;
     }
   } on FormatException {
-    // Not JSON; the caller reports the body as is.
+    // Non-JSON responses have no OAuth error code.
   }
   return null;
 }
@@ -571,12 +571,12 @@ Future<void> revokeShorebirdRefreshToken(
   _throwUnlessOk(response, 'Token revocation failed');
 }
 
-/// Throws a [ShorebirdAuthException] carrying the status and body of
-/// [response], prefixed with [failure], unless the auth service answered 200.
+/// Throws a [ShorebirdAuthException] with the HTTP status when the auth
+/// service refuses the operation.
 void _throwUnlessOk(http.Response response, String failure) {
   if (response.statusCode != HttpStatus.ok) {
     throw ShorebirdAuthException(
-      '$failure (${response.statusCode}): ${response.body}',
+      '$failure (${response.statusCode}).',
     );
   }
 }

@@ -3,10 +3,8 @@ import 'package:shorebird_cli/src/commands/patches/patch_rollback_state_command.
 
 /// {@template rollforward_command}
 /// Rolls forward (reactivates) a previously rolled-back patch on a release.
-/// The server flips `is_rolled_back` from `true` to `false` on the same
-/// patch row, so the same patch artifact (same hash, same number) becomes
-/// active again. Devices on this release will pick the patch back up on
-/// their next launch's auto-update cycle.
+/// The same patch number and artifact become eligible again. Protocol 3
+/// requires an explicit reassignment for grants retired by rollback.
 ///
 /// Sample usage:
 /// ```sh
@@ -37,7 +35,7 @@ class RollforwardCommand extends PatchRollbackStateCommand {
   String get requireChangeHelp =>
       'Exit with a non-zero status if the patch is already active. '
       'Without this flag, an already active patch is reported and '
-      'exits successfully.';
+      'exits successfully. This flag applies only to protocol 1 and 2.';
 
   @override
   String alreadyInStateMessage(int patchNumber) =>

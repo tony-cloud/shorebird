@@ -115,6 +115,7 @@ class IosFrameworkReleaser extends Releaser with AppleReleaserMixin {
       releaseId: release.id,
       appFrameworkPath: p.join(releaseDirectory.path, 'App.xcframework'),
       signing: signing,
+      preservePackage: release.selectionProtocol == 3,
     );
   }
 

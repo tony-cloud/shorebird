@@ -98,9 +98,7 @@ void _verify(Map<String, String> options) {
   final input = File(_required(options, 'input'));
   final inputBytes = input.readAsBytesSync();
   _verifyArtifactHash(inputBytes, options['artifact-sha256']);
-  final encrypted = EncryptedPatchArtifact.fromJson(
-    (jsonDecode(utf8.decode(inputBytes)) as Map).cast<String, Object?>(),
-  );
+  final encrypted = EncryptedPatchArtifact.fromBytes(inputBytes);
   verifyMetadata(
     encrypted.metadata,
     baseFlavorId: options['base-flavor-id'],
@@ -149,8 +147,7 @@ void _dumpBlobs(Map<String, String> options) {
   final bytes = input.readAsBytesSync();
   Map<String, Object?> report;
   try {
-    final json = (jsonDecode(utf8.decode(bytes)) as Map)
-        .cast<String, Object?>();
+    final json = readPatchArtifactJson(bytes);
     final format = json['format'];
     if (format == artifactFormat) {
       final artifact = PatchArtifact.fromJson(json);

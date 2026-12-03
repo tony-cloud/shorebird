@@ -7,6 +7,7 @@ import 'package:open_aot_patch_tools/open_aot_patch_tools.dart';
 import 'package:path/path.dart' as p;
 import 'package:shorebird_cli/src/artifact_builder/artifact_builder.dart';
 import 'package:shorebird_cli/src/artifact_builder/ios_bytecode_builder.dart';
+import 'package:shorebird_cli/src/archive_analysis/native_selection_archive.dart';
 import 'package:shorebird_code_push_protocol/shorebird_code_push_protocol.dart';
 import 'package:yaml/yaml.dart';
 
@@ -15,19 +16,21 @@ import 'package:yaml/yaml.dart';
 class ReleaseSelectionArchive {
   /// Verifies every device Flutter-assets directory in the release archive.
   static ReleaseSelectionScope verifyPackage(
-    File file, {
+    FileSystemEntity file, {
     required String appId,
     required String version,
     required String platform,
-    required String expectedPublicKey,
+    String? expectedPublicKey,
     String arch = 'aarch64',
+    int protocol = 2,
+    void Function(List<int>)? onCompiledYaml,
   }) {
     if (!const {'ios', 'macos'}.contains(platform) ||
         (platform == 'ios' && arch != 'aarch64') ||
         (platform == 'macos' && !const {'aarch64', 'x86_64'}.contains(arch))) {
       throw const FormatException('Unsupported Apple selection architecture');
     }
-    final archive = ZipDecoder().decodeBytes(file.readAsBytesSync());
+    final archive = NativeSelectionArchive.read(file);
     final policies = archive.files
         .where(
           (f) =>
@@ -68,8 +71,8 @@ class ReleaseSelectionArchive {
           'Apple interpreter requires exactly one architecture scope',
         );
       }
-      final yaml =
-          loadYaml(utf8.decode(policy.content as List<int>)) as YamlMap;
+      final yamlBytes = policy.content as List<int>;
+      final yaml = loadYaml(utf8.decode(yamlBytes)) as YamlMap;
       final scope = ReleaseSelectionScope.decode(
         utf8.decode(
           member('shorebird_release_scope_${platform}_$arch.json'),
@@ -92,7 +95,7 @@ class ReleaseSelectionArchive {
           scope.runtimeProfile != profile ||
           (platform == 'macos' && profile != 'interpreter-full') ||
           sha256.convert(baseline).toString() != scope.baseArtifactHash ||
-          yaml['selection_protocol'] != 2 ||
+          yaml['selection_protocol'] != protocol ||
           yaml['app_id'] != appId ||
           yaml['aot_patch_runtime_mode'] != 'dart-bytecode-interpreter' ||
           yaml['aot_patch_base_snapshot_hash'] != scope.baseArtifactHash ||
@@ -101,10 +104,11 @@ class ReleaseSelectionArchive {
           yaml['aot_patch_host_abi'] != scope.hostAbiHash ||
           yaml['patch_verification'] != 'strict' ||
           yaml['patch_response_verification'] != 'required' ||
-          yaml['patch_public_key'] != expectedPublicKey ||
+          (protocol == 2 && yaml['patch_public_key'] != expectedPublicKey) ||
           yaml['aot_patch_app_build_id'] != scope.releaseVersion ||
-          yaml['patch_public_key'] is! String ||
-          (yaml['patch_public_key'] as String).isEmpty ||
+          (protocol == 2 &&
+              (yaml['patch_public_key'] is! String ||
+                  (yaml['patch_public_key'] as String).isEmpty)) ||
           yaml['aot_patch_key_hex'] != null ||
           (result != null &&
               jsonEncode(result.toJson()) != jsonEncode(scope.toJson()))) {
@@ -124,6 +128,7 @@ class ReleaseSelectionArchive {
           );
         }
       }
+      onCompiledYaml?.call(yamlBytes);
       result = scope;
     }
     return result!;
@@ -132,8 +137,9 @@ class ReleaseSelectionArchive {
   /// Confirms the separately uploaded original supplement matches the package.
   static Map<String, Object?> verifySupplement(
     File file,
-    ReleaseSelectionScope scope,
-  ) {
+    ReleaseSelectionScope scope, {
+    int protocol = 2,
+  }) {
     final archive = ZipDecoder().decodeBytes(file.readAsBytesSync());
     List<int> member(String name) {
       final matches = archive.files
@@ -155,7 +161,7 @@ class ReleaseSelectionArchive {
         manifest['base_snapshot_hash'] != scope.baseArtifactHash ||
         manifest['app_id'] != scope.appId ||
         manifest['app_build_id'] != scope.releaseVersion ||
-        manifest['selection_protocol'] != 2 ||
+        manifest['selection_protocol'] != protocol ||
         manifest['host_abi'] != scope.hostAbiHash ||
         (scope.platform == 'macos' &&
             (manifest['target_os'] != 'macos' ||

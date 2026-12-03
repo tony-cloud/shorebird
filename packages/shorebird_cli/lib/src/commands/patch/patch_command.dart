@@ -34,15 +34,21 @@ import 'package:shorebird_cli/src/platform/platform.dart';
 import 'package:shorebird_cli/src/release_chooser.dart';
 import 'package:shorebird_cli/src/release_type.dart';
 import 'package:shorebird_cli/src/security_profile.dart';
+import 'package:shorebird_cli/src/selection_v3/patch_publication.dart';
+import 'package:shorebird_cli/src/selection_v3/publication_journal.dart';
+import 'package:shorebird_cli/src/selection_v3/producer.dart';
+import 'package:shorebird_cli/src/selection_v3/update_service_trust.dart';
 import 'package:shorebird_cli/src/shorebird_command.dart';
 import 'package:shorebird_cli/src/shorebird_documentation.dart';
 import 'package:shorebird_cli/src/shorebird_env.dart';
 import 'package:shorebird_cli/src/shorebird_flutter.dart';
+import 'package:shorebird_cli/src/shorebird_process.dart';
 import 'package:shorebird_cli/src/shorebird_validator.dart';
 import 'package:shorebird_cli/src/split_debug_info.dart';
 import 'package:shorebird_cli/src/third_party/flutter_tools/lib/flutter_tools.dart';
 import 'package:shorebird_cli/src/version.dart';
 import 'package:shorebird_code_push_client/shorebird_code_push_client.dart';
+import 'package:shorebird_code_push_protocol/selection_v3.dart';
 
 /// Signature for a function that returns a [Patcher] for a given [ReleaseType].
 typedef ResolvePatcher = Patcher Function(ReleaseType releaseType);
@@ -88,6 +94,17 @@ class PatchCommand extends ShorebirdCommand {
       ..addOption(
         'flavor',
         help: 'The product flavor to use when building the app.',
+      )
+      ..addMultiOption(
+        'mapping-revision',
+        splitCommas: false,
+        help:
+            'Current mapping revision as ARCH=REVISION. Defaults to 0 for '
+            'each architecture. A bare revision is accepted for one target.',
+      )
+      ..addOption(
+        'publication-work-dir',
+        help: 'Private recovery directory for a protocol-3 publication.',
       )
       ..addOption(
         'variant',
@@ -354,54 +371,34 @@ NOTE: this is ${styleBold.wrap('not')} recommended. Asset changes cannot be incl
   @visibleForTesting
   Future<PublishedPatch> createPatch(Patcher patcher) async {
     assertHttpsPublicationEndpoints();
+    assertV3SourceUpdateServiceTrust(
+      loadToolchain: loadToolchainSecurityOrExit,
+    );
     await _assertCanPatch(patcher);
 
-    await cache.updateAll();
-
+    final sourceProtocol = shorebirdEnv.getShorebirdYaml()?.selectionProtocol;
+    if (!_hardenedToolchain && sourceProtocol != 3) await cache.updateAll();
     final app = await codePushClientWrapper.getApp(appId: appId);
-
     final resolved = await _resolveRelease(patcher);
     final release = resolved.release;
-
     assertReleaseContainsPlatform(release: release, patcher: patcher);
     assertReleaseIsActive(release: release, patcher: patcher);
-
-    try {
-      await shorebirdFlutter.installRevision(revision: release.flutterRevision);
-    } on Exception catch (error, stackTrace) {
-      logger
-        ..err(
-          'Unable to install Flutter ${release.flutterRevision}.\n$error',
-        )
-        ..detail('$stackTrace');
-      throw ProcessExit(ExitCode.software.code);
+    if (release.selectionProtocol == 3 && !_hardenedToolchain ||
+        _hardenedToolchain && release.selectionProtocol != 3) {
+      usageException(
+        'The release and installed toolchain must both support hardened protocol 3.',
+      );
     }
 
-    final releaseFlutterShorebirdEnv = shorebirdEnv.copyWith(
-      flutterRevisionOverride: release.flutterRevision,
-    );
-
-    // Fail before downloading anything if the release's Flutter is too old.
-    await runScoped(
-      () async {
-        await _assertReleaseFlutterVersionSupported(
-          patcher: patcher,
-          release: release,
-        );
-        await _warnIfInstallOnlySkipsSignatureCheck(release: release);
-      },
-      values: {shorebirdEnvRef.overrideWith(() => releaseFlutterShorebirdEnv)},
-    );
-
     patcher.selectionProtocol = release.selectionProtocol;
-    if ((shorebirdEnv.getShorebirdYaml()?.selectionProtocol ?? 1) !=
+    if ((sourceProtocol ?? (_hardenedToolchain ? 3 : 1)) !=
         release.selectionProtocol) {
       usageException(
         'Source selection_protocol differs from the installed release.',
       );
     }
     final variant = results['variant'] as String?;
-    if (release.selectionProtocol == 2) {
+    if (release.selectionProtocol >= 2) {
       final native = NativeSelectionArchive.platforms.contains(
         patcher.releaseType.releasePlatform.name,
       );
@@ -410,6 +407,7 @@ NOTE: this is ${styleBold.wrap('not')} recommended. Asset changes cannot be incl
       if (!native &&
           (!const {
                 ReleaseType.ios,
+                ReleaseType.iosFramework,
                 ReleaseType.macos,
               }.contains(patcher.releaseType) ||
               shorebirdEnv.getShorebirdYaml()?.aotPatchRuntimeMode !=
@@ -425,7 +423,7 @@ NOTE: this is ${styleBold.wrap('not')} recommended. Asset changes cannot be incl
                   runtimeOverride.trim().isNotEmpty &&
                   runtimeOverride.trim() != 'dart-bytecode-interpreter'))) {
         usageException(
-          'Protocol 2 patch publication requires the released '
+          'Patch publication requires the released '
           'Apple interpreter profile.',
         );
       }
@@ -440,7 +438,7 @@ NOTE: this is ${styleBold.wrap('not')} recommended. Asset changes cannot be incl
               r'^[a-z][a-z0-9_-]{0,63}$',
             ).hasMatch(yaml.aotPatchLicenseType!)) {
           usageException(
-            'Native protocol-2 patches require native-aot policy '
+            'Native patches require native-aot policy '
             'and a canonical aot_patch_license_type.',
           );
         }
@@ -458,32 +456,117 @@ NOTE: this is ${styleBold.wrap('not')} recommended. Asset changes cannot be incl
       if (variant == null ||
           !RegExp(r'^[a-z][a-z0-9_-]{0,63}$').hasMatch(variant)) {
         usageException(
-          'Protocol 2 patches require --variant with a canonical variant ID.',
+          'Variant publication requires --variant with a canonical variant ID.',
         );
       }
     } else if (variant != null) {
-      usageException('--variant requires an immutable protocol-2 release.');
+      usageException('--variant requires an immutable selection release.');
     }
-    await patcher.prepareForRelease(appId: appId, release: release);
-    final downloaded = await _downloadReleaseArtifacts(
-      patcher: patcher,
-      release: release,
-    );
-    _configureSigning(
-      patcher: patcher,
-      release: release,
-      releaseArtifact: downloaded.releaseArtifact,
-    );
-
-    // The extracted supplement (including any obfuscation map the build loads)
-    // is needed until the patch is built and published.
+    final directory = release.selectionProtocol == 3
+        ? Directory.systemTemp.createTempSync('shorebird-v3-patch-')
+        : null;
+    Directory? supplementDirectory;
+    V3PublicationJournal? journal;
+    var mappingRevisions = <String, String>{};
     try {
+      final publication = directory == null
+          ? null
+          : await V3PatchPublication.prepare(
+              appId: appId,
+              release: release,
+              patcher: patcher,
+              directory: directory,
+            );
+      if (publication != null) {
+        final preflight = await process.run(
+          'flutter',
+          ['--no-version-check', 'shorebird-verify-artifact', '--trust-only'],
+          environment: artifactBuilder.securityBuildEnvironment,
+          runInShell: false,
+        );
+        requireV3(
+          preflight.exitCode == 0,
+          'trust_unverified',
+          'the local Flutter producer refused build trust',
+        );
+        mappingRevisions = _mappingRevisions(
+          publication.evidence.map((package) => package.scope.arch).toSet(),
+        );
+        if (results['dry-run'] != true) {
+          final requested = results['publication-work-dir'] as String?;
+          final work = requested == null
+              ? Directory.systemTemp.createTempSync('shorebird-publication-')
+              : Directory(requested);
+          journal = publication.openJournal(
+            work,
+            variant: results['variant'] as String,
+            channel: track.channel,
+            mappingRevisions: mappingRevisions,
+          );
+          logger.info(
+            'Patch publication recovery directory: ${work.absolute.path}',
+          );
+          if (journal.read('envelopes') != null) {
+            final patch = await publication.publish(
+              journal,
+              variant: results['variant'] as String,
+              channel: track.channel,
+              mappingRevisions: mappingRevisions,
+            );
+            return PublishedPatch(
+              platform: patcher.releaseType.releasePlatform,
+              release: release,
+              patch: patch,
+              linkPercentage: null,
+            );
+          }
+        }
+        await cache.updateAll();
+      }
+      try {
+        await shorebirdFlutter.installRevision(
+          revision: release.flutterRevision,
+        );
+      } on Exception catch (error, stackTrace) {
+        logger
+          ..err('Unable to install Flutter ${release.flutterRevision}.\n$error')
+          ..detail('$stackTrace');
+        throw ProcessExit(ExitCode.software.code);
+      }
+      final releaseFlutterShorebirdEnv = shorebirdEnv.copyWith(
+        flutterRevisionOverride: release.flutterRevision,
+      );
+      await runScoped(
+        () async {
+          await _assertReleaseFlutterVersionSupported(
+            patcher: patcher,
+            release: release,
+          );
+          await _warnIfInstallOnlySkipsSignatureCheck(release: release);
+        },
+        values: {
+          shorebirdEnvRef.overrideWith(() => releaseFlutterShorebirdEnv),
+        },
+      );
+      await patcher.prepareForRelease(appId: appId, release: release);
+      final downloaded = await _downloadReleaseArtifacts(
+        patcher: patcher,
+        release: release,
+        publication: publication,
+      );
+      supplementDirectory = downloaded.supplementDirectory;
+      if (publication == null) {
+        _configureSigning(
+          patcher: patcher,
+          release: release,
+          releaseArtifact: downloaded.releaseArtifact,
+        );
+      }
       await _configureObfuscation(
         patcher: patcher,
         release: release,
         obfuscationMapFile: downloaded.obfuscationMapFile,
       );
-
       return await runScoped(
         () => _buildAndPublishPatch(
           patcher: patcher,
@@ -493,17 +576,43 @@ NOTE: this is ${styleBold.wrap('not')} recommended. Asset changes cannot be incl
           inferredReleaseVersion: resolved.inferredReleaseVersion,
           releaseArtifact: downloaded.releaseArtifact,
           releaseArchive: downloaded.releaseArchive,
-          supplementDirectory: downloaded.supplementDirectory,
+          supplementDirectory: supplementDirectory,
+          publication: publication,
+          journal: journal,
+          mappingRevisions: mappingRevisions,
         ),
         values: {
           shorebirdEnvRef.overrideWith(() => releaseFlutterShorebirdEnv),
         },
       );
     } finally {
-      if (downloaded.supplementDirectory case final directory?) {
-        directory.deleteTemporarySync();
-      }
+      journal?.close();
+      supplementDirectory?.deleteTemporarySync();
+      directory?.deleteTemporarySync();
     }
+  }
+
+  Map<String, String> _mappingRevisions(Set<String> arches) {
+    final values = results['mapping-revision'] as List<String>;
+    final revisions = <String, String>{};
+    for (final value in values) {
+      final fields = value.split('=');
+      final arch = fields.length == 1 && arches.length == 1
+          ? arches.single
+          : fields.first;
+      final revision = fields.last;
+      if ((fields.length != 2 && !(fields.length == 1 && arches.length == 1)) ||
+          !arches.contains(arch) ||
+          revisions.containsKey(arch) ||
+          !RegExp(r'^(0|[1-9][0-9]{0,18})$').hasMatch(revision) ||
+          BigInt.parse(revision) >= BigInt.parse('9223372036854775807')) {
+        usageException(
+          'Use --mapping-revision=ARCH=REVISION once per requested target.',
+        );
+      }
+      revisions[arch] = revision;
+    }
+    return {for (final arch in arches) arch: revisions[arch] ?? '0'};
   }
 
   /// Checks that [patcher] can build a patch with the given arguments and
@@ -556,12 +665,24 @@ NOTE: this is ${styleBold.wrap('not')} recommended. Asset changes cannot be incl
     final releasePlatform = patcher.releaseType.releasePlatform.name;
     final toolchain = loadToolchainSecurityOrExit();
     if (!toolchain.profile.isHardened) return;
+    final selectedProtocol = shorebirdEnv.getShorebirdYaml()?.selectionProtocol;
+    if (selectedProtocol != null && selectedProtocol != 3) {
+      usageException('Hardened patches require selection_protocol: 3.');
+    }
+
+    if (toolchain.developmentExceptions) {
+      final failure = ValidationFailedException(
+        message: 'Production patches require a production toolchain.',
+        hint: 'Use the hardened producer that built the release.',
+      );
+      logger.err(failure.message);
+      throw PreconditionFailedExit(failure);
+    }
 
     final keyArgs = _customerSigningArgs.where(results.wasParsed);
     if (keyArgs.isNotEmpty) {
       usageException(
-        'This Shorebird toolchain is hardened: hardened releases embed the '
-        'Shorebird-managed key, and Shorebird signs their patches. Remove '
+        'Hardened releases use independently delegated artifact signing. Remove '
         '${keyArgs.map((arg) => '--$arg').join(', ')}.',
       );
     }
@@ -658,6 +779,8 @@ NOTE: this is ${styleBold.wrap('not')} recommended. Asset changes cannot be incl
     artifactBuilder.securityBuildEnvironment = {
       ...toolchain.buildEnvironment,
       ...deploymentEnvironment,
+      securityDevelopmentExceptionsEnvironmentVariable: 'false',
+      v3ProtocolVariable: '3',
     };
     if (bytecodeProfile != null) {
       artifactBuilder.bytecodeProfile = bytecodeProfile;
@@ -709,7 +832,8 @@ NOTE: this is ${styleBold.wrap('not')} recommended. Asset changes cannot be incl
       // building and reading it back out of the artifact, which some release
       // types can't do.
       if (patcher.requiresReleaseVersionArg ||
-          shorebirdEnv.getShorebirdYaml()?.selectionProtocol == 2) {
+          _hardenedToolchain ||
+          (shorebirdEnv.getShorebirdYaml()?.selectionProtocol ?? 1) >= 2) {
         usageException(
           'Missing required argument: --release-version. The release version '
           "can't be determined from a ${patcher.releaseType.cliName} build, "
@@ -763,17 +887,21 @@ Building with Flutter $flutterVersionString to determine the release version...
   _downloadReleaseArtifacts({
     required Patcher patcher,
     required Release release,
+    V3PatchPublication? publication,
   }) async {
     final releasePlatform = patcher.releaseType.releasePlatform;
-    final releaseArtifact = await codePushClientWrapper.getReleaseArtifact(
-      appId: appId,
-      releaseId: release.id,
-      arch: patcher.primaryReleaseArtifactArch,
-      platform: releasePlatform,
-    );
+    final releaseArtifact =
+        publication?.evidence.first.primary ??
+        await codePushClientWrapper.getReleaseArtifact(
+          appId: appId,
+          releaseId: release.id,
+          arch: patcher.primaryReleaseArtifactArch,
+          platform: releasePlatform,
+        );
 
-    final supplementalArtifact =
-        patcher.supplementaryReleaseArtifactArch != null
+    final supplementalArtifact = publication != null
+        ? publication.evidence.first.supplement
+        : patcher.supplementaryReleaseArtifactArch != null
         ? await codePushClientWrapper.maybeGetReleaseArtifact(
             appId: appId,
             releaseId: release.id,
@@ -782,11 +910,15 @@ Building with Flutter $flutterVersionString to determine the release version...
           )
         : null;
 
-    final releaseArchive = await downloadReleaseArtifact(
-      releaseArtifact: releaseArtifact,
-    );
+    final releaseArchive =
+        publication?.primary ??
+        await downloadReleaseArtifact(
+          releaseArtifact: releaseArtifact,
+        );
 
-    final supplementArchive = supplementalArtifact != null
+    final supplementArchive = publication != null
+        ? publication.supplement
+        : supplementalArtifact != null
         ? await downloadReleaseArtifact(releaseArtifact: supplementalArtifact)
         : null;
 
@@ -1127,9 +1259,12 @@ Building with Flutter $flutterVersionString to determine the release version...
     required ReleaseArtifact releaseArtifact,
     required File releaseArchive,
     required Directory? supplementDirectory,
+    V3PatchPublication? publication,
+    V3PublicationJournal? journal,
+    Map<String, String> mappingRevisions = const {},
   }) async {
     var patchArtifactFile = existingPatchArtifact;
-    await cache.updateAll();
+    if (publication == null) await cache.updateAll();
 
     // Set up build tracing before any flutter build / aot_tools /
     // gen_snapshot call runs. Version-gated inside prepareBuildTrace —
@@ -1142,6 +1277,9 @@ Building with Flutter $flutterVersionString to determine the release version...
     patcher
       ..releaseSupplementDirectory = supplementDirectory
       ..preflightReleaseArtifact(releaseArchive);
+    final reservation = journal == null
+        ? null
+        : await publication!.reserve(journal);
 
     // Don't built the patch artifact twice with the same Flutter revision.
     if (lastBuiltFlutterRevision != release.flutterRevision) {
@@ -1151,7 +1289,7 @@ Building with Flutter $flutterVersionString to determine the release version...
 Building patch with Flutter $flutterVersionString
 ''');
       patchArtifactFile = await _tryBuildingArtifact<File>(() async {
-        if (release.selectionProtocol != 2 ||
+        if (release.selectionProtocol < 2 ||
             !NativeSelectionArchive.platforms.contains(
               patcher.releaseType.releasePlatform.name,
             )) {
@@ -1182,9 +1320,13 @@ Building patch with Flutter $flutterVersionString
             version: release.version,
             platform: manifest.platform,
             arches: manifest.arches,
-            expectedPublicKey: codeSigner.base64PublicKeyFromPem(
-              patcher.releaseManagedPublicKeyPem!,
-            ),
+            expectedPublicKey: release.selectionProtocol == 2
+                ? codeSigner.base64PublicKeyFromPem(
+                    patcher.releaseManagedPublicKeyPem!,
+                  )
+                : null,
+            protocol: release.selectionProtocol,
+            component: patcher.primaryReleaseArtifactArch == 'aar',
             expectedNativePatchMaxBytes: shorebirdEnv
                 .getShorebirdYaml()
                 ?.nativePatchMaxBytes,
@@ -1226,6 +1368,28 @@ Building patch with Flutter $flutterVersionString
     // this summary, so we finalize immediately before it. No-op when
     // tracing wasn't set up (older Flutter pin).
     artifactBuilder.writeBuildTraceSummary();
+
+    if (publication != null) {
+      final variant = results['variant'] as String;
+      await publication.saveArtifacts(
+        journal!,
+        reservation!,
+        patchArtifactBundles.values,
+        variant: variant,
+      );
+      final patch = await publication.publish(
+        journal,
+        variant: variant,
+        channel: track.channel,
+        mappingRevisions: mappingRevisions,
+      );
+      return PublishedPatch(
+        platform: patcher.releaseType.releasePlatform,
+        release: release,
+        patch: patch,
+        linkPercentage: patcher.linkPercentage,
+      );
+    }
 
     final metadata = await _createPatchMetadata(
       patcher: patcher,

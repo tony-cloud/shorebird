@@ -27,8 +27,9 @@ class NativeZipValidator {
   void validateEntry(
     InputFileStream input,
     ZipDirectory directory,
-    ZipFileHeader header,
-  ) {
+    ZipFileHeader header, {
+    bool allowSymbolicLinks = false,
+  }) {
     Never invalid() => throw FormatException(
       'Invalid or unsupported $platform ZIP entry',
       header.filename,
@@ -37,7 +38,8 @@ class NativeZipValidator {
     if (header.localHeaderOffset < 0 ||
         header.localHeaderOffset + 30 > directory.centralDirectoryOffset ||
         header.diskNumberStart != 0 ||
-        (header.externalFileAttributes >> 16) & 0xf000 == 0xa000 ||
+        (!allowSymbolicLinks &&
+            (header.externalFileAttributes >> 16) & 0xf000 == 0xa000) ||
         (header.generalPurposeBitFlag & 0x41) != 0 ||
         !{0, 8}.contains(header.compressionMethod)) {
       invalid();

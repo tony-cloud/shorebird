@@ -48,6 +48,23 @@ patch_public_key: pinned-public-key
   test('accepts compiled policy matching the private baseline manifest', () {
     IosBytecodeBuilder.validateCompiledPolicy(releaseWith(policy), manifest);
   });
+  test('protocol 3 validates the supplement without a legacy RSA key', () {
+    final noLegacyKey = policy.replaceFirst(
+      'patch_public_key: pinned-public-key',
+      '',
+    );
+    IosBytecodeBuilder.validateCompiledPolicy(
+      releaseWith('$noLegacyKey\nselection_protocol: 3\n'),
+      manifest,
+    );
+    expect(
+      () => IosBytecodeBuilder.validateCompiledPolicy(
+        releaseWith(noLegacyKey),
+        manifest,
+      ),
+      throwsA(isA<ArtifactBuildException>()),
+    );
+  });
   test('older manifests retain body-only capabilities', () {
     expect(IosBytecodeBuilder.structuralUpdatesForManifest(manifest), isFalse);
     expect(

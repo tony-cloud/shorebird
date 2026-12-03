@@ -1,16 +1,28 @@
+import 'dart:convert';
+import 'dart:io';
+
 import 'package:args/args.dart';
+import 'package:clock/clock.dart';
+import 'package:http/http.dart' as http;
+import 'package:http/testing.dart';
 import 'package:mason_logger/mason_logger.dart';
 import 'package:mocktail/mocktail.dart';
+import 'package:platform/testing.dart';
 import 'package:scoped_deps/scoped_deps.dart';
 import 'package:shorebird_cli/src/code_push_client_wrapper.dart';
 import 'package:shorebird_cli/src/commands/patches/patch_rollback_state_command.dart';
+import 'package:shorebird_cli/src/commands/patches/rollback_command.dart';
+import 'package:shorebird_cli/src/commands/patches/rollforward_command.dart';
 import 'package:shorebird_cli/src/config/config.dart';
 import 'package:shorebird_cli/src/json_output.dart';
 import 'package:shorebird_cli/src/logging/shorebird_logger.dart';
+import 'package:shorebird_cli/src/platform.dart';
+import 'package:shorebird_cli/src/security_profile.dart';
 import 'package:shorebird_cli/src/shorebird_env.dart';
 import 'package:shorebird_cli/src/shorebird_validator.dart';
 import 'package:shorebird_cli/src/third_party/flutter_tools/lib/src/base/process.dart';
 import 'package:shorebird_code_push_client/shorebird_code_push_client.dart';
+import 'package:shorebird_code_push_protocol/selection_v3.dart';
 import 'package:test/test.dart';
 
 import '../../helpers.dart';
@@ -112,6 +124,8 @@ void main() {
     late ShorebirdValidator shorebirdValidator;
     late ShorebirdLogger logger;
     late _TestCommand command;
+    ToolchainSecurity? security;
+    String? trustPath;
 
     R runWithOverrides<R>(R Function() body, {bool jsonMode = false}) {
       return runScoped(
@@ -122,6 +136,14 @@ void main() {
           loggerRef.overrideWith(() => logger),
           shorebirdEnvRef.overrideWith(() => shorebirdEnv),
           shorebirdValidatorRef.overrideWith(() => shorebirdValidator),
+          if (security case final producer?)
+            toolchainSecurityRef.overrideWith(() => producer),
+          if (trustPath case final path?)
+            platformRef.overrideWith(
+              () => TestNativePlatform.from(NativePlatform.current!).copyWith(
+                environment: {releaseTrustEnvironmentVariable: path},
+              ),
+            ),
         },
       );
     }
@@ -144,6 +166,8 @@ void main() {
       logger = MockShorebirdLogger();
       shorebirdEnv = MockShorebirdEnv();
       shorebirdValidator = MockShorebirdValidator();
+      security = null;
+      trustPath = null;
 
       when(() => argResults.wasParsed(any())).thenReturn(false);
       when(() => argResults.rest).thenReturn([]);
@@ -172,6 +196,217 @@ void main() {
       stubPatches([patch]);
 
       command = runWithOverrides(_TestCommand.new)..testArgResults = argResults;
+    });
+
+    group('protocol 3', () {
+      final fixture = selectionV3Object(
+        decodeSelectionV3Json(
+          File(
+            packagePath(
+              'test/src/selection_v3/fixtures/operator-authority.json',
+            ),
+          ).readAsBytesSync(),
+        ),
+      );
+      final identity = selectionV3Object(fixture['release']);
+      final registered = Release.fromJson({
+        ...release.toJson(),
+        'app_id': identity['app_id'],
+        'version': identity['release_version'],
+        'selection_protocol': 3,
+      });
+      late List<http.Request> writes;
+      late Object? delegation;
+      late int failures;
+      late int status;
+      late String? receiptPatchId;
+
+      setUp(() {
+        writes = [];
+        delegation = fixture['delegation'];
+        failures = 0;
+        status = 200;
+        receiptPatchId = null;
+        trustPath =
+            (File('operator-trust.json')
+                  ..writeAsStringSync(encodeSelectionV3Json(fixture['trust'])))
+                .absolute
+                .path;
+        security = ToolchainSecurity(
+          profile: SecurityProfile.hardened,
+          toolchainId: identity['toolchain_id']! as String,
+          developmentExceptions: false,
+          releaseRoot: fixture['pin']! as String,
+        );
+        when(() => shorebirdEnv.getShorebirdYaml()).thenReturn(
+          ShorebirdYaml(appId: registered.appId),
+        );
+        when(() => shorebirdEnv.flutterRevision).thenReturn(
+          registered.flutterRevision,
+        );
+        when(() => shorebirdEnv.artifactOrigins).thenReturn(
+          (mode: ArtifactOriginMode.split, mirrorUrl: null),
+        );
+        when(
+          () => argResults['release-version'],
+        ).thenReturn(registered.version);
+        when(
+          () => codePushClientWrapper.getRelease(
+            appId: registered.appId,
+            releaseVersion: registered.version,
+          ),
+        ).thenAnswer((_) async => registered);
+        when(() => codePushClientWrapper.codePushClient).thenReturn(
+          CodePushClient(
+            hostedUri: Uri.parse('https://updates.example.test'),
+            httpClient: MockClient((request) async {
+              if (request.method == 'GET') {
+                expect(
+                  request.url.path,
+                  '/api/v1/apps/${registered.appId}/releases/${registered.id}'
+                  '/update-authority',
+                );
+                return http.Response(
+                  encodeSelectionV3Json({
+                    'trust': fixture['trust'],
+                    'delegation': delegation,
+                    'targets': [
+                      {
+                        'target_id': fixture['target_id'],
+                        'release_artifact_id': '5',
+                        'supplement_artifact_id': null,
+                      },
+                    ],
+                  }),
+                  200,
+                );
+              }
+              writes.add(request);
+              if (writes.length <= failures) {
+                throw http.ClientException('interrupted after send');
+              }
+              if (status != 200) return http.Response('', status);
+              final input = jsonDecode(request.body) as Map<String, dynamic>;
+              return http.Response(
+                jsonEncode({
+                  'version': 3,
+                  'request_id': input['request_id'],
+                  'generation': input['expected_generation'],
+                  'delegation_sha256': input['expected_delegation_sha256'],
+                  'patch_id': receiptPatchId ?? '${patch.id}',
+                  'action': input['action'],
+                }),
+                200,
+              );
+            }),
+          ),
+        );
+      });
+
+      Future<({int exitCode, Map<String, dynamic> json})> runOperator(
+        PatchRollbackStateCommand Function() create,
+      ) {
+        final operator = runWithOverrides(create)..testArgResults = argResults;
+        return withClock(
+          Clock.fixed(
+            DateTime.fromMillisecondsSinceEpoch(
+              1000 * (fixture['now']! as int),
+              isUtc: true,
+            ),
+          ),
+          () =>
+              captureJson(() => runWithOverrides(operator.run, jsonMode: true)),
+        );
+      }
+
+      for (final (action, create) in [
+        ('rollback', RollbackCommand.new),
+        ('rollforward', RollforwardCommand.new),
+      ]) {
+        test('records verified $action with the authority receipt', () async {
+          final (:exitCode, :json) = await runOperator(create);
+          expect(exitCode, ExitCode.success.code);
+          final request = writes.single;
+          expect(request.method, 'POST');
+          expect(
+            request.url.path,
+            '/api/v1/apps/${registered.appId}/releases/${registered.id}'
+            '/patches/${patch.id}/$action',
+          );
+          final body = jsonDecode(request.body) as Map<String, dynamic>;
+          expect(body['action'], action);
+          expect(body['expected_generation'], '1');
+          expect(
+            body['expected_delegation_sha256'],
+            selectionV3Digest(
+              base64.decode(
+                selectionV3Object(delegation)['payload']! as String,
+              ),
+            ),
+          );
+          final data = json['data'] as Map<String, dynamic>;
+          expect(data, isNot(contains('changed')));
+          expect(data, isNot(contains('patch')));
+          expect(data['receipt'], {
+            'version': 3,
+            'generation': '1',
+            'delegation_sha256': body['expected_delegation_sha256'],
+            'request_id': body['request_id'],
+            'patch_id': '${patch.id}',
+            'action': action,
+          });
+        });
+      }
+
+      test('reuses the exact body on an uncertain transport result', () async {
+        failures = 1;
+        final (:exitCode, json: _) = await runOperator(RollbackCommand.new);
+        expect(exitCode, ExitCode.success.code);
+        expect(writes, hasLength(2));
+        expect(writes.last.body, writes.first.body);
+      });
+
+      test(
+        'refuses to mutate under an authority with an untrusted signer',
+        () async {
+          delegation = fixture['wrong_delegation'];
+          final (:exitCode, :json) = await runOperator(RollbackCommand.new);
+          expect(exitCode, ExitCode.software.code);
+          expect(
+            (json['error'] as Map)['message'],
+            contains('trust_unverified'),
+          );
+          expect(writes, isEmpty);
+        },
+      );
+
+      test('does not report a mismatched receipt as success', () async {
+        receiptPatchId = '19';
+        final (:exitCode, :json) = await runOperator(RollforwardCommand.new);
+        expect(exitCode, ExitCode.software.code);
+        expect(
+          (json['error'] as Map)['message'],
+          contains('authority_conflict'),
+        );
+        expect(writes, hasLength(1));
+      });
+
+      test('does not replay a server conflict', () async {
+        status = 409;
+        final (:exitCode, json: _) = await runOperator(RollbackCommand.new);
+        expect(exitCode, ExitCode.software.code);
+        expect(writes, hasLength(1));
+      });
+
+      test('refuses --require-change before any mutation', () async {
+        when(() => argResults['require-change']).thenReturn(true);
+        final (:exitCode, :json) = await runOperator(RollbackCommand.new);
+        expect(exitCode, ExitCode.usage.code);
+        expect((json['error'] as Map)['message'], contains('--require-change'));
+        verifyNever(() => codePushClientWrapper.codePushClient);
+        expect(writes, isEmpty);
+        expect(command.calls, isEmpty);
+      });
     });
 
     group('options', () {

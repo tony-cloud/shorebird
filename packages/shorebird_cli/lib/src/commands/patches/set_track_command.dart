@@ -65,6 +65,7 @@ class SetTrackCommand extends ShorebirdCommand
   @override
   String get description =>
       'Sets the track of a patch.\n\n'
+      'Protocol 3 releases use the authenticated variant mapping API.\n\n'
       'Example output:\n'
       '  Patch 1 on release 1.0.0+1 is now in channel stable!\n\n'
       '${ShorebirdCommand.jsonHint(_jsonExample)}';
@@ -93,6 +94,15 @@ class SetTrackCommand extends ShorebirdCommand
       releaseVersion: releaseVersion,
     );
     if (fetched.errorCode case final errorCode?) return errorCode;
+
+    if (fetched.release!.selectionProtocol == 3) {
+      return reportError(
+        message: 'Protocol 3 releases use scoped variant mappings.',
+        hint:
+            'Use the authenticated protocol 3 mapping API with a channel, '
+            'variant, platform, architecture, and expected mapping revision.',
+      );
+    }
 
     final (:patch, errorCode: lookupError) = findPatchOrReport(
       patches: fetched.patches,

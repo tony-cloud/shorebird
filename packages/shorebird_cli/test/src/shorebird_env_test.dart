@@ -35,6 +35,9 @@ const configuredDevEnvironment = (
 );
 
 void main() {
+  final certificate = File(
+    'test/src/selection_v3/fixtures/first-party-tls/ca-values/valid-root.txt',
+  ).readAsStringSync();
   useTempWorkingDirectory();
   group(CacheCorruptedException, () {
     test('defaults to advising a full cache wipe', () {
@@ -595,6 +598,26 @@ catalog_sha256 $catalog
     });
 
     group('getShorebirdYaml', () {
+      test('loads the checked-in protocol 3 CA and its update origin', () {
+        final tempDir = Directory.systemTemp.createTempSync();
+        addTearDown(() => tempDir.deleteSync(recursive: true));
+        File(p.join(tempDir.path, 'shorebird.yaml')).writeAsStringSync('''
+app_id: test-app-id
+selection_protocol: 3
+base_url: https://127.0.0.1:8443/team/
+update_service_ca_der: $certificate
+''');
+        IOOverrides.runZoned(
+          () => runWithOverrides(() {
+            final yaml = shorebirdEnv.getShorebirdYaml()!;
+            expect(yaml.selectionProtocol, 3);
+            expect(yaml.updateServiceCaDer, certificate);
+            expect(shorebirdEnv.hostedUri?.origin, 'https://127.0.0.1:8443');
+          }),
+          getCurrentDirectory: () => tempDir,
+        );
+      });
+
       test('rejects keys only the build may write', () {
         final tempDir = Directory.systemTemp.createTempSync();
         File(p.join(tempDir.path, 'shorebird.yaml')).writeAsStringSync('''

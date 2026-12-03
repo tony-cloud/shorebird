@@ -22,6 +22,7 @@ import 'package:shorebird_cli/src/shorebird_documentation.dart';
 import 'package:shorebird_cli/src/shorebird_env.dart';
 import 'package:shorebird_cli/src/third_party/flutter_tools/lib/flutter_tools.dart';
 import 'package:shorebird_code_push_client/shorebird_code_push_client.dart';
+import 'package:shorebird_code_push_protocol/selection_v3.dart';
 import 'package:shorebird_code_push_protocol/shorebird_code_push_protocol.dart';
 
 /// {@template patcher}
@@ -73,6 +74,12 @@ More info: ${troubleshootingUrl.toLink()}.
 
   /// Exact original packaged libraries used only as private Flutter inputs.
   Map<String, List<int>> nativeSelectionBaselines = const {};
+
+  /// Private files copied only from the independently verified Android AAB.
+  Map<String, String> nativeBaselinePaths = const {};
+
+  /// The ceiling in the admitted native package.
+  int? nativeArtifactLimit;
 
   /// Managed signing policy of the original native package.
   ArtifactSigning? nativeReleaseSigning;
@@ -293,6 +300,7 @@ More info: ${troubleshootingUrl.toLink()}.
   ///
   /// Returns null if no signing is configured.
   Future<String?> signHash(String hash) async {
+    if (selectionProtocol == 3) return null;
     final signer = _resolveSigner();
     if (signer == null) return null;
 
@@ -342,20 +350,42 @@ More info: ${troubleshootingUrl.toLink()}.
     String? licenseType,
     String? artifactKeyId,
   }) async {
-    final hash = sha256
-        .convert(await File(patchArtifactPath).readAsBytes())
-        .toString();
-    final hashSignature = await signHash(hash);
-
+    final source = File(patchArtifactPath);
+    final installedSize = selectionProtocol == 3 ? await source.length() : null;
+    if (installedSize != null) {
+      final cap = nativeArtifactLimit ?? selectionV3PatchBytes;
+      requireV3(
+        installedSize > 0 && installedSize <= cap,
+        'malformed',
+        'reconstructed patch exceeds the admitted size limit',
+      );
+    }
+    final snapshot = installedSize == null
+        ? null
+        : Directory.systemTemp.createTempSync('shorebird-installed-image-');
+    final String hash;
+    final String? hashSignature;
     final String diffPath;
     try {
+      final installed = snapshot == null
+          ? source
+          : await source.copy('${snapshot.path}/image');
+      requireV3(
+        installedSize == null || await installed.length() == installedSize,
+        'artifact_unapproved',
+        'compiled image changed during measurement',
+      );
+      hash = (await sha256.bind(installed.openRead()).first).toString();
+      hashSignature = selectionProtocol == 3 ? null : await signHash(hash);
       diffPath = await artifactManager.createDiff(
         releaseArtifactPath: releaseArtifactPath,
-        patchArtifactPath: patchArtifactPath,
+        patchArtifactPath: installed.path,
       );
     } on Exception catch (error) {
       progress.fail('$error');
       throw ProcessExit(ExitCode.software.code);
+    } finally {
+      snapshot?.deleteSync(recursive: true);
     }
 
     return PatchArtifactBundle(
@@ -381,6 +411,7 @@ More info: ${troubleshootingUrl.toLink()}.
               ? shorebirdEnv.getShorebirdYaml()?.aotPatchLicenseType
               : null),
       artifactKeyId: artifactKeyId,
+      installedSize: installedSize,
     );
   }
 

@@ -9,3 +9,4 @@ export 'macos_releaser.dart';
 export 'release_command.dart';
 export 'releaser.dart';
 export 'windows_releaser.dart';
+export 'release_package_verify_command.dart';

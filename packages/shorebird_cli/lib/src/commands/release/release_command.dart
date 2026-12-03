@@ -1,22 +1,17 @@
 import 'dart:async';
 import 'dart:io';
 
-import 'package:crypto/crypto.dart';
 import 'package:mason_logger/mason_logger.dart';
 import 'package:meta/meta.dart';
 import 'package:open_aot_patch_tools/open_aot_patch_tools.dart' as open_patch;
 import 'package:path/path.dart' as p;
 import 'package:shorebird_cli/src/archive_analysis/native_selection_archive.dart';
-import 'package:shorebird_cli/src/archive_analysis/release_selection_archive.dart';
 import 'package:shorebird_cli/src/artifact_builder/artifact_builder.dart';
 import 'package:shorebird_cli/src/artifact_builder/build_trace_session.dart';
-import 'package:shorebird_cli/src/artifact_builder/ios_bytecode_builder.dart';
 import 'package:shorebird_cli/src/artifact_builder/ios_replacement_host.dart';
 import 'package:shorebird_cli/src/artifact_manager.dart';
 import 'package:shorebird_cli/src/cache.dart';
 import 'package:shorebird_cli/src/code_push_client_wrapper.dart';
-import 'package:shorebird_cli/src/code_signer.dart';
-import 'package:shorebird_cli/src/commands/release/native_selection_publication.dart';
 import 'package:shorebird_cli/src/commands/release/release.dart';
 import 'package:shorebird_cli/src/common_arguments.dart';
 import 'package:shorebird_cli/src/config/config.dart';
@@ -30,6 +25,9 @@ import 'package:shorebird_cli/src/platform.dart';
 import 'package:shorebird_cli/src/platform/platform.dart';
 import 'package:shorebird_cli/src/release_type.dart';
 import 'package:shorebird_cli/src/security_profile.dart';
+import 'package:shorebird_cli/src/selection_v3/producer.dart';
+import 'package:shorebird_cli/src/selection_v3/update_service_trust.dart';
+import 'package:shorebird_cli/src/selection_v3/release_publication.dart';
 import 'package:shorebird_cli/src/shorebird_android_artifacts.dart';
 import 'package:shorebird_cli/src/shorebird_command.dart';
 import 'package:shorebird_cli/src/shorebird_documentation.dart';
@@ -94,8 +92,21 @@ class ReleaseCommand extends ShorebirdCommand {
         'stage-only',
         negatable: false,
         help:
-            'Build, upload and verify native protocol-2 packages '
+            'Build and upload verified packages '
             'while leaving the platform draft.',
+      )
+      ..addMultiOption(
+        'final-host',
+        splitCommas: false,
+        help: 'The finished distribution at PLATFORM[/ARCH]=PATH.',
+      )
+      ..addOption(
+        'authority-work-dir',
+        help: 'Directory for offline authority approval files.',
+      )
+      ..addOption(
+        'authority-envelope',
+        help: 'Previously prepared offline authority envelope.',
       )
       ..addFlag(
         'dry-run',
@@ -207,8 +218,8 @@ of the iOS app that is using this module. (aar and ios-framework only)''',
             'The security profile of this release, fixed for all of its '
             'patches.\n'
             'hardened (default) requires a production hardened Shorebird '
-            'toolchain and its pinned Flutter, the Shorebird-managed patch '
-            'signing key, and an HTTPS base_url in shorebird.yaml.\n'
+            'toolchain and its pinned Flutter, delegated signing keys, '
+            'and an HTTPS base_url in shorebird.yaml.\n'
             'hardened-diversified is hardened plus Dart bytecode encoded with '
             "the release lineage's diversification profile. It requires a "
             'hardened-diversified toolchain, '
@@ -247,6 +258,10 @@ of the iOS app that is using this module. (aar and ios-framework only)''',
       versionHint: _versionHint,
     );
     assertHttpsPublicationEndpoints();
+    assertV3SourceUpdateServiceTrust(
+      loadToolchain: loadToolchainSecurityOrExit,
+    );
+    _requireProtocol3();
     final releasers = releaseTypes.map(_resolveReleaser).toList();
     _selectedReleasePlatforms = {
       for (final type in releaseTypes) type.releasePlatform.name,
@@ -255,8 +270,16 @@ of the iOS app that is using this module. (aar and ios-framework only)''',
     for (final releaser in releasers) {
       await releaser.assertPreconditions();
       profiles[releaser] = await assertArgsAreValid(releaser);
+      _assertProtocol3Runtime(releaser);
       assertReleaseRuntimeConfiguration(releaser);
       await _validateFlavors(releaser);
+    }
+    if (shorebirdEnv.getShorebirdYaml()?.aotPatchAppBuildId?.trim().isEmpty ??
+        true) {
+      usageException(
+        'Protocol 3 requires aot_patch_app_build_id equal to the exact '
+        'release version, including its build number.',
+      );
     }
     final securityEnvironment = _productionSecurityEnvironment(
       loadToolchainSecurityOrExit(),
@@ -283,7 +306,7 @@ of the iOS app that is using this module. (aar and ios-framework only)''',
         {...securityEnvironment, ..._deploymentEnvironment(releaser)},
         profiles[releaser],
       );
-      releaser.requireManagedSigning = true;
+      releaser.publicationSelectionProtocol = 3;
       final release = await _buildAndPublishRelease(
         releaser: releaser,
         app: app,
@@ -597,6 +620,7 @@ of the iOS app that is using this module. (aar and ios-framework only)''',
               flavor: results['flavor'] as String?,
             );
             await verify(apk.path, 'final-host');
+            _builtFinalHosts[platform] = apk.absolute.path;
           }
         case ReleaseType.ios:
           await verify(artifact.path, 'build');
@@ -608,14 +632,19 @@ of the iOS app that is using this module. (aar and ios-framework only)''',
               );
             }
             await verify(ipa.path, 'final-host');
+            _builtFinalHosts[platform] = ipa.absolute.path;
           }
         case ReleaseType.macos:
           await verify(
             artifact.path,
             results.appleCodesign ? 'final-host' : 'build',
           );
+          if (results.appleCodesign) {
+            _builtFinalHosts[platform] = artifact.absolute.path;
+          }
         case ReleaseType.windows:
           await verify(artifact.path, 'final-host');
+          _builtFinalHosts[platform] = artifact.absolute.path;
         case ReleaseType.linux:
           await verify(artifact.path, 'build');
       }
@@ -663,6 +692,8 @@ of the iOS app that is using this module. (aar and ios-framework only)''',
     throw ProcessExit(ExitCode.success.code);
   }
 
+  final Map<String, String> _builtFinalHosts = {};
+
   /// Creates or reuses the release for [releaseVersion], uploads its
   /// artifacts, marks it active, and tells the user how to patch it.
   Future<Release> _publishRelease({
@@ -680,117 +711,57 @@ of the iOS app that is using this module. (aar and ios-framework only)''',
       releaseId: release.id,
       releaseVersion: release.version,
     );
-    if (release.selectionProtocol == 2) {
-      await _registerSelectionScope(release, releaser);
-    }
+    var published = false;
     if (results['stage-only'] != true) {
-      await finalizeRelease(release: release, releaser: releaser);
+      final platform = releaser.releaseType.releasePlatform;
+      final hosts = {
+        ..._builtFinalHosts,
+        ...parseV3Hosts(results['final-host'] as List<String>? ?? const []),
+      };
+      final arches = releaser.nativeSelectionArches.isEmpty
+          ? [releaser.interpreterArchitecture.arch]
+          : releaser.nativeSelectionArches;
+      if (arches.every(
+        (arch) =>
+            hosts.containsKey(platform.name) ||
+            hosts.containsKey('${platform.name}/$arch'),
+      )) {
+        final workPath = results['authority-work-dir'] as String?;
+        final envelopePath = results['authority-envelope'] as String?;
+        artifactBuilder.writeBuildTraceSummary();
+        published = await V3ReleasePublication(
+          appId: appId,
+          release: release,
+          platform: platform,
+          arches: arches,
+          hosts: hosts,
+          nativeLimit: shorebirdEnv.getShorebirdYaml()?.nativePatchMaxBytes,
+          workDirectory: workPath == null ? null : Directory(workPath),
+          envelopeFile: envelopePath == null ? null : File(envelopePath),
+        ).registerAndActivate();
+      } else {
+        logger.info(
+          'Run shorebird release-finalize with the complete architecture set '
+          'and its finished --final-host distribution to activate this draft.',
+        );
+      }
     }
 
     logger
       ..success('''
 
-✅ ${results['stage-only'] == true ? 'Staged' : 'Published'} Release ${release.version}!''')
+✅ ${published ? 'Published' : 'Staged'} Release ${release.version}!''')
       ..info(releaser.postReleaseInstructions);
 
-    printPatchInstructions(
-      releaser: releaser,
-      releaseVersion: releaseVersion,
-      releaseType: releaser.releaseType,
-      flavor: flavor,
-      target: target,
-    );
+    if (published)
+      printPatchInstructions(
+        releaser: releaser,
+        releaseVersion: releaseVersion,
+        releaseType: releaser.releaseType,
+        flavor: flavor,
+        target: target,
+      );
     return release;
-  }
-
-  Future<void> _registerSelectionScope(
-    Release release,
-    Releaser releaser,
-  ) async {
-    final client = codePushClientWrapper.codePushClient;
-    final platform = releaser.releaseType.releasePlatform;
-    if (NativeSelectionArchive.platforms.contains(platform.name)) {
-      await NativeSelectionPublication.verify(
-        appId: appId,
-        release: release,
-        platform: platform,
-        arches: releaser.nativeSelectionArches,
-        expectedNativePatchMaxBytes: shorebirdEnv
-            .getShorebirdYaml()
-            ?.nativePatchMaxBytes,
-        expectedSigningKeyId: releaser.signing?.keyId,
-        register: true,
-      );
-      return;
-    }
-    final artifacts = await client.getReleaseArtifacts(
-      appId: appId,
-      releaseId: release.id,
-      platform: platform,
-    );
-    final primary = artifacts.singleWhere(
-      (a) =>
-          a.arch == (platform == ReleasePlatform.macos ? 'app' : 'xcarchive'),
-    );
-    final supplement = artifacts.singleWhere(
-      (a) => a.arch == releaser.supplementArtifactArch,
-    );
-    final signing = primary.signing;
-    if (signing?.mode != 'managed' ||
-        signing?.keyId == null ||
-        signing?.keyId != releaser.signing?.keyId ||
-        signing?.publicKeyPem == null ||
-        supplement.signing != signing) {
-      throw const FormatException(
-        'Uploaded release artifacts differ from the managed build signing key',
-      );
-    }
-    final expectedPublicKey = codeSigner.base64PublicKeyFromPem(
-      signing!.publicKeyPem!,
-    );
-    final temp = Directory.systemTemp.createTempSync('shorebird-publication-');
-    try {
-      Future<File> retrieve(ReleaseArtifact artifact) async {
-        final file = await artifactManager.downloadPresignedArtifact(
-          artifact.url,
-          expectedSize: artifact.size,
-          outputPath: '${temp.path}/${artifact.id}',
-        );
-        if (file.lengthSync() != artifact.size ||
-            (await sha256.bind(file.openRead()).first).toString() !=
-                artifact.hash) {
-          throw const FormatException(
-            'Uploaded release archive hash/size mismatch',
-          );
-        }
-        return file;
-      }
-
-      final packageFile = await retrieve(primary);
-      final supplementFile = await retrieve(supplement);
-      final scope = ReleaseSelectionArchive.verifyPackage(
-        packageFile,
-        appId: appId,
-        version: release.version,
-        platform: platform.name,
-        expectedPublicKey: expectedPublicKey,
-        arch: releaser.interpreterArchitecture.arch,
-      );
-      final manifest = ReleaseSelectionArchive.verifySupplement(
-        supplementFile,
-        scope,
-      );
-      IosBytecodeBuilder.validateCompiledPolicy(packageFile, manifest);
-      await client.registerReleaseSelectionScope(
-        appId: appId,
-        releaseId: release.id,
-        scope: scope,
-        releaseArtifactId: primary.id,
-        supplementArtifactId: supplement.id,
-      );
-    } finally {
-      temp.deleteSync(recursive: true);
-    }
   }
 
   /// Returns [release] as it is now, for the JSON envelope.
@@ -819,40 +790,48 @@ of the iOS app that is using this module. (aar and ios-framework only)''',
     }
   }
 
+  void _requireProtocol3() {
+    final source = shorebirdEnv.getShorebirdYaml()?.selectionProtocol;
+    if (source != null && source != 3) {
+      usageException('New hardened releases require selection_protocol: 3.');
+    }
+  }
+
+  void _assertProtocol3Runtime(Releaser releaser) {
+    final type = releaser.releaseType;
+    final yaml = shorebirdEnv.getShorebirdYaml();
+    final native = NativeSelectionArchive.platforms.contains(
+      type.releasePlatform.name,
+    );
+    if (!(native
+        ? const <String?>{
+            null,
+            'native-aot',
+          }.contains(yaml?.aotPatchRuntimeMode)
+        : const {
+                ReleaseType.ios,
+                ReleaseType.iosFramework,
+                ReleaseType.macos,
+              }.contains(type) &&
+              yaml?.aotPatchRuntimeMode == 'dart-bytecode-interpreter')) {
+      usageException(
+        'Protocol 3 requires a supported native or Apple interpreter host.',
+      );
+    }
+    if (const {ReleaseType.aar, ReleaseType.iosFramework}.contains(type) &&
+        results['stage-only'] != true) {
+      usageException(
+        'Use --stage-only for a library release. Admission requires the signed host app.',
+      );
+    }
+  }
+
   /// Validates arguments that are common to all release types.
   Future<BytecodeProfile?> assertArgsAreValid(Releaser releaser) async {
     assertPublicKeyArgsValid();
     final bytecodeProfile = assertSecurityProfileAdmitted(releaser);
 
-    final protocol = shorebirdEnv.getShorebirdYaml()?.selectionProtocol ?? 1;
-    final nativeSelection =
-        protocol == 2 &&
-        NativeSelectionArchive.platforms.contains(
-          releaser.releaseType.releasePlatform.name,
-        );
-    if (results['stage-only'] == true && (protocol != 2 || !nativeSelection)) {
-      usageException('--stage-only requires a native protocol-2 release.');
-    }
-    final supportedProfile =
-        protocol != 2 ||
-        (nativeSelection
-            ? const <String?>{
-                null,
-                'native-aot',
-              }.contains(shorebirdEnv.getShorebirdYaml()?.aotPatchRuntimeMode)
-            : const {
-                    ReleaseType.ios,
-                    ReleaseType.macos,
-                  }.contains(releaser.releaseType) &&
-                  shorebirdEnv.getShorebirdYaml()?.aotPatchRuntimeMode ==
-                      'dart-bytecode-interpreter');
-    if (protocol == 2 && !supportedProfile) {
-      usageException(
-        'Protocol 2 publication requires a supported runtime profile '
-        'with managed signing.',
-      );
-    }
-
+    _requireProtocol3();
     final version = await shorebirdFlutter.resolveFlutterVersion(
       shorebirdEnv.flutterRevision,
     );
@@ -979,23 +958,12 @@ For more information see: ${supportedFlutterVersionsUrl.toLink()}''');
       }
     }
 
-    if (!results.patchSigningEnabled) {
-      usageException(
-        'A hardened release only accepts signed patches, so it cannot be '
-        'built with --no-${CommonArguments.patchSigningArg.name}. Remove '
-        '--no-${CommonArguments.patchSigningArg.name}: hardened releases '
-        'embed the Shorebird-managed patch signing key.',
-      );
-    }
-    if (results.wasParsed(CommonArguments.publicKeyArg.name) ||
+    if (!results.patchSigningEnabled ||
+        results.wasParsed(CommonArguments.publicKeyArg.name) ||
         results.wasParsed(CommonArguments.publicKeyCmd.name)) {
       usageException(
-        'A hardened release uses the Shorebird-managed patch signing key, so '
-        'it cannot be combined with --${CommonArguments.publicKeyArg.name} '
-        'or --${CommonArguments.publicKeyCmd.name}: with a customer key the '
-        'server cannot authenticate patch-check responses, which hardened '
-        'requires. Remove --${CommonArguments.publicKeyArg.name} and '
-        '--${CommonArguments.publicKeyCmd.name}.',
+        'Protocol 3 uses independently delegated artifact signing. '
+        'Remove the legacy patch signing flags.',
       );
     }
 
@@ -1145,6 +1113,7 @@ For more information see: ${supportedFlutterVersionsUrl.toLink()}''');
   ) => {
     // Explicit values also cover variables inherited by Flutter subprocesses.
     securityDevelopmentExceptionsEnvironmentVariable: 'false',
+    v3ProtocolVariable: '3',
     diversificationProfileIdEnvironmentVariable: '',
     ...toolchain.buildEnvironment,
   };
@@ -1224,19 +1193,7 @@ For more information see: ${supportedFlutterVersionsUrl.toLink()}''');
     final configuredBuildId = shorebirdEnv
         .getShorebirdYaml()
         ?.aotPatchAppBuildId;
-    if (((shorebirdEnv.getShorebirdYaml()?.selectionProtocol == 2 &&
-                NativeSelectionArchive.platforms.contains(
-                  releaser.releaseType.releasePlatform.name,
-                )) ||
-            (const {
-                  ReleaseType.ios,
-                  ReleaseType.iosFramework,
-                  ReleaseType.macos,
-                }.contains(releaser.releaseType) &&
-                _iosPatchRuntimeMode ==
-                    open_patch.runtimeModeDartBytecodeInterpreter)) &&
-        configuredBuildId != null &&
-        configuredBuildId != releaseVersion) {
+    if (configuredBuildId != releaseVersion) {
       usageException(
         'aot_patch_app_build_id differs from the built release version. '
         'Set it to the exact built version, including its build number.',
@@ -1253,13 +1210,6 @@ For more information see: ${supportedFlutterVersionsUrl.toLink()}''');
     final ios = const {ReleaseType.ios, ReleaseType.iosFramework}.contains(
       releaser.releaseType,
     );
-    if (yaml?.selectionProtocol == 2 &&
-        (yaml?.aotPatchAppBuildId?.trim().isEmpty ?? true)) {
-      usageException(
-        'Protocol 2 requires aot_patch_app_build_id equal to the exact '
-        'release version, including its build number.',
-      );
-    }
     if ((yaml?.aotPatchFullReplacement ?? false) && !ios && !macos) {
       usageException(
         'Full replacement requires iOS, iOS framework or macOS. '
@@ -1389,6 +1339,11 @@ For more information see: ${supportedFlutterVersionsUrl.toLink()}''');
     );
 
     if (existingRelease != null) {
+      if (existingRelease.selectionProtocol != 3) {
+        usageException(
+          'The release version belongs to an older selection protocol. Use a new version.',
+        );
+      }
       codePushClientWrapper.ensureReleaseIsNotActive(
         release: existingRelease,
         platform: releasePlatform,
@@ -1471,7 +1426,8 @@ ${summary.join('\n')}
     required String version,
     required ReleasePlatform releasePlatform,
   }) async {
-    final protocol = shorebirdEnv.getShorebirdYaml()?.selectionProtocol ?? 1;
+    _requireProtocol3();
+    const protocol = 3;
     final existing = await codePushClientWrapper.maybeGetRelease(
       appId: appId,
       releaseVersion: version,
@@ -1490,7 +1446,7 @@ ${summary.join('\n')}
       version: version,
       flutterRevision: shorebirdEnv.flutterRevision,
       platform: releasePlatform,
-      selectionProtocol: protocol == 2 ? 2 : null,
+      selectionProtocol: protocol,
     );
   }
 
@@ -1499,6 +1455,16 @@ ${summary.join('\n')}
     required Release release,
     required Releaser releaser,
   }) async {
+    if (release.selectionProtocol == 3) {
+      final status =
+          release.platforms[releaser.releaseType.releasePlatform]?.status;
+      if (status != null && status != ReleaseStatus.draft) {
+        usageException(
+          'A published platform cannot be rebuilt. Use a new release version.',
+        );
+      }
+      return;
+    }
     if (release.selectionProtocol == 2 &&
         release.platforms[releaser.releaseType.releasePlatform]?.status !=
             null &&

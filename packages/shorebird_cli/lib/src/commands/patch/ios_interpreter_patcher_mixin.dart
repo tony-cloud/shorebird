@@ -18,6 +18,8 @@ import 'package:shorebird_cli/src/extensions/directory.dart';
 import 'package:shorebird_cli/src/logging/logging.dart';
 import 'package:shorebird_cli/src/platform.dart';
 import 'package:shorebird_cli/src/platform/platform.dart';
+import 'package:shorebird_cli/src/selection_v3/producer.dart';
+import 'package:shorebird_code_push_protocol/selection_v3.dart';
 import 'package:shorebird_cli/src/release_type.dart';
 import 'package:shorebird_cli/src/shorebird_env.dart';
 import 'package:shorebird_cli/src/third_party/flutter_tools/lib/flutter_tools.dart';
@@ -171,6 +173,13 @@ $_interpreterPlatform interpreter patch bytecode does not exist: ${bytecodeFile.
       );
       throw ProcessExit(ExitCode.software.code);
     }
+    if (selectionProtocol == 3) {
+      requireV3(
+        bytecodeFile.lengthSync() <= selectionV3PatchBytes,
+        'malformed',
+        'compiled interpreter payload exceeds its byte limit',
+      );
+    }
     final patchSnapshot = bytecodeFile.readAsBytesSync();
     if (IosBytecodeBuilder.fullReplacementForManifest(manifest)) {
       final released = IosBytecodeBuilder.fullReplacementBaseline(
@@ -205,7 +214,7 @@ $_interpreterPlatform interpreter patch payload must be Dart bytecode data, not 
     final keyHex = _requiredPatchValue(
       'SHOREBIRD_AOT_PATCH_KEY_HEX',
       platform.environment['SHOREBIRD_AOT_PATCH_KEY_HEX'] ??
-          shorebirdYaml.aotPatchKeyHex,
+          (selectionProtocol == 3 ? null : shorebirdYaml.aotPatchKeyHex),
     );
     final appBuildId = _requiredPatchValue(
       'release version or aot_patch_app_build_id',
@@ -215,7 +224,7 @@ $_interpreterPlatform interpreter patch payload must be Dart bytecode data, not 
     );
     final flavorId = _requiredPatchValue(
       'aot_patch_flavor_id',
-      (selectionProtocol == 2 && argResults.options.contains('variant')
+      (selectionProtocol >= 2 && argResults.options.contains('variant')
               ? argResults['variant'] as String?
               : null) ??
           platform.environment['SHOREBIRD_AOT_PATCH_FLAVOR_ID'] ??
@@ -397,7 +406,7 @@ $_interpreterPlatform interpreter patch payload must be Dart bytecode data, not 
     final previous = artifactBuilder.iosInterpreterBuildEnvironment;
     artifactBuilder.iosInterpreterBuildEnvironment = {
       ...previous,
-      if (selectionProtocol == 2) ...{
+      if (selectionProtocol >= 2) ...{
         'SHOREBIRD_RELEASE_SCOPE': jsonEncode({
           'app_id': manifest['app_id'],
           'release_version': manifest['app_build_id'],
@@ -590,6 +599,10 @@ $_interpreterPlatform interpreter patch payload must be Dart bytecode data, not 
   String? _normalizeOptionalIso8601Utc(String? value) {
     final trimmed = _emptyToNull(value);
     if (trimmed == null) return null;
+    if (selectionProtocol == 3) {
+      validateV3ContentExpiry(trimmed);
+      return trimmed;
+    }
     final parsed = DateTime.tryParse(trimmed);
     if (parsed == null) {
       logger.err('Invalid aot_patch_offline_expires_at value: $trimmed.');
@@ -600,7 +613,9 @@ $_interpreterPlatform interpreter patch payload must be Dart bytecode data, not 
 
   List<int> _readOrCreateNonce() {
     final nonceHex = platform.environment['SHOREBIRD_AOT_PATCH_NONCE_HEX'];
-    if (nonceHex != null && nonceHex.trim().isNotEmpty) {
+    if (selectionProtocol != 3 &&
+        nonceHex != null &&
+        nonceHex.trim().isNotEmpty) {
       return open_patch.readNonce(nonceHex);
     }
     final random = Random.secure();

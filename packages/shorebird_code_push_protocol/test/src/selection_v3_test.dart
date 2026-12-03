@@ -1,0 +1,152 @@
+import 'dart:io';
+
+import 'package:shorebird_code_push_protocol/selection_v3.dart';
+import 'package:test/test.dart';
+
+const _manifestDigest =
+    '4fbc1c781bd5b6ec3fe81d1f56efe14e36b3908fae13c4313ece968a330ca634';
+final _corpus = Directory('test/fixtures/selection-v3');
+
+List<int> _read(String name) => File('${_corpus.path}/$name').readAsBytesSync();
+
+Object? _document(Object? name) =>
+    name == null ? null : decodeSelectionV3Json(_read(name as String));
+
+SelectionV3Json _map(Object? value) => selectionV3Object(value);
+
+SelectionV3Authority _authority(
+  SelectionV3Json args, {
+  bool current = false,
+  Iterable<SelectionV3Trust> observed = const [],
+  SelectionV3Authority? previous,
+}) => verifySelectionV3Authority(
+  trust: _document(args['trust']),
+  delegation: _document(args['delegation']),
+  pin: _read(args['pin']! as String),
+  now: args['now']! as int,
+  production: args['production'] as bool? ?? false,
+  live: current,
+  previous: previous,
+  observed: observed,
+  expectedRelease: args['expected_release'] == null
+      ? null
+      : _map(_document(args['expected_release'])),
+);
+
+void main() {
+  final manifest = _map(_document('manifest.json'));
+  test('the frozen protocol 3 corpus bytes match the workspace manifest', () {
+    expect(selectionV3Digest(_read('manifest.json')), _manifestDigest);
+    expect(
+      selectionV3DevelopmentRootIds,
+      (manifest['development_root_key_ids']! as List<Object?>).toSet(),
+    );
+    for (final MapEntry(:key, :value) in _map(manifest['files']).entries) {
+      final bytes = _read(key);
+      final fingerprint = _map(value);
+      expect('${bytes.length}', fingerprint['size'], reason: key);
+      expect(selectionV3Digest(bytes), fingerprint['sha256'], reason: key);
+    }
+    expect(
+      _corpus.listSync(recursive: true).whereType<File>().length,
+      _map(manifest['files']).length + 1,
+    );
+  });
+
+  for (final vector in selectionV3Objects(manifest['cases'])) {
+    final args = _map(vector['inputs']);
+    final operation = vector['operation']! as String;
+    if (!const {
+      'body',
+      'authority',
+      'statement',
+      'editor-authority',
+      'statement-identity',
+    }.contains(operation))
+      continue;
+    test(vector['id']! as String, () {
+      void run() {
+        switch (operation) {
+          case 'body':
+            decodeSelectionV3Body(
+              args['kind']! as String,
+              _read(args['body']! as String),
+            );
+          case 'authority':
+            final previous = args['previous'] == null
+                ? null
+                : _authority({
+                    ...args,
+                    ..._map(args['previous']),
+                    'production': false,
+                  });
+            final pin = _read(args['pin']! as String);
+            _authority(
+              args,
+              current: args['live'] as bool? ?? false,
+              previous: previous,
+              observed: [
+                for (final file in (args['observed']! as List<Object?>))
+                  verifySelectionV3Trust(
+                    _document(file),
+                    pin,
+                    production: false,
+                  ),
+              ],
+            );
+          case 'statement':
+            verifySelectionV3Statement(
+              _document(args['statement']),
+              _authority(args),
+              args['now']! as int,
+              nativeLimit:
+                  args['native_limit'] as int? ?? selectionV3NativeBytes,
+            );
+          case 'editor-authority':
+            final response = decodeSelectionV3Body(
+              'authority-editor-response',
+              _read(args['response']! as String),
+            );
+            final authority = verifySelectionV3Authority(
+              trust: response['trust'],
+              delegation: response['delegation'],
+              pin: _read(args['pin']! as String),
+              now: args['now']! as int,
+              production: false,
+              live: false,
+            );
+            verifySelectionV3Associations(authority, response['targets']);
+          case 'statement-identity':
+            final old = openSelectionV3Signed(
+              'patch-artifact',
+              _document(args['stored']),
+            );
+            final retry = openSelectionV3Signed(
+              'patch-artifact',
+              _document(args['incoming']),
+            );
+            requireV3(
+              old.digest == retry.digest,
+              'artifact_unapproved',
+              'immutable statement changed',
+            );
+        }
+      }
+
+      if (vector['expected'] == 'accept') {
+        expect(run, returnsNormally);
+      } else {
+        expect(
+          run,
+          throwsA(
+            isA<SelectionV3Exception>().having(
+              (e) => e.code,
+              'code',
+              vector['expected'],
+            ),
+          ),
+        );
+      }
+    });
+  }
+}

@@ -1,4 +1,5 @@
 import 'package:json_annotation/json_annotation.dart';
+import 'package:shorebird_code_push_protocol/selection_v3.dart';
 
 part 'shorebird_yaml.g.dart';
 
@@ -34,6 +35,7 @@ class ShorebirdYaml {
     this.flavors,
     this.selectionProtocol,
     this.baseUrl,
+    this.updateServiceCaDer,
     this.autoUpdate,
     this.nativePatchMaxBytes,
     this.patchVerification,
@@ -57,11 +59,26 @@ class ShorebirdYaml {
 
   /// Creates a [ShorebirdYaml] from a JSON map.
   factory ShorebirdYaml.fromJson(Map<dynamic, dynamic> json) {
+    final protocol = json['selection_protocol'];
     if (json.containsKey('selection_protocol') &&
-        (json['selection_protocol'] is! int ||
-            (json['selection_protocol'] != 1 &&
-                json['selection_protocol'] != 2))) {
-      throw const FormatException('selection_protocol must be integer 1 or 2.');
+        (protocol is! int || !const {1, 2, 3}.contains(protocol))) {
+      throw const FormatException(
+        'selection_protocol must be integer 1, 2 or 3.',
+      );
+    }
+    if (json.containsKey('update_service_ca_der')) {
+      try {
+        if (selectionV3Base64(json['update_service_ca_der'], 8192).isEmpty) {
+          throw const FormatException('empty certificate');
+        }
+      } on FormatException {
+        throw CheckedFromJsonException(
+          json,
+          'update_service_ca_der',
+          'ShorebirdYaml',
+          'update_service_ca_der must be a nonempty canonical base64 string.',
+        );
+      }
     }
     if (json.containsKey('native_patch_max_bytes')) {
       final value = json['native_patch_max_bytes'];
@@ -148,6 +165,10 @@ class ShorebirdYaml {
 
   /// The base url used to check for updates.
   final String? baseUrl;
+
+  /// Optional private update service root in checked-in shorebird.yaml.
+  @JsonKey(includeIfNull: false)
+  final String? updateServiceCaDer;
 
   /// Whether or not to automatically update the app.
   final bool? autoUpdate;

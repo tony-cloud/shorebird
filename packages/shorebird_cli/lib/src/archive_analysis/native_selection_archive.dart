@@ -44,11 +44,21 @@ class NativeSelectionArchive {
   }
 
   /// Exact final runtime library location in each supported package.
-  static String libraryPath(String platform, String arch) => switch (platform) {
+  static String libraryPath(
+    String platform,
+    String arch, {
+    bool apk = false,
+    bool component = false,
+  }) => switch (platform) {
     'android' =>
-      'base/lib/${switch (arch) {
+      '${component
+          ? 'jni'
+          : apk
+          ? 'lib'
+          : 'base/lib'}/${switch (arch) {
         'arm' => 'armeabi-v7a',
         'aarch64' => 'arm64-v8a',
+        'x86' => 'x86',
         'x86_64' => 'x86_64',
         _ => throw const FormatException('Unsupported Android architecture'),
       }}/libapp.so',
@@ -62,6 +72,7 @@ class NativeSelectionArchive {
     final machine = switch (arch) {
       'arm' => 40,
       'aarch64' => 183,
+      'x86' => 3,
       'x86_64' => 62,
       _ => -1,
     };
@@ -70,7 +81,7 @@ class NativeSelectionArchive {
         bytes[1] != 0x45 ||
         bytes[2] != 0x4c ||
         bytes[3] != 0x46 ||
-        bytes[4] != (arch == 'arm' ? 1 : 2) ||
+        bytes[4] != (arch == 'arm' || arch == 'x86' ? 1 : 2) ||
         bytes[5] != 1 ||
         ByteData.sublistView(
               Uint8List.fromList(bytes),
@@ -84,16 +95,34 @@ class NativeSelectionArchive {
   static Map<String, List<int>> baselines(
     FileSystemEntity package,
     String platform,
-    Iterable<String> arches,
-  ) {
-    final archive = read(package);
+    Iterable<String> arches, {
+    bool apk = false,
+    bool component = false,
+  }) => _baselines(
+    read(package),
+    platform,
+    arches,
+    apk: apk,
+    component: component,
+  );
+
+  static Map<String, List<int>> _baselines(
+    Archive archive,
+    String platform,
+    Iterable<String> arches, {
+    required bool apk,
+    required bool component,
+  }) {
     final requested = arches.toSet();
     if (requested.isEmpty || (platform != 'android' && requested.length != 1)) {
       throw const FormatException('Invalid native package architecture set');
     }
     final result = <String, List<int>>{};
     for (final arch in requested) {
-      final bytes = member(archive, libraryPath(platform, arch));
+      final bytes = member(
+        archive,
+        libraryPath(platform, arch, apk: apk, component: component),
+      );
       validateMachine(bytes, arch);
       result[arch] = bytes;
     }
@@ -102,13 +131,22 @@ class NativeSelectionArchive {
           .where(
             (f) =>
                 f.isFile &&
-                RegExp(r'^base/lib/[^/]+/libapp\.so$').hasMatch(f.name),
+                RegExp(
+                  component
+                      ? r'^jni/[^/]+/libapp\.so$'
+                      : apk
+                      ? r'^lib/[^/]+/libapp\.so$'
+                      : r'^base/lib/[^/]+/libapp\.so$',
+                ).hasMatch(f.name),
           )
           .map((f) => f.name)
           .toSet();
       if (names.length != requested.length ||
           !names.containsAll(
-            requested.map((arch) => libraryPath(platform, arch)),
+            requested.map(
+              (arch) =>
+                  libraryPath(platform, arch, apk: apk, component: component),
+            ),
           )) {
         throw const FormatException(
           'AAB native architecture set differs from requested set',
@@ -127,13 +165,24 @@ class NativeSelectionArchive {
     required String version,
     required String platform,
     required Iterable<String> arches,
-    required String expectedPublicKey,
+    String? expectedPublicKey,
     required int? expectedNativePatchMaxBytes,
+    bool verifyNativePatchMaxBytes = true,
     Map<String, ReleaseSelectionScope>? expectedScopes,
+    int protocol = 2,
+    bool apk = false,
+    bool component = false,
+    void Function(List<int>)? onCompiledYaml,
   }) {
     final archive = read(package);
     final requested = arches.toSet();
-    final libraries = baselines(package, platform, requested);
+    final libraries = _baselines(
+      archive,
+      platform,
+      requested,
+      apk: apk,
+      component: component,
+    );
     final policies = archive.files
         .where(
           (f) => f.isFile && f.name.endsWith('/flutter_assets/shorebird.yaml'),
@@ -146,20 +195,22 @@ class NativeSelectionArchive {
     }
     final policy = policies.single;
     final runtimePolicy = platform == 'android'
-        ? 'base/assets/flutter_assets/shorebird.yaml'
+        ? '${apk || component ? '' : 'base/'}assets/flutter_assets/shorebird.yaml'
         : 'data/flutter_assets/shorebird.yaml';
     if (policy.name != runtimePolicy) {
       throw const FormatException('Compiled policy is outside runtime assets');
     }
     final prefix = p.posix.dirname(policy.name);
-    final yaml = loadYaml(utf8.decode(member(archive, policy.name))) as YamlMap;
+    final bytes = member(archive, policy.name);
+    final yaml = loadYaml(utf8.decode(bytes)) as YamlMap;
     if (yaml['app_id'] != appId ||
-        yaml['selection_protocol'] != 2 ||
+        yaml['selection_protocol'] != protocol ||
         yaml['patch_verification'] != 'strict' ||
         yaml['patch_response_verification'] != 'required' ||
-        yaml['patch_public_key'] != expectedPublicKey ||
+        (protocol == 2 && yaml['patch_public_key'] != expectedPublicKey) ||
         yaml['aot_patch_app_build_id'] != version ||
-        yaml['native_patch_max_bytes'] != expectedNativePatchMaxBytes ||
+        (verifyNativePatchMaxBytes &&
+            yaml['native_patch_max_bytes'] != expectedNativePatchMaxBytes) ||
         (yaml['aot_patch_runtime_mode'] != null &&
             yaml['aot_patch_runtime_mode'] != 'native-aot') ||
         yaml['aot_patch_key_hex'] != null ||
@@ -212,6 +263,7 @@ class NativeSelectionArchive {
       }
       scopes[arch] = scope;
     }
+    onCompiledYaml?.call(bytes);
     return scopes;
   }
 }

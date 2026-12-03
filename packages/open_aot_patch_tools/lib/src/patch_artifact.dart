@@ -57,7 +57,16 @@ class PatchMetadata {
   });
 
   /// Reads metadata from the JSON representation used by patch artifacts.
-  factory PatchMetadata.fromJson(Map<String, Object?> json) => PatchMetadata(
+  factory PatchMetadata.fromJson(Map<String, Object?> json) =>
+      PatchMetadata._read(
+        json,
+        _optionalIso8601UtcString(json, 'offline_expires_at'),
+      );
+
+  factory PatchMetadata._read(
+    Map<String, Object?> json,
+    String? offlineExpiresAt,
+  ) => PatchMetadata(
     appId: _string(json, 'app_id'),
     appBuildId: _string(json, 'app_build_id'),
     baseFlavorId: json['base_flavor_id'] as String?,
@@ -71,7 +80,7 @@ class PatchMetadata {
     targetArch: _string(json, 'target_arch'),
     runtimeMode: json['runtime_mode'] as String? ?? runtimeModeNativeAot,
     obfuscationMapHash: json['obfuscation_map_hash'] as String?,
-    offlineExpiresAt: _optionalIso8601UtcString(json, 'offline_expires_at'),
+    offlineExpiresAt: offlineExpiresAt,
     bytecodeProfileId: _optionalBytecodeProfileId(json),
   );
 
@@ -255,33 +264,58 @@ class EncryptedPatchArtifact {
     required this.tag,
     required this.aadSha256,
     required this.payloadSha256,
-  });
+  }) : _hasRuntimeMode = true;
 
-  /// Reads and validates an encrypted patch artifact JSON map.
+  /// Reads an encrypted envelope from its original UTF-8 JSON bytes.
+  ///
+  /// Hash the input bytes directly when verifying the artifact identity.
+  factory EncryptedPatchArtifact.fromBytes(List<int> bytes) =>
+      EncryptedPatchArtifact.fromJson(readPatchArtifactJson(bytes));
+
+  /// Reads an encrypted artifact JSON map. Use
+  /// [EncryptedPatchArtifact.fromBytes] to detect duplicate names in wire input.
   factory EncryptedPatchArtifact.fromJson(Map<String, Object?> json) {
-    final format = json['format'];
-    if (format != encryptedArtifactFormat) {
-      throw FormatException('Unsupported encrypted artifact format: $format');
+    _validateEnvelopeFields(json, _encryptedRootFields);
+    if (json['format'] != encryptedArtifactFormat) {
+      throw const FormatException('Unsupported encrypted artifact format.');
     }
-    final encryption = (json['encryption']! as Map).cast<String, Object?>();
+    final encryption = _envelopeObject(json, 'encryption');
+    _validateEnvelopeFields(encryption, _encryptionFields);
     if (encryption['algorithm'] != 'AES-256-GCM') {
-      throw FormatException(
-        'Unsupported encryption algorithm: ${encryption['algorithm']}',
-      );
+      throw const FormatException('Unsupported encryption algorithm.');
     }
-    return EncryptedPatchArtifact(
-      metadata: PatchMetadata.fromJson(
-        (json['metadata']! as Map).cast<String, Object?>(),
+    final metadata = _envelopeObject(json, 'metadata');
+    _validateEnvelopeFields(metadata, _metadataFields);
+    final expiry = metadata['offline_expires_at'] as String?;
+    if (expiry != null) _validateEncryptedExpiry(expiry);
+    return EncryptedPatchArtifact._read(json, metadata, encryption, expiry);
+  }
+
+  EncryptedPatchArtifact._read(
+    Map<String, Object?> json,
+    Map<String, Object?> fields,
+    Map<String, Object?> encryption,
+    String? expiry,
+  ) : metadata = PatchMetadata._read(fields, expiry),
+      _hasRuntimeMode = fields.containsKey('runtime_mode'),
+      encryptedPayload = base64Decode(
+        json['encrypted_payload_base64'] as String? ??
+            (throw const FormatException('Encrypted payload is missing.')),
       ),
-      encryptedPayload: base64Decode(_string(json, 'encrypted_payload_base64')),
-      payloadKind: json['payload_kind'] as String? ?? payloadKindFullSnapshot,
-      reconstructedSize: (json['reconstructed_size'] as num?)?.toInt(),
-      keyId: _string(encryption, 'key_id'),
-      nonce: base64Decode(_string(encryption, 'nonce_base64')),
-      tag: base64Decode(_string(encryption, 'tag_base64')),
-      aadSha256: _string(encryption, 'aad_sha256'),
-      payloadSha256: _string(json, 'payload_sha256'),
-    );
+      payloadKind = json['payload_kind'] as String? ?? payloadKindFullSnapshot,
+      reconstructedSize = json['reconstructed_size'] as int?,
+      keyId = _string(encryption, 'key_id'),
+      nonce = _decodeFixedBase64(encryption, 'nonce_base64', 12),
+      tag = _decodeFixedBase64(encryption, 'tag_base64', 16),
+      aadSha256 = _string(encryption, 'aad_sha256'),
+      payloadSha256 = _string(json, 'payload_sha256');
+
+  final bool _hasRuntimeMode;
+
+  Map<String, Object?> _metadataJson() {
+    final json = metadata.toJson();
+    if (!_hasRuntimeMode) json.remove('runtime_mode');
+    return json;
   }
 
   /// Metadata used to validate app, SDK, flavor, and snapshot compatibility.
@@ -314,7 +348,7 @@ class EncryptedPatchArtifact {
   /// Converts this encrypted artifact to its JSON representation.
   Map<String, Object?> toJson() => {
     'format': encryptedArtifactFormat,
-    'metadata': metadata.toJson(),
+    'metadata': _metadataJson(),
     'payload_kind': payloadKind,
     if (reconstructedSize != null) 'reconstructed_size': reconstructedSize,
     'payload_sha256': payloadSha256,
@@ -330,7 +364,7 @@ class EncryptedPatchArtifact {
 
   /// Decrypts and authenticates the compact payload with [key].
   PatchArtifact decrypt(List<int> key) {
-    final aad = canonicalJson(metadata.toJson());
+    final aad = canonicalJson(_metadataJson());
     final actualAadSha = sha256Hex(utf8.encode(aad));
     if (actualAadSha != aadSha256) {
       throw const FormatException('Artifact metadata AAD hash mismatch.');
@@ -574,6 +608,29 @@ List<int> readHexBytes(
 Map<String, Object?> readJsonFile(File file) =>
     (jsonDecode(file.readAsStringSync()) as Map).cast<String, Object?>();
 
+/// Reads a plain or encrypted patch envelope from its original UTF-8 bytes.
+///
+/// Field names are decoded and checked for duplicates before reading the
+/// format marker. Hash the input bytes directly to verify artifact identity.
+Map<String, Object?> readPatchArtifactJson(List<int> bytes) {
+  if (bytes.length >= 3 &&
+      bytes[0] == 0xef &&
+      bytes[1] == 0xbb &&
+      bytes[2] == 0xbf) {
+    throw const FormatException('Unexpected BOM in patch artifact.');
+  }
+  final json = _PatchEnvelopeReader(utf8.decode(bytes)).read();
+  final fields = switch (json['format']) {
+    artifactFormat => _plainRootFields,
+    encryptedArtifactFormat => _encryptedRootFields,
+    _ => throw const FormatException('Unsupported patch artifact format.'),
+  };
+  if (json.keys.any((name) => !fields.contains(name))) {
+    throw const FormatException('Unexpected field for patch artifact format.');
+  }
+  return json;
+}
+
 String _string(Map<String, Object?> json, String key) {
   final value = json[key];
   if (value is! String || value.isEmpty) {
@@ -589,6 +646,241 @@ String? _optionalIso8601UtcString(Map<String, Object?> json, String key) {
     throw FormatException('Expected non-empty string field "$key".');
   }
   return _normalizeIso8601Utc(value, key);
+}
+
+const _commonRootFields = {
+  'format',
+  'metadata',
+  'payload_kind',
+  'reconstructed_size',
+  'payload_sha256',
+};
+
+const _plainRootFields = {..._commonRootFields, 'payload_base64'};
+
+const _encryptedRootFields = {
+  ..._commonRootFields,
+  'encrypted_payload_base64',
+  'encryption',
+};
+
+const _metadataFields = {
+  'app_id',
+  'app_build_id',
+  'base_flavor_id',
+  'base_license_type',
+  'flavor_id',
+  'license_type',
+  'sdk_hash',
+  'base_snapshot_hash',
+  'patch_snapshot_hash',
+  'target_os',
+  'target_arch',
+  'runtime_mode',
+  'obfuscation_map_hash',
+  'offline_expires_at',
+  'bytecode_profile_id',
+};
+
+const _encryptionFields = {
+  'algorithm',
+  'key_id',
+  'nonce_base64',
+  'tag_base64',
+  'aad_sha256',
+};
+
+Map<String, Object?> _envelopeObject(
+  Map<String, Object?> json,
+  String field,
+) {
+  final value = json[field];
+  if (value is! Map || value.keys.any((key) => key is! String)) {
+    throw FormatException('Expected object field "$field".');
+  }
+  return value.cast<String, Object?>();
+}
+
+void _validateEnvelopeFields(
+  Map<String, Object?> json,
+  Set<String> allowed,
+) {
+  for (final MapEntry(:key, :value) in json.entries) {
+    if (!allowed.contains(key)) {
+      throw const FormatException('Unknown encrypted artifact field.');
+    }
+    if (identical(allowed, _encryptedRootFields)) {
+      if (key == 'metadata' || key == 'encryption') continue;
+      if (key == 'reconstructed_size') {
+        if (value is! int || value < 0) {
+          throw const FormatException('Invalid reconstructed size.');
+        }
+        continue;
+      }
+    }
+    if (value is! String || !_isArtifactString(value)) {
+      throw FormatException('Invalid string field "$key".');
+    }
+  }
+}
+
+bool _isArtifactString(String value) {
+  for (var i = 0; i < value.length; ++i) {
+    final unit = value.codeUnitAt(i);
+    if (unit < 0x20 || unit == 0x7f) return false;
+    if (unit < 0xd800 || unit > 0xdfff) continue;
+    if (unit >= 0xdc00 || i + 1 == value.length) return false;
+    final trail = value.codeUnitAt(++i);
+    if (trail < 0xdc00 || trail > 0xdfff) return false;
+  }
+  return true;
+}
+
+List<int> _decodeFixedBase64(
+  Map<String, Object?> json,
+  String field,
+  int size,
+) {
+  final bytes = base64Decode(_string(json, field));
+  if (bytes.length != size) {
+    throw FormatException('Invalid decoded size of "$field".');
+  }
+  return bytes;
+}
+
+final _encryptedExpiryPattern = RegExp(
+  '^([0-9]{4})-([0-9]{2})-([0-9]{2})T([0-9]{2}):([0-9]{2}):([0-9]{2})'
+  r'(?:\.[0-9]{1,9})?Z$',
+);
+
+void _validateEncryptedExpiry(String value) {
+  const error = FormatException(
+    'Expected a UTC calendar timestamp for "offline_expires_at".',
+  );
+  final match = _encryptedExpiryPattern.firstMatch(value);
+  if (match == null || match.end != value.length) throw error;
+  int field(int i) => int.parse(match[i]!);
+  // DateTime.parse normalizes invalid dates. Check the calendar before using
+  // its microsecond truncation for comparisons.
+  final date = DateTime.parse(value);
+  if (field(1) < 1970 ||
+      date.year != field(1) ||
+      date.month != field(2) ||
+      date.day != field(3) ||
+      date.hour != field(4) ||
+      date.minute != field(5) ||
+      date.second != field(6)) {
+    throw error;
+  }
+}
+
+/// Reads only the known root fields and the two possible child objects.
+class _PatchEnvelopeReader {
+  _PatchEnvelopeReader(this._text);
+
+  final String _text;
+  int _cursor = 0;
+
+  Map<String, Object?> read() {
+    final result = _readObject({..._plainRootFields, ..._encryptedRootFields});
+    _skipWhitespace();
+    if (_cursor != _text.length) throw _malformed;
+    return result;
+  }
+
+  static const _malformed = FormatException(
+    'Malformed patch artifact JSON envelope.',
+  );
+
+  Map<String, Object?> _readObject(Set<String> allowed) {
+    final result = <String, Object?>{};
+    _skipWhitespace();
+    if (!_take(0x7b)) throw _malformed; // {
+    _skipWhitespace();
+    if (_take(0x7d)) return result; // }
+    do {
+      _skipWhitespace();
+      final name = _readString(
+        maxSourceLength: 6 * 'encrypted_payload_base64'.length,
+      );
+      if (!allowed.contains(name) || result.containsKey(name)) {
+        throw _malformed;
+      }
+      _skipWhitespace();
+      if (!_take(0x3a)) throw _malformed; // :
+      _skipWhitespace();
+      result[name] = switch (name) {
+        'metadata' => _readObject(_metadataFields),
+        'encryption' => _readObject(_encryptionFields),
+        'reconstructed_size' => _readSize(),
+        _ => _readString(),
+      };
+      _skipWhitespace();
+      if (_take(0x7d)) return result;
+    } while (_take(0x2c)); // ,
+    throw _malformed;
+  }
+
+  int _readSize() {
+    final start = _cursor;
+    while (_cursor < _text.length) {
+      final unit = _text.codeUnitAt(_cursor);
+      if (unit < 0x30 || unit > 0x39) break;
+      if (_cursor - start == 19) throw _malformed;
+      ++_cursor;
+    }
+    if (_cursor - start > 1 && _text.codeUnitAt(start) == 0x30) {
+      throw _malformed;
+    }
+    return int.tryParse(_text.substring(start, _cursor)) ?? (throw _malformed);
+  }
+
+  String _readString({int? maxSourceLength}) {
+    if (!_take(0x22)) throw _malformed; // "
+    final start = _cursor;
+    var hasEscape = false;
+    while (_cursor < _text.length) {
+      if (maxSourceLength != null && _cursor - start > maxSourceLength) {
+        throw _malformed;
+      }
+      final unit = _text.codeUnitAt(_cursor++);
+      if (unit == 0x22) {
+        if (!hasEscape) return _text.substring(start, _cursor - 1);
+        final value = jsonDecode(_text.substring(start - 1, _cursor)) as String;
+        if (!_isArtifactString(value)) throw _malformed;
+        return value;
+      }
+      if (unit < 0x20 || unit == 0x7f) throw _malformed;
+      if (unit == 0x5c) {
+        // Backslash.
+        hasEscape = true;
+        ++_cursor;
+      }
+    }
+    throw _malformed;
+  }
+
+  void _skipWhitespace() {
+    while (_cursor < _text.length) {
+      switch (_text.codeUnitAt(_cursor)) {
+        case 0x09:
+        case 0x0a:
+        case 0x0d:
+        case 0x20:
+          ++_cursor;
+        default:
+          return;
+      }
+    }
+  }
+
+  bool _take(int unit) {
+    if (_cursor == _text.length || _text.codeUnitAt(_cursor) != unit) {
+      return false;
+    }
+    ++_cursor;
+    return true;
+  }
 }
 
 final _bytecodeProfileIdPattern = RegExp(r'^sha256:[0-9a-f]{64}$');

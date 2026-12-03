@@ -1,4 +1,5 @@
 import 'dart:convert';
+import 'dart:ffi' show Abi;
 import 'dart:io' hide Platform;
 
 import 'package:checked_yaml/checked_yaml.dart';
@@ -63,6 +64,10 @@ const defaultBundletoolUrl =
 
 /// The Shorebird web console for the production code push server.
 const defaultConsoleUrl = 'http://localhost:8080';
+
+const _localP4Host = 'darwin-arm64';
+const _localP4Scope = 'darwin-arm64-android-arm64-native-runtime';
+final _catalogDigest = RegExp(r'^[a-f0-9]{64}$');
 
 /// A Shorebird-hosted environment: a code push server, the auth service whose
 /// tokens it accepts, and the web console that manages it.
@@ -293,25 +298,218 @@ class ShorebirdEnv {
       invalid();
     }
     final fields = <String, String>{};
+    final assets = <List<String>>[];
     for (final line in lines) {
       if (line.isEmpty || line.startsWith('#')) continue;
       final parts = line.trim().split(RegExp(r'\s+'));
-      if (parts.first == 'asset') continue;
+      if (parts.first == 'asset') {
+        assets.add(parts);
+        continue;
+      }
       if (parts.length != 2 || fields.containsKey(parts.first)) invalid();
       fields[parts.first] = parts.last;
     }
     final digest = fields['catalog_sha256'];
+    final local = fields['contract_version'] == '3';
     if (fields['schema'] != 'open-shorebird.dart-sdk-lock' ||
-        fields['contract_version'] != '2' ||
+        (!local && fields['contract_version'] != '2') ||
         fields['security_profile'] != security.profile.value ||
         fields['toolchain_id'] != security.toolchainId ||
         fields['diversification_profile_id'] !=
             (security.diversificationProfileId ?? 'none') ||
         digest == null ||
-        !RegExp(r'^[a-f0-9]{64}$').hasMatch(digest)) {
+        !_catalogDigest.hasMatch(digest) ||
+        (!local &&
+            (fields.containsKey('local_scope') ||
+                fields.containsKey('local_scope_sha256')))) {
       invalid();
     }
+    if (local) _checkLocalP4Pins(lock, fields, assets, security, invalid);
     return digest;
+  }
+
+  void _checkLocalP4Pins(
+    File lock,
+    Map<String, String> fields,
+    List<List<String>> assets,
+    ToolchainSecurity security,
+    Never Function() invalid,
+  ) {
+    final scopeSha = fields['local_scope_sha256'];
+    final id = security.toolchainId!;
+    final root = shorebirdRoot;
+    const lockKeys = <String>{
+      'schema',
+      'contract_version',
+      'engine_revision',
+      'dart_sdk_revision',
+      'upstream_engine_revision',
+      'catalog_sha256',
+      'toolchain_id',
+      'security_profile',
+      'diversification_profile_id',
+      'local_scope',
+      'local_scope_sha256',
+    };
+    if (Abi.current() != Abi.macosArm64 ||
+        security.profile.value != 'hardened' ||
+        security.developmentExceptions ||
+        fields.length != lockKeys.length ||
+        !fields.keys.every(lockKeys.contains) ||
+        fields['local_scope'] != _localP4Scope ||
+        scopeSha == null ||
+        !_catalogDigest.hasMatch(scopeSha) ||
+        <String>[
+          'engine_revision',
+          'dart_sdk_revision',
+          'upstream_engine_revision',
+        ].any(
+          (field) => !RegExp(r'^[0-9a-f]{40}$').hasMatch(fields[field] ?? ''),
+        ) ||
+        assets.length != 1 ||
+        assets.single.length != 6 ||
+        assets.single[1] != 'dart-sdk-$_localP4Host.zip' ||
+        !_catalogDigest.hasMatch(assets.single[2]) ||
+        !_catalogDigest.hasMatch(assets.single[4]) ||
+        <String>[assets.single[3], assets.single[5]].any(
+          (value) =>
+              !RegExp(r'^[1-9][0-9]*$').hasMatch(value) ||
+              int.tryParse(value) == null,
+        ) ||
+        p.basename(root.path) != _localP4Host ||
+        p.basename(root.parent.path) != id.substring(7)) {
+      invalid();
+    }
+    String protectedFile(String name, int max) {
+      final file = File(p.join(root.path, name));
+      if (FileSystemEntity.typeSync(file.path, followLinks: false) !=
+              FileSystemEntityType.file ||
+          file.statSync().mode & 0x12 != 0 ||
+          file.lengthSync() > max) {
+        invalid();
+      }
+      return file.readAsStringSync();
+    }
+
+    try {
+      const directory = '.shorebird-install';
+      final metadata = Directory(p.join(root.path, directory));
+      if (<Directory>[root, metadata].any(
+            (dir) =>
+                FileSystemEntity.typeSync(dir.path, followLinks: false) !=
+                    FileSystemEntityType.directory ||
+                dir.statSync().mode & 0x12 != 0,
+          ) ||
+          protectedFile('bin/internal/shorebird_install.tsv', 256) !=
+              '$id\t$_localP4Host\n') {
+        invalid();
+      }
+      final inventory = protectedFile(
+        '$directory/members.tsv',
+        16 * 1024 * 1024,
+      ).split('\n');
+      String pinned(String name, int limit, String? expected) {
+        final content = protectedFile(name, limit);
+        final bytes = utf8.encode(content);
+        final digest = sha256.convert(bytes).toString();
+        if ((expected != null && digest != expected) ||
+            !inventory.contains('F\t${bytes.length}\t$digest\t$name')) {
+          invalid();
+        }
+        return content;
+      }
+
+      pinned(p.relative(lock.path, from: root.path), 16 * 1024, null);
+      final scopeText = pinned(
+        '$directory/local-scope.json',
+        16 * 1024,
+        scopeSha,
+      );
+      final scope = jsonDecode(scopeText);
+      final expected = <String, Object?>{
+        'schema': 'open-shorebird.p4-local-producer-scope',
+        'contract_version': 1,
+        'scope': _localP4Scope,
+        'host': _localP4Host,
+        'target': 'android-arm64',
+        'execution': 'native',
+        'provenance': 'locally-controlled-build',
+        'security_profile': 'hardened',
+        'diversification_profile_id': null,
+        'toolchain_id': id,
+        'catalog_sha256': fields['catalog_sha256'],
+      };
+      const digestFields = <String>{
+        'selection_sha256',
+        'producer_record_sha256',
+        'signer_policy_sha256',
+        'release_trust_sha256',
+      };
+      if (scope is! Map<String, Object?> ||
+          scope.length != expected.length + digestFields.length ||
+          scope['contract_version'] is! int ||
+          expected.entries.any(
+            (entry) =>
+                !scope.containsKey(entry.key) ||
+                scope[entry.key] != entry.value,
+          ) ||
+          digestFields.any(
+            (key) =>
+                scope[key] is! String ||
+                !_catalogDigest.hasMatch(scope[key]! as String),
+          ) ||
+          jsonEncode(<String, Object?>{
+                for (final key in scope.keys.toList()..sort()) key: scope[key],
+              }) !=
+              scopeText) {
+        invalid();
+      }
+      final selection = jsonDecode(
+        pinned(
+          '$directory/selection.json',
+          64 * 1024,
+          scope['selection_sha256']! as String,
+        ),
+      );
+      if (selection is! Map<String, Object?> ||
+          selection['toolchain_id'] != id ||
+          selection['catalog_sha256'] != fields['catalog_sha256'] ||
+          selection['release_root'] != security.releaseRoot ||
+          selection['min_delegations_version'] is! int ||
+          selection['min_delegations_version'] !=
+              security.minDelegationsVersion ||
+          <String>[
+            'engine_revision',
+            'upstream_engine_revision',
+            'dart_sdk_revision',
+          ].any((key) => selection[key] != fields[key])) {
+        invalid();
+      }
+      pinned(
+        '$directory/p4-local-producer-record.json',
+        256 * 1024,
+        scope['producer_record_sha256']! as String,
+      );
+      pinned(
+        'bin/internal/shorebird_artifact_trust.json',
+        64 * 1024,
+        scope['signer_policy_sha256']! as String,
+      );
+      pinned(
+        'bin/internal/shorebird_release_trust.json',
+        32 * 1024,
+        scope['release_trust_sha256']! as String,
+      );
+      pinned(
+        'bin/internal/artifact-catalog.v4.json',
+        8 * 1024 * 1024,
+        fields['catalog_sha256'],
+      );
+    } on FileSystemException {
+      invalid();
+    } on FormatException {
+      invalid();
+    }
   }
 
   /// Whether the project uses package:shorebird_code_push.

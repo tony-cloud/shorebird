@@ -8,7 +8,6 @@ import 'package:clock/clock.dart';
 import 'package:collection/collection.dart';
 import 'package:crypto/crypto.dart';
 import 'package:http/http.dart' as http;
-import 'package:http/io_client.dart';
 import 'package:meta/meta.dart';
 import 'package:path/path.dart' as p;
 import 'package:scoped_deps/scoped_deps.dart';
@@ -19,6 +18,7 @@ import 'package:shorebird_cli/src/cache_pruning.dart';
 import 'package:shorebird_cli/src/executables/executables.dart';
 import 'package:shorebird_cli/src/extensions/directory.dart';
 import 'package:shorebird_cli/src/http_client/http_client.dart';
+import 'package:shorebird_cli/src/http_client/publication_http_client.dart';
 import 'package:shorebird_cli/src/logging/logging.dart';
 import 'package:shorebird_cli/src/platform/desktop_architecture.dart';
 import 'package:shorebird_cli/src/shorebird_env.dart';
@@ -71,11 +71,8 @@ class ArtifactManager {
   // Matches the server's release artifact upload limit.
   static const _maxReleaseArtifactBytes = 2 << 30;
 
-  static http.Client _newPresignedArtifactClient() => IOClient(
-    HttpClient()
-      ..connectionTimeout = const Duration(seconds: 10)
-      ..autoUncompress = false,
-  );
+  static http.Client _newPresignedArtifactClient() =>
+      publicationHttpClient(autoUncompress: false);
 
   static final _presignedArtifactAuthority = RegExp(
     r'^https://(?:[a-z0-9._-]+|\[[0-9a-f:.]+\])(?::([0-9]+))?(?=[/?#]|$)',

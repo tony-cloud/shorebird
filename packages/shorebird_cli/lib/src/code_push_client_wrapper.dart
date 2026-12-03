@@ -18,6 +18,7 @@ import 'package:shorebird_cli/src/auth/auth.dart';
 import 'package:shorebird_cli/src/deployment_track.dart';
 import 'package:shorebird_cli/src/executables/executables.dart';
 import 'package:shorebird_cli/src/extensions/directory.dart';
+import 'package:shorebird_cli/src/http_client/publication_http_client.dart';
 import 'package:shorebird_cli/src/logging/logging.dart';
 import 'package:shorebird_cli/src/platform/desktop_architecture.dart';
 import 'package:shorebird_cli/src/platform/platform.dart';
@@ -45,6 +46,7 @@ class PatchArtifactBundle extends Equatable {
     this.variantId,
     this.licenseType,
     this.artifactKeyId,
+    this.installedSize,
   });
 
   /// The corresponding architecture.
@@ -77,6 +79,9 @@ class PatchArtifactBundle extends Equatable {
   /// Authenticated interpreter envelope key ID.
   final String? artifactKeyId;
 
+  /// Length of the reconstructed image or interpreter envelope in protocol 3.
+  final int? installedSize;
+
   @override
   List<Object?> get props => [
     arch,
@@ -89,6 +94,7 @@ class PatchArtifactBundle extends Equatable {
     variantId,
     licenseType,
     artifactKeyId,
+    installedSize,
   ];
 }
 
@@ -97,6 +103,7 @@ ScopedRef<CodePushClientWrapper> codePushClientWrapperRef = create(() {
   return CodePushClientWrapper(
     codePushClient: CodePushClient(
       httpClient: auth.client,
+      storageHttpClientFactory: publicationHttpClient,
       hostedUri: shorebirdEnv.hostedUri,
       customHeaders: {'x-cli-version': packageVersion},
     ),
@@ -1270,6 +1277,18 @@ $name artifact already exists, continuing...''');
     createArtifactProgress.complete();
   }
 
+  Future<File> _archiveApplePackage(String source) async {
+    final directory = Directory.systemTemp.createTempSync();
+    final zip = File(p.join(directory.path, '${p.basename(source)}.zip'));
+    try {
+      await ditto.archive(source: source, destination: zip.path);
+      return zip;
+    } catch (_) {
+      directory.deleteTemporarySync();
+      rethrow;
+    }
+  }
+
   /// Uploads a release .xcarchive, .app, and supplementary files to the
   /// Shorebird server.
   Future<void> createIosReleaseArtifacts({
@@ -1280,16 +1299,21 @@ $name artifact already exists, continuing...''');
     required bool isCodesigned,
     required String? podfileLockHash,
     ArtifactSigningRequest? signing,
+    bool preservePackage = false,
   }) async {
     final createArtifactProgress = logger.progress('Uploading artifacts');
-    final thinnedArchiveDirectory = await _thinXcarchive(
-      xcarchivePath: xcarchivePath,
-    );
     final File zippedArchive;
-    try {
-      zippedArchive = await thinnedArchiveDirectory.zipToTempFile();
-    } finally {
-      thinnedArchiveDirectory.parent.deleteTemporarySync();
+    if (preservePackage) {
+      zippedArchive = await _archiveApplePackage(xcarchivePath);
+    } else {
+      final thinnedArchiveDirectory = await _thinXcarchive(
+        xcarchivePath: xcarchivePath,
+      );
+      try {
+        zippedArchive = await thinnedArchiveDirectory.zipToTempFile();
+      } finally {
+        thinnedArchiveDirectory.parent.deleteTemporarySync();
+      }
     }
     try {
       await _uploadReleaseArtifact(
@@ -1337,10 +1361,12 @@ $name artifact already exists, continuing...''');
     required int releaseId,
     required String appFrameworkPath,
     ArtifactSigningRequest? signing,
+    bool preservePackage = false,
   }) async {
     final createArtifactProgress = logger.progress('Uploading artifacts');
-    final appFrameworkDirectory = Directory(appFrameworkPath);
-    final zippedAppFrameworkFile = await appFrameworkDirectory.zipToTempFile();
+    final zippedAppFrameworkFile = preservePackage
+        ? await _archiveApplePackage(appFrameworkPath)
+        : await Directory(appFrameworkPath).zipToTempFile();
     try {
       await _uploadReleaseArtifact(
         signing: signing,

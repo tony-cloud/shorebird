@@ -965,7 +965,7 @@ void main() {
             401,
             'invalid_client',
             'Unknown client',
-            'invalid_client: Unknown client',
+            'invalid_client',
           ),
           (400, 'unauthorized_client', null, 'unauthorized_client'),
         ]) {
@@ -1103,9 +1103,9 @@ void main() {
             await expectTransient(
               'Could not reach the Shorebird auth service.',
             );
-            verify(
+            verifyNever(
               () => logger.detail(any(that: contains('no route to host'))),
-            ).called(1);
+            );
           });
         });
       });
@@ -1915,6 +1915,23 @@ void main() {
 
       // Answering false here would log the user out over a bad connection,
       // which is not what a failure to get an OAuth answer means.
+      test('credential checks redact the OAuth error description', () async {
+        const sentinel = 'oauth-secret-sentinel';
+        writeCredentials();
+        answerRefreshWith(
+          oauthErrorResponse('invalid_grant', description: sentinel),
+        );
+        auth = buildAuth();
+        expect(await runWithOverrides(auth.hasValidCredentials), isFalse);
+        verify(
+          () => logger.detail(
+            'Stored credentials were rejected (invalid_grant).',
+          ),
+        ).called(1);
+        verifyNever(() => logger.detail(any(that: contains(sentinel))));
+        verifyNever(() => logger.err(any(that: contains(sentinel))));
+      });
+
       group('when the auth service gives no OAuth answer', () {
         setUp(writeCredentials);
 
@@ -2395,14 +2412,20 @@ void main() {
         test('returns null when the user cannot be fetched', () async {
           when(
             () => codePushClient.getCurrentUser(),
-          ).thenThrow(Exception('offline'));
+          ).thenThrow(Exception('profile-secret-sentinel'));
 
           expect(await fetchEmail(), isNull);
           expect(auth.isAuthenticated, isTrue);
           expect(readStoredEmail(), isNull);
           verify(
-            () => logger.detail(any(that: contains('offline'))),
+            () => logger.detail('Could not fetch the current user.'),
           ).called(1);
+          verifyNever(
+            () => logger.detail(any(that: contains('profile-secret-sentinel'))),
+          );
+          verifyNever(
+            () => logger.err(any(that: contains('profile-secret-sentinel'))),
+          );
         });
 
         test('returns null when there is no such user', () async {
@@ -2537,7 +2560,7 @@ void main() {
           await runWithOverrides(() => auth.login(prompt: (_) {}));
           stubRevocation(
             () async => http.Response(
-              '{"error":"internal_error"}',
+              '{"error":"internal_error","error_description":"sb_rt_private_echo"}',
               HttpStatus.internalServerError,
             ),
           );
@@ -2550,6 +2573,9 @@ void main() {
               any(that: contains('Token revocation failed (500)')),
             ),
           ).called(1);
+          verifyNever(
+            () => logger.detail(any(that: contains('sb_rt_private_echo'))),
+          );
         },
       );
 
@@ -2566,7 +2592,7 @@ void main() {
           expect(auth.isAuthenticated, isFalse);
           expect(File(credentialsPath).existsSync(), isFalse);
           verify(
-            () => logger.detail(any(that: contains('no internet'))),
+            () => logger.detail('Could not confirm session revocation.'),
           ).called(1);
         },
       );
