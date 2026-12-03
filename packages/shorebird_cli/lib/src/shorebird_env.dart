@@ -13,6 +13,7 @@ import 'package:shorebird_cli/src/config/shorebird_yaml.dart';
 import 'package:shorebird_cli/src/json_output.dart';
 import 'package:shorebird_cli/src/platform.dart';
 import 'package:shorebird_cli/src/security_profile.dart';
+import 'package:shorebird_cli/src/shorebird_apple_boot_mount.dart';
 import 'package:shorebird_cli/src/shorebird_cli_command_runner.dart';
 import 'package:shorebird_cli/src/user_config.dart';
 import 'package:shorebird_code_push_client/shorebird_code_push_client.dart';
@@ -68,6 +69,7 @@ const defaultConsoleUrl = 'http://localhost:8080';
 const _localP4Host = 'darwin-arm64';
 const _localP4Scope = 'darwin-arm64-android-arm64-native-runtime';
 const _appleP4Scope = 'darwin-arm64-macos-arm64-interpreter-full';
+const _appleBuildStatePath = 'flutter/bin/cache/shorebird/state';
 final _catalogDigest = RegExp(r'^[a-f0-9]{64}$');
 
 /// A Shorebird-hosted environment: a code push server, the auth service whose
@@ -213,7 +215,10 @@ class ShorebirdEnv {
   /// Compiled open-source CLI bundles place the executable under $ROOT/bin, so
   /// first look for the install metadata and fall back to the legacy layout.
   Directory get shorebirdRoot {
-    final scriptDirectory = File(platform.script.toFilePath()).parent;
+    final script = platform.script;
+    final appleRoot = _appleRootsByScript[script];
+    if (appleRoot != null) return appleRoot;
+    final scriptDirectory = File(script.toFilePath()).parent;
     var candidate = scriptDirectory;
 
     while (true) {
@@ -292,18 +297,56 @@ class ShorebirdEnv {
   /// The enrolled account's writable state within a protected Apple install.
   Directory? get appleBuildState {
     final root = shorebirdRoot;
-    final scope = File(
-      p.join(root.path, '.shorebird-install', 'local-scope.json'),
-    );
-    if (!scope.existsSync() || !hasProtectedMacosInterpreter) return null;
-    return Directory(p.join(root.path, 'flutter/bin/cache/shorebird/state'));
+    if (!_claimsProtectedAppleInstall(root)) return null;
+    _assertProtectedAppleInstall();
+    return Directory(p.join(root.path, _appleBuildStatePath));
+  }
+
+  bool _claimsProtectedAppleInstall(Directory root) {
+    final script = platform.script;
+    if (_appleRootsByScript.containsKey(script)) return true;
+    bool claims(String relative, String marker, int limit) {
+      final file = File(p.join(root.path, relative));
+      return file.existsSync() &&
+          file.lengthSync() <= limit &&
+          file.readAsStringSync().contains(marker);
+    }
+
+    final hasClaim =
+        claims(
+          'bin/internal/shorebird_dart_sdk.pins',
+          'local_scope $_appleP4Scope',
+          16 * 1024,
+        ) ||
+        claims(
+          '.shorebird-install/local-scope.json',
+          _appleP4Scope,
+          16 * 1024,
+        ) ||
+        claims(
+          '.shorebird-install/cache-authority.json',
+          'shorebird-apple-immutable-v1',
+          1024,
+        );
+    if (hasClaim) _appleRootsByScript[script] = root;
+    return hasClaim;
+  }
+
+  void _assertProtectedAppleInstall() {
+    if (!hasProtectedMacosInterpreter) {
+      throw const ToolchainSecurityException(
+        'The protected Apple authority requires its installed scope.',
+      );
+    }
   }
 
   ({String digest, String? scope})? _artifactPins() {
-    final security = ToolchainSecurity.load(shorebirdRoot);
-    if (!security.profile.isHardened) return null;
+    final root = shorebirdRoot;
+    final appleRequired = _claimsProtectedAppleInstall(root);
+    final security = ToolchainSecurity.load(root);
+    if (!security.profile.isHardened && !appleRequired) return null;
     final lock = File(
-      p.join(shorebirdRoot.path, 'bin', 'internal', 'shorebird_dart_sdk.pins'),
+      p.join(root.path, 'bin', 'internal', 'shorebird_dart_sdk.pins'),
     );
     Never invalid() => throw ToolchainSecurityException(
       '${lock.path} is missing or disagrees with the installed toolchain.',
@@ -328,7 +371,9 @@ class ShorebirdEnv {
     }
     final digest = fields['catalog_sha256'];
     final local = fields['contract_version'] == '3';
-    if (fields['schema'] != 'open-shorebird.dart-sdk-lock' ||
+    if (!security.profile.isHardened ||
+        (appleRequired && fields['local_scope'] != _appleP4Scope) ||
+        fields['schema'] != 'open-shorebird.dart-sdk-lock' ||
         (!local && fields['contract_version'] != '2') ||
         fields['security_profile'] != security.profile.value ||
         fields['toolchain_id'] != security.toolchainId ||
@@ -545,16 +590,45 @@ class ShorebirdEnv {
         final authority = pinned('$directory/cache-authority.json', 1024, null);
         const verifier = 'bin/internal/shorebird_sdk_members.pl';
         pinned(verifier, 64 * 1024, null);
-        _checkAppleInstallOwnership(root, protectedPaths, authority, invalid);
-        final verificationKey = '${root.path}\t$scopeSha\t$authority';
-        if (!_verifiedAppleInstalls.contains(verificationKey)) {
-          final checked = Process.runSync('/usr/bin/perl', [
+        protectedPaths.addAll([
+          for (final name in [
+            'flutter/bin/flutter',
+            'flutter/bin/dart',
+            'flutter/bin/internal/shared.sh',
+            'flutter/bin/internal/shorebird_bootstrap.sh',
+            'flutter/bin/internal/shorebird_sdk_members.pl',
+            'flutter/bin/cache/dart-sdk/bin/dart',
+          ])
+            p.join(root.path, name),
+        ]);
+        if (!shorebirdAppleMountsValid(root.path, [
+          ...protectedPaths,
+          p.join(root.path, _appleBuildStatePath),
+        ])) {
+          _verifiedAppleInstalls.remove(root.path);
+          throw const ToolchainSecurityException(
+            'Select a protected Apple installation on the boot Data volume.',
+          );
+        }
+        final slotIdentity = _checkAppleInstallOwnership(
+          root,
+          protectedPaths,
+          authority,
+          invalid,
+        );
+        final verificationKey = (slotIdentity, scopeSha, authority);
+        if (_verifiedAppleInstalls[root.path] != verificationKey) {
+          _verifiedAppleInstalls.remove(root.path);
+          final checked = Process.runSync('/usr/bin/env', [
+            '-i',
+            'LC_ALL=C',
+            '/usr/bin/perl',
             p.join(root.path, verifier),
             root.path,
             '--apple',
           ], includeParentEnvironment: false);
           if (checked.exitCode != 0) invalid();
-          _verifiedAppleInstalls.add(verificationKey);
+          _verifiedAppleInstalls[root.path] = verificationKey;
         }
       }
     } on FileSystemException {
@@ -564,9 +638,10 @@ class ShorebirdEnv {
     }
   }
 
-  static final _verifiedAppleInstalls = <String>{};
+  static final _appleRootsByScript = <Uri, Directory>{};
+  static final _verifiedAppleInstalls = <String, (String, String, String)>{};
 
-  static void _checkAppleInstallOwnership(
+  static String _checkAppleInstallOwnership(
     Directory root,
     Set<String> protectedPaths,
     String authority,
@@ -587,18 +662,30 @@ class ShorebirdEnv {
       }
     }
     final paths = {...protectedPaths, ...parents}.toList();
-    final stat = Process.runSync('/usr/bin/stat', ['-f', '%u', ...paths]);
+    final statePath = p.join(root.path, _appleBuildStatePath);
+    final stat = Process.runSync('/usr/bin/stat', [
+      '-f',
+      '%d %i %u %p',
+      ...paths,
+      statePath,
+    ]);
     final current = Process.runSync('/usr/bin/id', ['-u']);
-    final owners = (stat.stdout as String).trim().split('\n');
+    final identities = (stat.stdout as String).trim().split('\n');
+    final rootOwned = RegExp(r'^[0-9]+ [0-9]+ 0 [0-7]+$');
+    final stateIdentity = RegExp(
+      r'^[0-9]+ [0-9]+ ([1-9][0-9]*) 40700$',
+    ).firstMatch(identities.last);
     final enrolled = RegExp(
       r'^\{"build_uid":([1-9][0-9]*),"layout":"shorebird-apple-immutable-v1",'
       r'"schema_version":1\}$',
     ).firstMatch(authority);
     if (stat.exitCode != 0 ||
         current.exitCode != 0 ||
-        owners.length != paths.length ||
-        owners.any((owner) => owner != '0') ||
+        identities.length != paths.length + 1 ||
+        !identities.take(paths.length).every(rootOwned.hasMatch) ||
+        stateIdentity == null ||
         enrolled == null ||
+        stateIdentity[1] != enrolled[1] ||
         enrolled[1] != (current.stdout as String).trim()) {
       invalid();
     }
@@ -611,6 +698,15 @@ class ShorebirdEnv {
         ).hasMatch(acl.stdout as String)) {
       invalid();
     }
+    final stateAcl = Process.runSync('/bin/ls', ['-lde', statePath]);
+    if (stateAcl.exitCode != 0 ||
+        RegExp(
+          r'^\s+\d+: ',
+          multiLine: true,
+        ).hasMatch(stateAcl.stdout as String)) {
+      invalid();
+    }
+    return identities.join('\n');
   }
 
   /// Whether the project uses package:shorebird_code_push.
@@ -629,11 +725,14 @@ class ShorebirdEnv {
 
   /// Resolves the checkout for [revision] within the installed toolchain.
   Directory flutterDirectoryForRevision(String revision) {
-    if (!ToolchainSecurity.load(shorebirdRoot).profile.isHardened) {
+    final root = shorebirdRoot;
+    if (_claimsProtectedAppleInstall(root)) {
+      _assertProtectedAppleInstall();
+    } else if (!ToolchainSecurity.load(root).profile.isHardened) {
       return Directory(p.join(flutterCacheDirectory.path, revision));
     }
     _assertPinnedFlutterRevision(revision);
-    return Directory(p.join(shorebirdRoot.path, 'flutter'));
+    return Directory(p.join(root.path, 'flutter'));
   }
 
   /// Flutter's framework version from the protected installation metadata.

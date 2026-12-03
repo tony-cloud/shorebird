@@ -12,6 +12,7 @@ import 'package:shorebird_cli/src/cache.dart';
 import 'package:shorebird_cli/src/engine_config.dart';
 import 'package:shorebird_cli/src/platform.dart';
 import 'package:shorebird_cli/src/security_profile.dart';
+import 'package:shorebird_cli/src/shorebird_apple_boot_mount.dart';
 import 'package:shorebird_cli/src/shorebird_env.dart';
 import 'package:shorebird_cli/src/shorebird_process.dart';
 
@@ -254,6 +255,9 @@ Future<String> _resolveSignedTool(
     };
     if (!p.equals(path, p.join(root.path, member))) {
       fail('the resolver path differs from the protected Apple tool path.');
+    }
+    if (!shorebirdAppleMountsValid(shorebirdEnv.shorebirdRoot.path, [path])) {
+      fail('the protected Apple tool must be on the boot Data volume.');
     }
   }
   try {

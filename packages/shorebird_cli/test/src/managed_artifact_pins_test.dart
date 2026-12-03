@@ -15,8 +15,82 @@ import 'helpers.dart';
 
 String digest(String value) => sha256.convert(utf8.encode(value)).toString();
 
+class _AdmittedAppleEnv extends ShorebirdEnv {
+  const _AdmittedAppleEnv();
+
+  @override
+  bool get hasProtectedMacosInterpreter => true;
+}
+
 void main() {
   useTempWorkingDirectory();
+  test('an Apple install claim gates both selected SDK launchers', () {
+    final root = Directory(p.absolute('managed'));
+    void file(String name, String contents) {
+      File(p.join(root.path, name))
+        ..createSync(recursive: true)
+        ..writeAsStringSync(contents);
+    }
+
+    const revision = 'eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee';
+    file('bin/internal/flutter.version', revision);
+    file(
+      'bin/internal/toolchain_security.json',
+      jsonEncode({
+        'schema': 'open-shorebird.toolchain-security',
+        'contract_version': 2,
+        'security_profile': 'hardened',
+        'toolchain_id': 'sha256:${'a' * 64}',
+        'development_exceptions': false,
+        'release_root': 'cm9vdA==',
+        'min_delegations_version': 2,
+      }),
+    );
+    final platform = TestNativePlatform(
+      operatingSystem: 'macos',
+      script: Uri.file(p.join(root.path, 'bin', 'cache', 'shorebird.snapshot')),
+    );
+    final overrides = {platformRef.overrideWith(() => platform)};
+    const env = ShorebirdEnv();
+    expect(
+      runScoped(() => env.flutterBinaryFile, values: overrides).existsSync(),
+      isFalse,
+    );
+    file(
+      '.shorebird-install/cache-authority.json',
+      '{"layout":"shorebird-apple-immutable-v1"}',
+    );
+    final invalid = throwsA(isA<ToolchainSecurityException>());
+    expect(
+      () => runScoped(() => env.flutterBinaryFile, values: overrides),
+      invalid,
+    );
+    File(
+      p.join(root.path, '.shorebird-install/cache-authority.json'),
+    ).deleteSync();
+    final version = File(p.join(root.path, 'bin/internal/flutter.version'))
+      ..deleteSync();
+    expect(
+      runScoped(() => env.shorebirdRoot.path, values: overrides),
+      root.path,
+    );
+    version.writeAsStringSync(revision);
+    File(
+      p.join(root.path, 'bin/internal/toolchain_security.json'),
+    ).deleteSync();
+    expect(
+      () => runScoped(() => env.dartBinaryFile, values: overrides),
+      invalid,
+    );
+    // A successful Apple verification selects the protected launcher even
+    // when the descriptor no longer claims a hardened install.
+    const admitted = _AdmittedAppleEnv();
+    expect(
+      runScoped(() => admitted.dartBinaryFile.path, values: overrides),
+      p.join(root.path, 'flutter', 'bin', 'dart'),
+    );
+  });
+
   test('v3 catalog selection requires protected local P4 metadata', () {
     const host = 'darwin-arm64';
     const scopeName = 'darwin-arm64-android-arm64-native-runtime';
