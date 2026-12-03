@@ -18,6 +18,7 @@ import 'package:shorebird_cli/src/extensions/directory.dart';
 import 'package:shorebird_cli/src/logging/logging.dart';
 import 'package:shorebird_cli/src/platform.dart';
 import 'package:shorebird_cli/src/platform/platform.dart';
+import 'package:shorebird_cli/src/security_profile.dart';
 import 'package:shorebird_cli/src/selection_v3/producer.dart';
 import 'package:shorebird_code_push_protocol/selection_v3.dart';
 import 'package:shorebird_cli/src/release_type.dart';
@@ -351,7 +352,10 @@ $_interpreterPlatform interpreter patch payload must be Dart bytecode data, not 
       return build();
     }
     if (interpreterTargetOS == 'macos') {
-      validateMacosFullReplacementBuildArgs(buildArgs);
+      validateMacosFullReplacementBuildArgs(
+        buildArgs,
+        managed: toolchainSecurity.profile.isHardened,
+      );
     }
     if (obfuscate) {
       logger.err(

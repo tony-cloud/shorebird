@@ -1,4 +1,5 @@
 // cspell:words revis precaches ENOTEMPTY
+import 'dart:convert';
 import 'dart:io';
 
 import 'package:clock/clock.dart';
@@ -1228,6 +1229,55 @@ origin/flutter_release/3.10.6''';
           p.join(targetDirectory.path, ShorebirdFlutter.precacheStampName),
         );
       });
+
+      test(
+        'verifies only the installed Apple revision even with a cache stamp',
+        () async {
+          File(
+              p.join(
+                shorebirdRoot.path,
+                'bin/internal/toolchain_security.json',
+              ),
+            )
+            ..createSync(recursive: true)
+            ..writeAsStringSync(
+              jsonEncode({
+                'schema': 'open-shorebird.toolchain-security',
+                'contract_version': 2,
+                'toolchain_id': 'sha256:${'a' * 64}',
+                'security_profile': 'hardened',
+                'development_exceptions': false,
+                'release_root': 'cm9vdA==',
+                'min_delegations_version': 2,
+              }),
+            );
+          createCheckout();
+          final state = Directory(
+            p.join(targetDirectory.path, 'bin/cache/shorebird/state'),
+          )..createSync(recursive: true);
+          final advisory = File(p.join(state.path, 'cli-precache.stamp'))
+            ..writeAsStringSync('old');
+          when(() => shorebirdEnv.appleBuildState).thenReturn(state);
+          const args = [
+            '--no-version-check',
+            'precache',
+            '--macos',
+            '--offline',
+          ];
+          await runWithOverrides(
+            () => shorebirdFlutter.installRevision(revision: revision),
+          );
+          verify(
+            () => process.run(
+              'flutter',
+              args,
+              workingDirectory: targetDirectory.path,
+            ),
+          ).called(1);
+          expect(advisory.readAsStringSync(), 'old');
+          verifyZeroInteractions(git);
+        },
+      );
 
       test('does nothing if the revision is already installed', () async {
         createCheckout();

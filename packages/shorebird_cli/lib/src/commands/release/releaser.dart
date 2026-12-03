@@ -21,6 +21,7 @@ import 'package:shorebird_cli/src/logging/logging.dart';
 import 'package:shorebird_cli/src/metadata/metadata.dart';
 import 'package:shorebird_cli/src/platform/platform.dart';
 import 'package:shorebird_cli/src/release_type.dart';
+import 'package:shorebird_cli/src/security_profile.dart';
 import 'package:shorebird_cli/src/shorebird_env.dart';
 import 'package:shorebird_cli/src/shorebird_flutter.dart';
 import 'package:shorebird_cli/src/split_debug_info.dart';
@@ -272,7 +273,10 @@ To change the version of this release, change your app's version in your pubspec
             'profile; body-only and additive profiles are unsupported.',
           );
         }
-        validateMacosFullReplacementBuildArgs(buildArgs);
+        validateMacosFullReplacementBuildArgs(
+          buildArgs,
+          managed: toolchainSecurity.profile.isHardened,
+        );
       }
       await shorebirdFlutter.refreshVersionMetadata();
       final bytecodeBuilder = IosBytecodeBuilder(

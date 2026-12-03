@@ -7,7 +7,10 @@ import 'package:path/path.dart' as p;
 import 'package:scoped_deps/scoped_deps.dart';
 import 'package:shorebird_cli/src/artifact_builder/artifact_builder.dart';
 import 'package:shorebird_cli/src/engine_config.dart';
+import 'package:shorebird_cli/src/platform.dart';
+import 'package:shorebird_cli/src/security_profile.dart';
 import 'package:shorebird_cli/src/shorebird_artifacts.dart';
+import 'package:shorebird_cli/src/shorebird_env.dart';
 import 'package:shorebird_cli/src/shorebird_process.dart';
 
 /// The resolver used by full-replacement releases and patches.
@@ -18,7 +21,10 @@ IosReplacementHostResolver get iosReplacementHostResolver =>
     read(iosReplacementHostResolverRef);
 
 /// Returns the explicit single architecture; never shrinks a universal request.
-String validateMacosFullReplacementBuildArgs(List<String> args) {
+String validateMacosFullReplacementBuildArgs(
+  List<String> args, {
+  bool managed = false,
+}) {
   final architectures = <String>[];
   for (var index = 0; index < args.length; index++) {
     final arg = args[index];
@@ -37,6 +43,27 @@ String validateMacosFullReplacementBuildArgs(List<String> args) {
       'macOS full replacement requires explicit '
       '--target-platform=darwin-arm64 or darwin-x64 without obfuscation; '
       'universal and implicit architecture selection are unsupported.',
+    );
+  }
+  if (managed &&
+      (architectures.single != 'darwin-arm64' ||
+          args.any(
+            (arg) =>
+                arg.startsWith('--local-engine') ||
+                arg.startsWith('--release=') ||
+                const {
+                  '--debug',
+                  '--profile',
+                  '--jit-release',
+                  '--no-release',
+                  '--no-debug',
+                  '--no-profile',
+                  '--no-jit-release',
+                }.contains(arg.split('=').first),
+          ))) {
+    throw ArtifactBuildException(
+      'The managed macOS interpreter requires a release build for explicit '
+      'darwin-arm64 using its pinned engine.',
     );
   }
   return architectures.single == 'darwin-x64' ? 'x64' : 'arm64';
@@ -148,7 +175,24 @@ class IosReplacementHostResolver {
         'Unsupported full-replacement Apple target.',
       );
     }
-    _validateLocalProductConfiguration(targetOS, targetArch);
+    final managed = targetOS == 'macos' && toolchainSecurity.profile.isHardened;
+    if (managed) {
+      if (targetArch != 'arm64' ||
+          engineConfig.localEngine != null ||
+          engineConfig.localEngineSrcPath != null ||
+          engineConfig.localEngineHost != null ||
+          const ['FLUTTER_ENGINE', 'FLUTTER_PREBUILT_ENGINE_VERSION'].any(
+            (name) => platform.environment[name]?.isNotEmpty ?? false,
+          ) ||
+          !shorebirdEnv.hasProtectedMacosInterpreter) {
+        throw ArtifactBuildException(
+          'macOS full replacement requires the protected ARM64 interpreter '
+          'installation. Remove local engine overrides and select ARM64.',
+        );
+      }
+    } else {
+      _validateLocalProductConfiguration(targetOS, targetArch);
+    }
     final files = <String, File>{
       'engine': await _artifact(
         targetOS == 'macos'
@@ -175,6 +219,12 @@ class IosReplacementHostResolver {
         );
       }
     }
+    final fingerprints = <String, String>{};
+    for (final entry in files.entries) {
+      fingerprints[entry.key] =
+          (await sha256.bind(entry.value.openRead()).first).toString();
+    }
+    if (managed) _checkManagedMacosMembers(files, fingerprints);
     final snapshotVersion = await _version(files['gen_snapshot']!);
     final runtimeVersion = await _version(files['dartaotruntime']!);
     if (snapshotVersion != runtimeVersion) {
@@ -209,11 +259,6 @@ class IosReplacementHostResolver {
         'the matching full-replacement compiler snapshot.',
       );
     }
-    final fingerprints = <String, String>{};
-    for (final entry in files.entries) {
-      fingerprints[entry.key] =
-          (await sha256.bind(entry.value.openRead()).first).toString();
-    }
     return IosReplacementHost(
       targetOS: targetOS,
       targetArch: targetArch,
@@ -227,6 +272,101 @@ class IosReplacementHostResolver {
           key: fingerprints[key]!,
       },
     );
+  }
+
+  void _checkManagedMacosMembers(
+    Map<String, File> files,
+    Map<String, String> fingerprints,
+  ) {
+    Never invalid(String item) => throw ArtifactBuildException(
+      'The macOS $item differs from its signed ARM64 toolchain member.',
+    );
+    final root = shorebirdEnv.shorebirdRoot;
+    final catalogFile = File(
+      p.join(root.path, 'bin/internal/artifact-catalog.v4.json'),
+    );
+    final catalogBytes = catalogFile.readAsBytesSync();
+    if (sha256.convert(catalogBytes).toString() !=
+        shorebirdEnv.artifactCatalogSha256) {
+      invalid('catalog');
+    }
+    final catalog =
+        jsonDecode(utf8.decode(catalogBytes)) as Map<String, Object?>;
+    final entries = <String, Map<String, Object?>>{
+      for (final row
+          in (catalog['artifacts']! as List<Object?>)
+              .cast<Map<String, Object?>>())
+        row['path']! as String: row,
+    };
+    const prefix = r'flutter_infra_release/flutter/$engine/';
+    const apple =
+        '${prefix}darwin-arm64-release/shorebird-interpreter-full.zip';
+    const sdk = '${prefix}dart-sdk-darwin-arm64.zip';
+    const product = '${prefix}flutter_patched_sdk_product.zip';
+    final index = <String, Set<String>>{};
+    for (final (key, route, member) in const <(String, String, String)>[
+      (
+        'engine',
+        apple,
+        'FlutterMacOS.xcframework/macos-arm64/'
+            'FlutterMacOS.framework/Versions/A/FlutterMacOS',
+      ),
+      ('gen_snapshot', apple, 'gen_snapshot_arm64'),
+      ('platform', product, 'flutter_patched_sdk_product/platform_strong.dill'),
+      ('dartaotruntime', sdk, 'dart-sdk/bin/dartaotruntime'),
+      (
+        'dart2bytecode',
+        sdk,
+        'dart-sdk/bin/snapshots/dart2bytecode.dart.snapshot',
+      ),
+    ]) {
+      final file = files[key]!;
+      final pin = entries[route]?['members'];
+      if (pin is! Map<String, Object?> ||
+          pin['sha256'] is! String ||
+          !RegExp(r'^[0-9a-f]{64}$').hasMatch(pin['sha256']! as String) ||
+          pin['size'] is! int ||
+          (pin['size']! as int) > 32 * 1024 * 1024 ||
+          FileSystemEntity.typeSync(file.path, followLinks: false) !=
+              FileSystemEntityType.file) {
+        invalid(key);
+      }
+      final rows = index.putIfAbsent(route, () {
+        final digest = pin['sha256']! as String;
+        final members = File(
+          p.join(root.path, 'flutter/bin/internal/members/$digest.tsv'),
+        );
+        if (FileSystemEntity.typeSync(members.path, followLinks: false) !=
+                FileSystemEntityType.file ||
+            members.lengthSync() != pin['size']) {
+          invalid(key);
+        }
+        final bytes = members.readAsBytesSync();
+        if (sha256.convert(bytes).toString() != digest) invalid(key);
+        return utf8.decode(bytes).split('\n').toSet();
+      });
+      if (!rows.contains(
+        'F\t${file.lengthSync()}\t${fingerprints[key]}\t$member',
+      )) {
+        invalid(key);
+      }
+      if (key == 'engine' || key == 'gen_snapshot' || key == 'dartaotruntime') {
+        final handle = file.openSync();
+        try {
+          final bytes = handle.readSync(32);
+          final header = ByteData.sublistView(bytes);
+          if (bytes.length != 32 ||
+              header.getUint32(0, Endian.little) != 0xfeedfacf ||
+              header.getUint32(4, Endian.little) != 0x0100000c ||
+              header.getUint32(12, Endian.little) !=
+                  (key == 'engine' ? 6 : 2)) {
+            invalid(key);
+          }
+        } finally {
+          handle.closeSync();
+        }
+      }
+    }
   }
 
   Future<File> _artifact(ShorebirdArtifact artifact) async =>
@@ -255,8 +395,8 @@ class IosReplacementHostResolver {
     if (engineConfig.localEngine == null) {
       if (targetOS == 'macos') {
         throw ArtifactBuildException(
-          'macOS full replacement requires a verified local engine; hosted '
-          'capability artifacts are not available.',
+          'macOS full replacement requires the protected ARM64 interpreter '
+          'installation or a verified development engine.',
         );
       }
       return;

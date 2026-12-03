@@ -360,6 +360,10 @@ class Cache {
 
   /// The Shorebird cache directory.
   static Directory get shorebirdCacheDirectory {
+    final appleState = shorebirdEnv.appleBuildState;
+    if (appleState != null) {
+      return Directory(p.join(appleState.path, 'cli'));
+    }
     return Directory(p.join(shorebirdEnv.shorebirdRoot.path, 'bin', 'cache'));
   }
 

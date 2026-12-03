@@ -716,6 +716,7 @@ Reason: Exited with code $exitCode.''',
   /// shorebird's version of Flutter, which confuses VS Code. See
   /// https://github.com/tony-cloud/shorebird/issues/1101 for more info.
   Future<void> _systemFlutterPubGet() async {
+    if (shorebirdEnv.appleBuildState != null) return;
     const executable = 'flutter';
     if (osInterface.which(executable) == null) {
       // If the user doesn't have Flutter on their PATH, then we can't run

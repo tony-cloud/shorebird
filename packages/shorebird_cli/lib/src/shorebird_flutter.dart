@@ -277,6 +277,22 @@ class ShorebirdFlutter {
             'Repair the selected toolchain with the authenticated installer.',
       );
     }
+    if (managed && shorebirdEnv.appleBuildState != null) {
+      final result = await process.run(
+        executable,
+        ['--no-version-check', 'precache', '--macos', '--offline'],
+        workingDirectory: targetDirectory.path,
+      );
+      if (result.exitCode != ExitCode.success.code) {
+        final stderr = '${result.stderr}'.trim();
+        throw CacheCorruptedException(
+          'The protected Apple SDK failed verification: $stderr.',
+          remedy:
+              'Repair the selected toolchain with the authenticated installer.',
+        );
+      }
+      return;
+    }
     final precacheStamp = File(
       p.join(
         targetDirectory.path,

@@ -1,20 +1,29 @@
 import 'dart:convert';
+import 'dart:ffi' show Abi;
 import 'dart:io';
+import 'dart:typed_data';
 
 import 'package:crypto/crypto.dart';
 import 'package:mocktail/mocktail.dart';
 import 'package:path/path.dart' as p;
 import 'package:scoped_deps/scoped_deps.dart';
+import 'package:shorebird_cli/src/abi.dart';
 import 'package:shorebird_cli/src/artifact_builder/artifact_builder.dart';
 import 'package:shorebird_cli/src/artifact_builder/ios_replacement_host.dart';
 import 'package:shorebird_cli/src/engine_config.dart';
 import 'package:shorebird_cli/src/security_profile.dart';
 import 'package:shorebird_cli/src/shorebird_artifacts.dart';
+import 'package:shorebird_cli/src/shorebird_env.dart';
 import 'package:shorebird_cli/src/shorebird_process.dart';
 import 'package:test/test.dart';
 
 import '../helpers.dart';
 import '../mocks.dart';
+
+class _Arm64Host extends LocalAbi {
+  @override
+  Abi get current => Abi.macosArm64;
+}
 
 void main() {
   useTempWorkingDirectory();
@@ -143,6 +152,41 @@ void main() {
       final patch = host(runtime: 'macos_x64');
       expect(release.hostAbi, patch.hostAbi);
       patch.validateReleased(release.manifest);
+    });
+
+    test('managed macOS requires PRODUCT before compiling a baseline', () {
+      const arm64 = '--target-platform=darwin-arm64';
+      expect(
+        validateMacosFullReplacementBuildArgs(
+          [arm64, '--release', '--extra-front-end-options=--verbosity=error'],
+          managed: true,
+        ),
+        'arm64',
+      );
+      for (final flag in [
+        '--debug',
+        '--profile',
+        '--jit-release',
+        '--no-release',
+        '--no-profile',
+        '--release=false',
+        '--local-engine=other',
+      ]) {
+        expect(
+          () => validateMacosFullReplacementBuildArgs([
+            arm64,
+            flag,
+          ], managed: true),
+          throwsA(isA<ArtifactBuildException>()),
+          reason: flag,
+        );
+      }
+      expect(
+        () => validateMacosFullReplacementBuildArgs([
+          '--target-platform=darwin-x64',
+        ], managed: true),
+        throwsA(isA<ArtifactBuildException>()),
+      );
     });
 
     test('validates the immutable release native artifacts and version', () {
@@ -345,6 +389,247 @@ void main() {
       await expectLater(resolve(), throwsA(isA<ArtifactBuildException>()));
       verifyZeroInteractions(process);
     });
+
+    test(
+      'hardened macOS rejects unprotected scope, x64 and local engines',
+      () async {
+        final env = MockShorebirdEnv();
+        when(() => env.hasProtectedMacosInterpreter).thenReturn(false);
+        final hardened = ToolchainSecurity(
+          profile: SecurityProfile.hardened,
+          toolchainId: 'sha256:${'a' * 64}',
+          developmentExceptions: false,
+        );
+        Future<IosReplacementHost> hardenedResolve(
+          EngineConfig config,
+          String arch,
+        ) => runScoped(
+          () => resolver.resolve(targetOS: 'macos', targetArch: arch),
+          values: {
+            toolchainSecurityRef.overrideWith(() => hardened),
+            shorebirdEnvRef.overrideWith(() => env),
+            engineConfigRef.overrideWith(() => config),
+            processRef.overrideWith(() => process),
+          },
+        );
+        final failure = throwsA(isA<ArtifactBuildException>());
+        await expectLater(
+          hardenedResolve(const EngineConfig.empty(), 'arm64'),
+          failure,
+        );
+        when(() => env.hasProtectedMacosInterpreter).thenReturn(true);
+        await expectLater(
+          hardenedResolve(const EngineConfig.empty(), 'x64'),
+          failure,
+        );
+        await expectLater(
+          hardenedResolve(
+            const EngineConfig(
+              localEngineSrcPath: 'engine',
+              localEngine: 'release',
+              localEngineHost: 'host_release',
+            ),
+            'arm64',
+          ),
+          failure,
+        );
+        verifyZeroInteractions(process);
+      },
+    );
+
+    test(
+      'scoped macOS verifies signed members before compiler use',
+      () async {
+        final env = MockShorebirdEnv();
+        final root = Directory(p.absolute('managed'));
+        final flutter = Directory(p.join(root.path, 'flutter'));
+        final id = 'sha256:${'a' * 64}';
+        final hardened = ToolchainSecurity(
+          profile: SecurityProfile.hardened,
+          toolchainId: id,
+          developmentExceptions: false,
+        );
+        String digest(List<int> bytes) => sha256.convert(bytes).toString();
+        const prefix = r'flutter_infra_release/flutter/$engine/';
+        const apple =
+            '${prefix}darwin-arm64-release/shorebird-interpreter-full.zip';
+        const sdk = '${prefix}dart-sdk-darwin-arm64.zip';
+        final members = {
+          ShorebirdArtifact.macosEngineBinary: (
+            'macos-full-engine',
+            apple,
+            'FlutterMacOS.xcframework/macos-arm64/'
+                'FlutterMacOS.framework/Versions/A/FlutterMacOS',
+            6,
+          ),
+          ShorebirdArtifact.genSnapshotMacosFullReplacementArm64: (
+            'macos-full-gen-snapshot',
+            apple,
+            'gen_snapshot_arm64',
+            2,
+          ),
+          ShorebirdArtifact.dartAotRuntime: (
+            'dart-aot-runtime',
+            sdk,
+            'dart-sdk/bin/dartaotruntime',
+            2,
+          ),
+          ShorebirdArtifact.dart2BytecodeSnapshot: (
+            'dart2bytecode',
+            sdk,
+            'dart-sdk/bin/snapshots/dart2bytecode.dart.snapshot',
+            0,
+          ),
+          ShorebirdArtifact.flutterProductPlatformDill: (
+            'flutter-product-platform-dill',
+            '${prefix}flutter_patched_sdk_product.zip',
+            'flutter_patched_sdk_product/platform_strong.dill',
+            0,
+          ),
+        };
+        final catalog = File(
+          p.join(root.path, 'bin/internal/artifact-catalog.v4.json'),
+        )..createSync(recursive: true);
+        when(() => env.hasProtectedMacosInterpreter).thenReturn(true);
+        when(() => env.shorebirdRoot).thenReturn(root);
+        when(() => env.flutterDirectory).thenReturn(flutter);
+        when(() => env.appleBuildState).thenReturn(
+          Directory(p.join(flutter.path, 'bin/cache/shorebird/state')),
+        );
+        when(
+          () => env.artifactCatalogSha256,
+        ).thenAnswer((_) => digest(catalog.readAsBytesSync()));
+        for (final entry in members.entries) {
+          final (tool, route, member, filetype) = entry.value;
+          final relative = switch (route) {
+            apple => 'bin/cache/artifacts/engine/darwin-x64-release/$member',
+            sdk => 'bin/cache/$member',
+            _ => 'bin/cache/artifacts/engine/common/$member',
+          };
+          final file = File(p.join(flutter.path, relative))
+            ..createSync(recursive: true);
+          files[entry.key] = file;
+          if (filetype == 0) {
+            file.writeAsStringSync(tool);
+          } else {
+            final header = ByteData(32)
+              ..setUint32(0, 0xfeedfacf, Endian.little)
+              ..setUint32(4, 0x0100000c, Endian.little)
+              ..setUint32(12, filetype, Endian.little);
+            file.writeAsBytesSync(header.buffer.asUint8List());
+            if (filetype == 2 && !Platform.isWindows) {
+              expect(
+                Process.runSync('/bin/chmod', ['+x', file.path]).exitCode,
+                0,
+              );
+            }
+          }
+          when(
+            () => process.run('flutter', [
+              '--no-version-check',
+              'shorebird-resolve-artifacts',
+              '--tool',
+              tool,
+              '--host',
+              'darwin-arm64',
+              if (entry.value.$2 == apple) ...['--target', 'arm64'],
+            ], runInShell: false),
+          ).thenAnswer(
+            (_) async => ShorebirdProcessResult(
+              exitCode: 0,
+              stderr: '',
+              stdout: jsonEncode({
+                'toolchain_id': id,
+                'catalog_sha256': digest(catalog.readAsBytesSync()),
+                'host': 'darwin-arm64',
+                'path': file.path,
+                'sha256': digest(file.readAsBytesSync()),
+                'size': file.lengthSync(),
+              }),
+            ),
+          );
+        }
+        void writeCatalog() {
+          final indexes = <String, List<String>>{};
+          for (final entry in members.entries) {
+            final (_, route, member, _) = entry.value;
+            final file = files[entry.key]!;
+            final hash = digest(file.readAsBytesSync());
+            indexes
+                .putIfAbsent(route, () => [])
+                .add('F\t${file.lengthSync()}\t$hash\t$member');
+          }
+          final rows = <Map<String, Object?>>[];
+          for (final entry in indexes.entries) {
+            final bytes = utf8.encode('${(entry.value..sort()).join('\n')}\n');
+            final hash = digest(bytes);
+            File(p.join(flutter.path, 'bin/internal/members/$hash.tsv'))
+              ..createSync(recursive: true)
+              ..writeAsBytesSync(bytes);
+            rows.add({
+              'path': entry.key,
+              'members': {'sha256': hash, 'size': bytes.length},
+            });
+          }
+          catalog.writeAsStringSync(jsonEncode({'artifacts': rows}));
+        }
+
+        writeCatalog();
+        setVersion(
+          ShorebirdArtifact.genSnapshotMacosFullReplacementArm64,
+          '$version on "macos_arm64"',
+        );
+        setVersion(
+          ShorebirdArtifact.dartAotRuntime,
+          '$version on "macos_arm64"',
+        );
+        when(
+          () => process.run(
+            files[ShorebirdArtifact.dartAotRuntime]!.path,
+            [files[ShorebirdArtifact.dart2BytecodeSnapshot]!.path, '--help'],
+            useVendedFlutter: false,
+          ),
+        ).thenAnswer(
+          (_) async => const ShorebirdProcessResult(
+            exitCode: 0,
+            stderr: '',
+            stdout:
+                '--shorebird-full-replacement --shorebird-host-abi '
+                '--source x.dart',
+          ),
+        );
+        Future<IosReplacementHost> scoped() => runScoped(
+          () => resolver.resolve(targetOS: 'macos'),
+          values: {
+            shorebirdEnvRef.overrideWith(() => env),
+            toolchainSecurityRef.overrideWith(() => hardened),
+            abiRef.overrideWith(_Arm64Host.new),
+            engineConfigRef.overrideWith(EngineConfig.empty),
+            processRef.overrideWith(() => process),
+          },
+        );
+        final host = await scoped();
+        expect(host.hostAbi, hasLength(64));
+        host.validateReleased(host.manifest);
+        setVersion(ShorebirdArtifact.dartAotRuntime, 'Dart SDK version: wrong');
+        await expectLater(scoped(), throwsA(isA<ArtifactBuildException>()));
+        setVersion(
+          ShorebirdArtifact.dartAotRuntime,
+          '$version on "macos_arm64"',
+        );
+        final compiler = files[ShorebirdArtifact.dart2BytecodeSnapshot]!;
+        final bytes = compiler.readAsBytesSync();
+        compiler.writeAsStringSync('tampered');
+        await expectLater(scoped(), throwsA(isA<ArtifactBuildException>()));
+        compiler.writeAsBytesSync(bytes);
+        final engine = files[ShorebirdArtifact.macosEngineBinary]!;
+        final header = ByteData.sublistView(engine.readAsBytesSync())
+          ..setUint32(4, 0x01000007, Endian.little);
+        engine.writeAsBytesSync(header.buffer.asUint8List());
+        writeCatalog();
+        await expectLater(scoped(), throwsA(isA<ArtifactBuildException>()));
+      },
+    );
 
     const local = EngineConfig(
       localEngineSrcPath: 'engine',

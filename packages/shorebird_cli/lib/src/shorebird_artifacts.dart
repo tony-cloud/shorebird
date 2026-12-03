@@ -35,10 +35,10 @@ enum ShorebirdArtifact {
   /// The exact device Flutter engine executable selected for iOS release.
   iosEngineBinary,
 
-  /// The selected native desktop engine for a local full-replacement build.
+  /// The selected native desktop engine for a full-replacement build.
   macosEngineBinary,
 
-  /// The same ARM64 compiler selected by Flutter LocalEngineArtifacts.
+  /// The ARM64 full-replacement snapshot compiler selected by Flutter.
   genSnapshotMacosFullReplacementArm64,
 
   /// The same x64 compiler selected by Flutter LocalEngineArtifacts.
@@ -117,11 +117,26 @@ Future<String> resolveShorebirdArtifactPath(ShorebirdArtifact artifact) async {
       null,
       false,
     ),
+    ShorebirdArtifact.macosEngineBinary
+        when shorebirdEnv.hasProtectedMacosInterpreter =>
+      (
+        'macos-full-engine',
+        'arm64',
+        false,
+      ),
+    ShorebirdArtifact.genSnapshotMacosFullReplacementArm64
+        when shorebirdEnv.hasProtectedMacosInterpreter =>
+      (
+        'macos-full-gen-snapshot',
+        'arm64',
+        true,
+      ),
     ShorebirdArtifact.macosEngineBinary ||
     ShorebirdArtifact.genSnapshotMacosFullReplacementArm64 ||
     ShorebirdArtifact.genSnapshotMacosFullReplacementX64 =>
       throw const CacheUpdateFailure(
-        'No signed hosted tool route for macOS full replacement.',
+        'macOS full replacement requires the protected ARM64 '
+        'interpreter installation.',
         retryable: false,
       ),
   };
@@ -216,11 +231,36 @@ Future<String> _resolveSignedTool(
 
   final flutterRoot = shorebirdEnv.flutterDirectory;
   final file = File(path);
+  final apple = shorebirdEnv.appleBuildState != null;
+  final root = apple && name == 'patch'
+      ? shorebirdEnv.shorebirdRoot
+      : flutterRoot;
+  if (apple) {
+    const release = 'bin/cache/artifacts/engine/darwin-x64-release';
+    final member = switch (name) {
+      'patch' => 'bin/internal/tools/patch/patch',
+      'macos-full-engine' =>
+        '$release/FlutterMacOS.xcframework/macos-arm64/'
+            'FlutterMacOS.framework/Versions/A/FlutterMacOS',
+      'macos-full-gen-snapshot' => '$release/gen_snapshot_arm64',
+      'analyze-snapshot-macos' => '$release/analyze_snapshot_arm64',
+      'dart-aot-runtime' => 'bin/cache/dart-sdk/bin/dartaotruntime',
+      'dart2bytecode' =>
+        'bin/cache/dart-sdk/bin/snapshots/dart2bytecode.dart.snapshot',
+      'flutter-product-platform-dill' =>
+        'bin/cache/artifacts/engine/common/'
+            'flutter_patched_sdk_product/platform_strong.dill',
+      _ => fail('the tool is unavailable in the protected Apple installation.'),
+    };
+    if (!p.equals(path, p.join(root.path, member))) {
+      fail('the resolver path differs from the protected Apple tool path.');
+    }
+  }
   try {
     if (FileSystemEntity.typeSync(path, followLinks: false) !=
             FileSystemEntityType.file ||
         !p.isWithin(
-          await flutterRoot.resolveSymbolicLinks(),
+          await root.resolveSymbolicLinks(),
           await file.resolveSymbolicLinks(),
         )) {
       fail(

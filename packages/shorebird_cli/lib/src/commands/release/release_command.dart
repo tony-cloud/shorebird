@@ -1267,7 +1267,10 @@ For more information see: ${supportedFlutterVersionsUrl.toLink()}''');
         );
       }
       try {
-        validateMacosFullReplacementBuildArgs(results.forwardedArgs);
+        validateMacosFullReplacementBuildArgs(
+          results.forwardedArgs,
+          managed: toolchainSecurity.profile.isHardened,
+        );
       } on ArtifactBuildException catch (error) {
         usageException(error.message);
       }

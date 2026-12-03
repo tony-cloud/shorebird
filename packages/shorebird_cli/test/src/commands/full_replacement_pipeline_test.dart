@@ -26,6 +26,7 @@ import 'package:shorebird_cli/src/logging/logging.dart';
 import 'package:shorebird_cli/src/platform.dart' as cli_platform;
 import 'package:shorebird_cli/src/platform/platform.dart';
 import 'package:shorebird_cli/src/release_type.dart';
+import 'package:shorebird_cli/src/security_profile.dart';
 import 'package:shorebird_cli/src/shorebird_env.dart';
 import 'package:shorebird_cli/src/shorebird_flutter.dart';
 import 'package:shorebird_code_push_client/shorebird_code_push_client.dart';
@@ -179,7 +180,10 @@ void pipelineTests(String targetOS, String targetArch) {
     );
   }
 
-  R scoped<R>(R Function() body) => runScoped(
+  R scoped<R>(
+    R Function() body, {
+    ToolchainSecurity security = ToolchainSecurity.legacyToolchain,
+  }) => runScoped(
     body,
     values: {
       artifactBuilderRef.overrideWith(() => builder),
@@ -189,6 +193,7 @@ void pipelineTests(String targetOS, String targetArch) {
       loggerRef.overrideWith(() => logger),
       shorebirdEnvRef.overrideWith(() => env),
       shorebirdFlutterRef.overrideWith(() => flutter),
+      toolchainSecurityRef.overrideWith(() => security),
       cli_platform.platformRef.overrideWith(
         () => TestNativePlatform(
           environment: {
@@ -607,6 +612,33 @@ void pipelineTests(String targetOS, String targetArch) {
         );
         expect(nativeEnvironments, isEmpty);
         expect(getSupplement().existsSync(), isFalse);
+      },
+    );
+  }
+
+  if (targetOS == 'macos' && targetArch == 'arm64') {
+    test(
+      'managed macOS rejects a wrong mode before baseline compilation',
+      () async {
+        when(() => args.rest).thenReturn([
+          '--target-platform=darwin-arm64',
+          '--profile',
+        ]);
+        final security = ToolchainSecurity(
+          profile: SecurityProfile.hardened,
+          toolchainId: 'sha256:${'a' * 64}',
+          developmentExceptions: false,
+        );
+        await expectLater(
+          scoped(
+            () => releaser.runReleaseBuild<void>((_, _) async {}),
+            security: security,
+          ),
+          throwsA(isA<ArtifactBuildException>()),
+        );
+        expect(compilations, isEmpty);
+        expect(nativeEnvironments, isEmpty);
+        verifyZeroInteractions(resolver);
       },
     );
   }

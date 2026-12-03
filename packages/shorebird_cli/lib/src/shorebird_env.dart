@@ -67,6 +67,7 @@ const defaultConsoleUrl = 'http://localhost:8080';
 
 const _localP4Host = 'darwin-arm64';
 const _localP4Scope = 'darwin-arm64-android-arm64-native-runtime';
+const _appleP4Scope = 'darwin-arm64-macos-arm64-interpreter-full';
 final _catalogDigest = RegExp(r'^[a-f0-9]{64}$');
 
 /// A Shorebird-hosted environment: a code push server, the auth service whose
@@ -282,7 +283,23 @@ class ShorebirdEnv {
   }
 
   /// The catalog digest supplied by the installed hardened distribution.
-  String? get artifactCatalogSha256 {
+  String? get artifactCatalogSha256 => _artifactPins()?.digest;
+
+  /// Whether the installed catalog is bound to the macOS ARM64 producer.
+  bool get hasProtectedMacosInterpreter =>
+      _artifactPins()?.scope == _appleP4Scope;
+
+  /// The enrolled account's writable state within a protected Apple install.
+  Directory? get appleBuildState {
+    final root = shorebirdRoot;
+    final scope = File(
+      p.join(root.path, '.shorebird-install', 'local-scope.json'),
+    );
+    if (!scope.existsSync() || !hasProtectedMacosInterpreter) return null;
+    return Directory(p.join(root.path, 'flutter/bin/cache/shorebird/state'));
+  }
+
+  ({String digest, String? scope})? _artifactPins() {
     final security = ToolchainSecurity.load(shorebirdRoot);
     if (!security.profile.isHardened) return null;
     final lock = File(
@@ -325,7 +342,7 @@ class ShorebirdEnv {
       invalid();
     }
     if (local) _checkLocalP4Pins(lock, fields, assets, security, invalid);
-    return digest;
+    return (digest: digest, scope: fields['local_scope']);
   }
 
   void _checkLocalP4Pins(
@@ -336,6 +353,8 @@ class ShorebirdEnv {
     Never Function() invalid,
   ) {
     final scopeSha = fields['local_scope_sha256'];
+    final scopeKind = fields['local_scope'];
+    final apple = scopeKind == _appleP4Scope;
     final id = security.toolchainId!;
     final root = shorebirdRoot;
     const lockKeys = <String>{
@@ -356,7 +375,7 @@ class ShorebirdEnv {
         security.developmentExceptions ||
         fields.length != lockKeys.length ||
         !fields.keys.every(lockKeys.contains) ||
-        fields['local_scope'] != _localP4Scope ||
+        !const {_localP4Scope, _appleP4Scope}.contains(scopeKind) ||
         scopeSha == null ||
         !_catalogDigest.hasMatch(scopeSha) ||
         <String>[
@@ -380,6 +399,7 @@ class ShorebirdEnv {
         p.basename(root.parent.path) != id.substring(7)) {
       invalid();
     }
+    final protectedPaths = <String>{root.path};
     String protectedFile(String name, int max) {
       final file = File(p.join(root.path, name));
       if (FileSystemEntity.typeSync(file.path, followLinks: false) !=
@@ -388,12 +408,14 @@ class ShorebirdEnv {
           file.lengthSync() > max) {
         invalid();
       }
+      protectedPaths.add(file.path);
       return file.readAsStringSync();
     }
 
     try {
       const directory = '.shorebird-install';
       final metadata = Directory(p.join(root.path, directory));
+      protectedPaths.add(metadata.path);
       if (<Directory>[root, metadata].any(
             (dir) =>
                 FileSystemEntity.typeSync(dir.path, followLinks: false) !=
@@ -420,6 +442,11 @@ class ShorebirdEnv {
       }
 
       pinned(p.relative(lock.path, from: root.path), 16 * 1024, null);
+      if (apple) {
+        pinned('bin/internal/toolchain_security.json', 16 * 1024, null);
+        pinned('bin/internal/shorebird_install.tsv', 256, null);
+        pinned('bin/internal/artifact-catalog.v4.json.sig', 16 * 1024, null);
+      }
       final scopeText = pinned(
         '$directory/local-scope.json',
         16 * 1024,
@@ -428,10 +455,10 @@ class ShorebirdEnv {
       final scope = jsonDecode(scopeText);
       final expected = <String, Object?>{
         'schema': 'open-shorebird.p4-local-producer-scope',
-        'contract_version': 1,
-        'scope': _localP4Scope,
+        'contract_version': apple ? 2 : 1,
+        'scope': scopeKind,
         'host': _localP4Host,
-        'target': 'android-arm64',
+        'target': apple ? 'macos-arm64' : 'android-arm64',
         'execution': 'native',
         'provenance': 'locally-controlled-build',
         'security_profile': 'hardened',
@@ -473,6 +500,10 @@ class ShorebirdEnv {
       );
       if (selection is! Map<String, Object?> ||
           selection['toolchain_id'] != id ||
+          (apple &&
+              (selection['security_profile'] != 'hardened' ||
+                  !selection.containsKey('diversification_profile_id') ||
+                  selection['diversification_profile_id'] != null)) ||
           selection['catalog_sha256'] != fields['catalog_sha256'] ||
           selection['release_root'] != security.releaseRoot ||
           selection['min_delegations_version'] is! int ||
@@ -505,9 +536,79 @@ class ShorebirdEnv {
         8 * 1024 * 1024,
         fields['catalog_sha256'],
       );
+      if (apple) {
+        pinned(
+          'flutter/bin/internal/members/${assets.single[4]}.tsv',
+          8 * 1024 * 1024,
+          assets.single[4],
+        );
+        final authority = pinned('$directory/cache-authority.json', 1024, null);
+        const verifier = 'bin/internal/shorebird_sdk_members.pl';
+        pinned(verifier, 64 * 1024, null);
+        _checkAppleInstallOwnership(root, protectedPaths, authority, invalid);
+        final verificationKey = '${root.path}\t$scopeSha\t$authority';
+        if (!_verifiedAppleInstalls.contains(verificationKey)) {
+          final checked = Process.runSync('/usr/bin/perl', [
+            p.join(root.path, verifier),
+            root.path,
+            '--apple',
+          ], includeParentEnvironment: false);
+          if (checked.exitCode != 0) invalid();
+          _verifiedAppleInstalls.add(verificationKey);
+        }
+      }
     } on FileSystemException {
       invalid();
     } on FormatException {
+      invalid();
+    }
+  }
+
+  static final _verifiedAppleInstalls = <String>{};
+
+  static void _checkAppleInstallOwnership(
+    Directory root,
+    Set<String> protectedPaths,
+    String authority,
+    Never Function() invalid,
+  ) {
+    final parents = <String>{};
+    for (final path in protectedPaths) {
+      var directory = File(path).parent;
+      while (parents.add(directory.path)) {
+        if (FileSystemEntity.typeSync(directory.path, followLinks: false) !=
+                FileSystemEntityType.directory ||
+            (directory.statSync().mode & 0x12 != 0 &&
+                (p.isWithin(root.path, directory.path) ||
+                    directory.statSync().mode & 0x200 == 0))) {
+          invalid();
+        }
+        directory = directory.parent;
+      }
+    }
+    final paths = {...protectedPaths, ...parents}.toList();
+    final stat = Process.runSync('/usr/bin/stat', ['-f', '%u', ...paths]);
+    final current = Process.runSync('/usr/bin/id', ['-u']);
+    final owners = (stat.stdout as String).trim().split('\n');
+    final enrolled = RegExp(
+      r'^\{"build_uid":([1-9][0-9]*),"layout":"shorebird-apple-immutable-v1",'
+      r'"schema_version":1\}$',
+    ).firstMatch(authority);
+    if (stat.exitCode != 0 ||
+        current.exitCode != 0 ||
+        owners.length != paths.length ||
+        owners.any((owner) => owner != '0') ||
+        enrolled == null ||
+        enrolled[1] != (current.stdout as String).trim()) {
+      invalid();
+    }
+    final acl = Process.runSync('/bin/ls', ['-lde', ...paths]);
+    if (acl.exitCode != 0 ||
+        RegExp(
+          r'^\s+\d+: .*\ballow\b.*\b'
+          r'(?:write\w*|append|delete\w*|add_file|add_subdirectory|chown)\b',
+          multiLine: true,
+        ).hasMatch(acl.stdout as String)) {
       invalid();
     }
   }
