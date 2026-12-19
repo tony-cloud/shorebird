@@ -1,11 +1,14 @@
 import 'dart:io';
+import 'dart:typed_data';
 
+import 'package:archive/archive.dart' show ArchiveException;
 import 'package:args/args.dart';
 import 'package:mason_logger/mason_logger.dart';
 import 'package:mocktail/mocktail.dart';
 import 'package:path/path.dart' as p;
 import 'package:scoped_deps/scoped_deps.dart';
 import 'package:shorebird_cli/src/artifact_manager.dart';
+import 'package:shorebird_cli/src/asset_patching/asset_patch_planner.dart';
 import 'package:shorebird_cli/src/code_push_client_wrapper.dart';
 import 'package:shorebird_cli/src/code_signer.dart';
 import 'package:shorebird_cli/src/commands/commands.dart';
@@ -16,14 +19,19 @@ import 'package:shorebird_cli/src/logging/logging.dart';
 import 'package:shorebird_cli/src/patch_diff_checker.dart';
 import 'package:shorebird_cli/src/platform/platform.dart';
 import 'package:shorebird_cli/src/release_type.dart';
+import 'package:shorebird_cli/src/rollout_schedule.dart';
+import 'package:shorebird_cli/src/shorebird_documentation.dart';
 import 'package:shorebird_cli/src/shorebird_env.dart';
-import 'package:shorebird_cli/src/third_party/flutter_tools/lib/flutter_tools.dart';
+import 'package:shorebird_cli/src/split_debug_info.dart';
+import 'package:shorebird_cli/src/symbols/sbsymbols.dart';
+import 'package:shorebird_cli/src/symbols/symbol_extractor.dart';
 import 'package:shorebird_code_push_client/shorebird_code_push_client.dart';
 import 'package:test/test.dart';
 
 import '../../fakes.dart';
 import '../../fixtures/native_selection.dart';
 import '../../helpers.dart';
+import '../../matchers.dart';
 import '../../mocks.dart';
 
 void main() {
@@ -33,6 +41,9 @@ void main() {
       registerFallbackValue(ReleasePlatform.android);
       registerFallbackValue(DeploymentTrack.stable);
       registerFallbackValue(FakeFile());
+      registerFallbackValue(FakeDirectory());
+      registerFallbackValue(SymbolImage.release);
+      registerFallbackValue(SymbolsFormat.sbsymbols);
     });
 
     group('linkPercentage', () {
@@ -46,6 +57,28 @@ void main() {
           ).linkPercentage,
           isNull,
         );
+      });
+    });
+
+    group('lowLinkPercentageWarning', () {
+      test('truncates the percentage and links to the performance docs', () {
+        final warning = Patcher.lowLinkPercentageWarning(12.345678901234567);
+        expect(warning, contains('share 12.3% of Dart code'));
+        expect(warning, contains(linkPercentageUrl));
+      });
+
+      test('does not round a value just under 20% up to 20.0%', () {
+        final warning = Patcher.lowLinkPercentageWarning(19.97);
+        expect(warning, contains('share 19.9% of Dart code'));
+      });
+    });
+
+    group('formatLinkPercentage', () {
+      test('shows one decimal place, truncated', () {
+        expect(Patcher.formatLinkPercentage(62.1337), equals('62.1'));
+        expect(Patcher.formatLinkPercentage(19.97), equals('19.9'));
+        expect(Patcher.formatLinkPercentage(19.9), equals('19.9'));
+        expect(Patcher.formatLinkPercentage(20), equals('20.0'));
       });
     });
 
@@ -96,7 +129,6 @@ void main() {
           equals([
             '--obfuscate',
             '--load-obfuscation-map=map.json',
-            '--strip',
           ]),
         );
       });
@@ -105,7 +137,7 @@ void main() {
         patcher.obfuscate = true;
         expect(
           patcher.obfuscationGenSnapshotArgs,
-          equals(['--obfuscate', '--strip']),
+          equals(['--obfuscate']),
         );
       });
     });
@@ -141,6 +173,33 @@ void main() {
         ).thenReturn('0');
         expect(patcher.ddMaxBytes, equals(0));
       });
+    });
+
+    group('allowAssetDiffs', () {
+      test(
+        'is true only when --allow-asset-diffs is passed',
+        () {
+          final args = MockArgResults();
+          final patcher = _TestPatcher(
+            argParser: MockArgParser(),
+            argResults: args,
+            flavor: null,
+            target: null,
+          );
+          expect(patcher.confirmAssetChanges, isTrue);
+          expect(patcher.allowAssetDiffs, isFalse);
+
+          patcher.bundleAssets = true;
+          expect(patcher.allowAssetDiffs, isFalse);
+
+          patcher.bundleAssets = false;
+          when(() => args['allow-asset-diffs']).thenReturn(false);
+          expect(patcher.allowAssetDiffs, isFalse);
+
+          when(() => args['allow-asset-diffs']).thenReturn(true);
+          expect(patcher.allowAssetDiffs, isTrue);
+        },
+      );
     });
 
     group('assertArgsAreValid', () {
@@ -301,6 +360,7 @@ void main() {
             platform: any(named: 'platform'),
             track: any(named: 'track'),
             patchArtifactBundles: any(named: 'patchArtifactBundles'),
+            rolloutPercentage: any(named: 'rolloutPercentage'),
           ),
         ).thenAnswer((_) async => const CreatePatchResponse(id: 1, number: 1));
         await runScoped(
@@ -311,6 +371,7 @@ void main() {
               metadata: metadata,
               artifacts: artifacts,
               track: track,
+              rolloutPercentage: 10,
             );
           },
           values: {
@@ -325,9 +386,683 @@ void main() {
             platform: ReleaseType.android.releasePlatform,
             track: track,
             patchArtifactBundles: artifacts,
+            rolloutPercentage: 10,
           ),
         ).called(1);
       });
+
+      test('passes assetPlan and signAssetManifestHash through', () async {
+        final patcher = _TestPatcher(
+          argParser: MockArgParser(),
+          argResults: MockArgResults(),
+          flavor: null,
+          target: null,
+          releaseType: ReleaseType.android,
+        );
+        final assetPlan = const AssetPatchPlanner().plan(
+          releaseAssets: const {},
+          patchAssets: {
+            'assets/a.txt': Uint8List.fromList([1, 2, 3]),
+          },
+        );
+        final codePushClientWrapper = MockCodePushClientWrapper();
+        when(
+          () => codePushClientWrapper.publishPatch(
+            appId: any(named: 'appId'),
+            releaseId: any(named: 'releaseId'),
+            metadata: any(named: 'metadata'),
+            platform: any(named: 'platform'),
+            track: any(named: 'track'),
+            patchArtifactBundles: any(named: 'patchArtifactBundles'),
+            assetPlan: any(named: 'assetPlan'),
+            signAssetManifestHash: any(named: 'signAssetManifestHash'),
+          ),
+        ).thenAnswer((_) async => const CreatePatchResponse(id: 1, number: 1));
+        await runScoped(
+          () => patcher.uploadPatchArtifacts(
+            appId: 'test_app_id',
+            releaseId: 42,
+            metadata: const <String, String>{},
+            artifacts: const <Arch, PatchArtifactBundle>{},
+            track: DeploymentTrack.stable,
+            assetPlan: assetPlan,
+          ),
+          values: {
+            codePushClientWrapperRef.overrideWith(() => codePushClientWrapper),
+          },
+        );
+        verify(
+          () => codePushClientWrapper.publishPatch(
+            appId: 'test_app_id',
+            releaseId: 42,
+            metadata: const <String, String>{},
+            platform: ReleaseType.android.releasePlatform,
+            track: DeploymentTrack.stable,
+            patchArtifactBundles: const <Arch, PatchArtifactBundle>{},
+            assetPlan: assetPlan,
+            signAssetManifestHash: any(
+              named: 'signAssetManifestHash',
+              that: isNotNull,
+            ),
+          ),
+        ).called(1);
+      });
+
+      test('passes the rollout schedule through', () async {
+        final patcher = _TestPatcher(
+          argParser: MockArgParser(),
+          argResults: MockArgResults(),
+          flavor: null,
+          target: null,
+          releaseType: ReleaseType.android,
+        );
+        const schedule = RolloutSchedule(
+          steps: [
+            RolloutStep(percentage: 1, durationMinutes: 240),
+            RolloutStep(percentage: 100),
+          ],
+          pauseWeekends: true,
+          timezone: 'America/New_York',
+        );
+        final codePushClientWrapper = MockCodePushClientWrapper();
+        when(
+          () => codePushClientWrapper.publishPatch(
+            appId: any(named: 'appId'),
+            releaseId: any(named: 'releaseId'),
+            metadata: any(named: 'metadata'),
+            platform: any(named: 'platform'),
+            track: any(named: 'track'),
+            patchArtifactBundles: any(named: 'patchArtifactBundles'),
+            rolloutPercentage: any(named: 'rolloutPercentage'),
+            rolloutSchedule: any(named: 'rolloutSchedule'),
+          ),
+        ).thenAnswer((_) async => const CreatePatchResponse(id: 1, number: 1));
+
+        await runScoped(
+          () => patcher.uploadPatchArtifacts(
+            appId: 'test_app_id',
+            releaseId: 42,
+            metadata: const <String, String>{},
+            artifacts: const <Arch, PatchArtifactBundle>{},
+            track: DeploymentTrack.stable,
+            rolloutSchedule: schedule,
+          ),
+          values: {
+            codePushClientWrapperRef.overrideWith(() => codePushClientWrapper),
+          },
+        );
+
+        verify(
+          () => codePushClientWrapper.publishPatch(
+            appId: 'test_app_id',
+            releaseId: 42,
+            metadata: const <String, String>{},
+            platform: ReleaseType.android.releasePlatform,
+            track: DeploymentTrack.stable,
+            patchArtifactBundles: const <Arch, PatchArtifactBundle>{},
+            rolloutSchedule: schedule,
+          ),
+        ).called(1);
+      });
+    });
+
+    group('uploadSymbolArtifacts', () {
+      const appId = 'test_app_id';
+      const patchId = 7;
+
+      late ArgResults argResults;
+      late CodePushClientWrapper codePushClientWrapper;
+      late Directory projectRoot;
+      late ShorebirdEnv shorebirdEnv;
+      late ShorebirdLogger logger;
+      late SymbolExtractor symbolExtractor;
+      late _TestPatcher patcher;
+
+      R runWithOverrides<R>(R Function() body) => runScoped(
+        body,
+        values: {
+          codePushClientWrapperRef.overrideWith(() => codePushClientWrapper),
+          loggerRef.overrideWith(() => logger),
+          shorebirdEnvRef.overrideWith(() => shorebirdEnv),
+          symbolExtractorRef.overrideWith(() => symbolExtractor),
+        },
+      );
+
+      File debugInfo([String name = 'app.test-arm64.symbols']) =>
+          File(p.join(projectRoot.path, 'symbols', name))
+            ..createSync(recursive: true)
+            ..writeAsStringSync('debug info');
+
+      setUp(() {
+        argResults = MockArgResults();
+        codePushClientWrapper = MockCodePushClientWrapper();
+        projectRoot = Directory.systemTemp.createTempSync();
+        shorebirdEnv = MockShorebirdEnv();
+        logger = MockShorebirdLogger();
+        symbolExtractor = MockSymbolExtractor();
+
+        when(
+          () => argResults.wasParsed(CommonArguments.splitDebugInfoArg.name),
+        ).thenReturn(true);
+        when(
+          () => argResults[CommonArguments.splitDebugInfoArg.name],
+        ).thenReturn('symbols');
+        when(
+          () => shorebirdEnv.getShorebirdProjectRoot(),
+        ).thenReturn(projectRoot);
+        when(
+          () => symbolExtractor.writeIndex(
+            debugInfo: any(named: 'debugInfo'),
+            output: any(named: 'output'),
+            image: any(named: 'image'),
+          ),
+        ).thenAnswer((invocation) {
+          final output =
+              invocation.namedArguments[const Symbol('output')] as File
+                ..createSync(recursive: true)
+                ..writeAsStringSync('an index');
+          return output;
+        });
+        when(
+          () => codePushClientWrapper.createPatchSymbols(
+            appId: any(named: 'appId'),
+            patchId: any(named: 'patchId'),
+            platform: any(named: 'platform'),
+            arch: any(named: 'arch'),
+            format: any(named: 'format'),
+            symbols: any(named: 'symbols'),
+          ),
+        ).thenAnswer((_) async {});
+
+        patcher = _TestPatcher(
+          argParser: ArgParser(),
+          argResults: argResults,
+          flavor: null,
+          target: null,
+          releaseType: ReleaseType.ios,
+        )..crashReportingEnabled = true;
+      });
+
+      test(
+        'protocol 3 sends Android symbols for the published patch id',
+        () async {
+          debugInfo();
+          patcher =
+              _TestPatcher(
+                  argParser: ArgParser(),
+                  argResults: argResults,
+                  flavor: null,
+                  target: null,
+                  releaseType: ReleaseType.android,
+                )
+                ..selectionProtocol = 3
+                ..crashReportingEnabled = true;
+          await runWithOverrides(
+            () => patcher.uploadSymbolArtifacts(
+              appId: appId,
+              patchId: patchId,
+              architectures: const [Arch.arm64],
+            ),
+          );
+          verify(
+            () => codePushClientWrapper.createPatchSymbols(
+              appId: appId,
+              patchId: patchId,
+              platform: ReleasePlatform.android,
+              arch: 'aarch64',
+              format: SymbolsFormat.sbsymbols,
+              symbols: any(named: 'symbols'),
+            ),
+          ).called(1);
+        },
+      );
+
+      test(
+        'protocol 3 never attributes Apple host symbols to bytecode',
+        () async {
+          debugInfo();
+          patcher.selectionProtocol = 3;
+          await runWithOverrides(
+            () => patcher.uploadSymbolArtifacts(
+              appId: appId,
+              patchId: patchId,
+              architectures: const [Arch.arm64],
+            ),
+          );
+          verifyZeroInteractions(symbolExtractor);
+          verifyZeroInteractions(codePushClientWrapper);
+        },
+      );
+
+      test(
+        'extracts the index for built architectures and uploads only sbsymbols',
+        () async {
+          final symbols = debugInfo();
+          debugInfo('app.test-x64.symbols');
+
+          await runWithOverrides(
+            () => patcher.uploadSymbolArtifacts(
+              appId: appId,
+              patchId: patchId,
+              architectures: const [Arch.arm64],
+            ),
+          );
+
+          verify(
+            () => symbolExtractor.writeIndex(
+              debugInfo: any(
+                named: 'debugInfo',
+                that: isA<File>().having((f) => f.path, 'path', symbols.path),
+              ),
+              output: any(
+                named: 'output',
+                that: isA<File>().having(
+                  (f) => f.path,
+                  'path',
+                  p.setExtension(symbols.path, '.sbsymbols'),
+                ),
+              ),
+              image: SymbolImage.vmcode,
+            ),
+          ).called(1);
+          verify(
+            () => codePushClientWrapper.createPatchSymbols(
+              appId: appId,
+              patchId: patchId,
+              platform: ReleasePlatform.ios,
+              arch: 'aarch64',
+              format: SymbolsFormat.sbsymbols,
+              symbols: any(named: 'symbols'),
+            ),
+          ).called(1);
+          verifyNever(
+            () => codePushClientWrapper.createPatchSymbols(
+              appId: any(named: 'appId'),
+              patchId: any(named: 'patchId'),
+              platform: any(named: 'platform'),
+              arch: 'x86_64',
+              format: any(named: 'format'),
+              symbols: any(named: 'symbols'),
+            ),
+          );
+        },
+      );
+
+      test(
+        'extracts and uploads nothing when crash reporting is off',
+        () async {
+          patcher.crashReportingEnabled = false;
+          debugInfo();
+
+          await runWithOverrides(
+            () => patcher.uploadSymbolArtifacts(
+              appId: appId,
+              patchId: patchId,
+              architectures: const [Arch.arm64],
+            ),
+          );
+
+          verifyNever(
+            () => symbolExtractor.writeIndex(
+              debugInfo: any(named: 'debugInfo'),
+              output: any(named: 'output'),
+              image: any(named: 'image'),
+            ),
+          );
+          verifyNever(
+            () => codePushClientWrapper.createPatchSymbols(
+              appId: any(named: 'appId'),
+              patchId: any(named: 'patchId'),
+              platform: any(named: 'platform'),
+              arch: any(named: 'arch'),
+              format: any(named: 'format'),
+              symbols: any(named: 'symbols'),
+            ),
+          );
+        },
+      );
+
+      group('when there is no index to extract', () {
+        setUp(() {
+          when(
+            () => symbolExtractor.writeIndex(
+              debugInfo: any(named: 'debugInfo'),
+              output: any(named: 'output'),
+              image: any(named: 'image'),
+            ),
+          ).thenReturn(null);
+        });
+
+        test('uploads nothing and says so at --verbose', () async {
+          debugInfo();
+
+          await runWithOverrides(
+            () => patcher.uploadSymbolArtifacts(
+              appId: appId,
+              patchId: patchId,
+              architectures: const [Arch.arm64],
+            ),
+          );
+
+          verifyNever(
+            () => codePushClientWrapper.createPatchSymbols(
+              appId: any(named: 'appId'),
+              patchId: any(named: 'patchId'),
+              platform: any(named: 'platform'),
+              arch: any(named: 'arch'),
+              format: any(named: 'format'),
+              symbols: any(named: 'symbols'),
+            ),
+          );
+          verify(
+            () => logger.detail(
+              any(that: contains('No symbol index extracted from')),
+            ),
+          ).called(1);
+        });
+      });
+
+      group('when the build wrote no symbols', () {
+        test('uploads nothing when split-debug-info was not passed', () async {
+          when(
+            () => argResults.wasParsed(CommonArguments.splitDebugInfoArg.name),
+          ).thenReturn(false);
+          when(() => argResults.rest).thenReturn([]);
+
+          await runWithOverrides(
+            () => patcher.uploadSymbolArtifacts(
+              appId: appId,
+              patchId: patchId,
+              architectures: const [Arch.arm64],
+            ),
+          );
+
+          verifyNever(
+            () => codePushClientWrapper.createPatchSymbols(
+              appId: any(named: 'appId'),
+              patchId: any(named: 'patchId'),
+              platform: any(named: 'platform'),
+              arch: any(named: 'arch'),
+              format: any(named: 'format'),
+              symbols: any(named: 'symbols'),
+            ),
+          );
+        });
+
+        test(
+          'defaults debugInfoFileNames to empty and skips unnamed archs',
+          () {
+            patcher.testDebugInfoFileNames = null;
+            expect(patcher.debugInfoFileNames, isEmpty);
+            expect(
+              runWithOverrides(
+                () => patcher.debugInfoFiles(architectures: const [Arch.arm32]),
+              ),
+              isEmpty,
+            );
+          },
+        );
+      });
+
+      group('when crash reporting is on without --split-debug-info', () {
+        setUp(() {
+          when(
+            () => argResults.wasParsed(CommonArguments.splitDebugInfoArg.name),
+          ).thenReturn(false);
+          when(() => argResults.rest).thenReturn([]);
+        });
+
+        test('cleans up temporary symbols without an upload', () {
+          final directory = Directory(patcher.splitDebugInfoPath!);
+          expect(directory.existsSync(), isTrue);
+          patcher.deleteTemporaryDebugInfo();
+          patcher.deleteTemporaryDebugInfo();
+          expect(directory.existsSync(), isFalse);
+        });
+
+        test(
+          'generates, uploads, and cleans up temporary debug info on default '
+          'builds',
+          () async {
+            final tempPath = splitDebugInfoDirectory(patcher.extraBuildArgs);
+            expect(tempPath, isNotNull);
+            expect(patcher.splitDebugInfoPath, equals(tempPath));
+            final tempDir = Directory(tempPath!);
+            expect(tempDir.existsSync(), isTrue);
+
+            final tempSymbols = File(p.join(tempPath, 'app.test-arm64.symbols'))
+              ..createSync(recursive: true)
+              ..writeAsStringSync('debug info');
+
+            await runWithOverrides(
+              () => patcher.uploadSymbolArtifacts(
+                appId: appId,
+                patchId: patchId,
+                architectures: const [Arch.arm64],
+              ),
+            );
+
+            verify(
+              () => symbolExtractor.writeIndex(
+                debugInfo: any(
+                  named: 'debugInfo',
+                  that: isA<File>().having(
+                    (f) => f.path,
+                    'path',
+                    tempSymbols.path,
+                  ),
+                ),
+                output: any(
+                  named: 'output',
+                  that: isA<File>().having(
+                    (f) => f.path,
+                    'path',
+                    p.setExtension(tempSymbols.path, '.sbsymbols'),
+                  ),
+                ),
+                image: SymbolImage.vmcode,
+              ),
+            ).called(1);
+            verify(
+              () => codePushClientWrapper.createPatchSymbols(
+                appId: appId,
+                patchId: patchId,
+                platform: ReleasePlatform.ios,
+                arch: 'aarch64',
+                format: SymbolsFormat.sbsymbols,
+                symbols: any(
+                  named: 'symbols',
+                  that: isA<File>().having(
+                    (f) => f.path,
+                    'path',
+                    p.setExtension(tempSymbols.path, '.sbsymbols'),
+                  ),
+                ),
+              ),
+            ).called(1);
+            expect(tempDir.existsSync(), isFalse);
+          },
+        );
+
+        test(
+          'protocol 3 warns and cleans up when symbol indexing fails',
+          () async {
+            patcher =
+                _TestPatcher(
+                    argParser: ArgParser(),
+                    argResults: argResults,
+                    flavor: null,
+                    target: null,
+                    releaseType: ReleaseType.android,
+                  )
+                  ..selectionProtocol = 3
+                  ..crashReportingEnabled = true;
+            final tempDir = Directory(patcher.splitDebugInfoPath!);
+            File(
+              p.join(tempDir.path, 'app.test-arm64.symbols'),
+            ).writeAsStringSync('debug info');
+            when(
+              () => symbolExtractor.writeIndex(
+                debugInfo: any(named: 'debugInfo'),
+                output: any(named: 'output'),
+                image: any(named: 'image'),
+              ),
+            ).thenThrow(const FileSystemException('unwritable symbol index'));
+
+            await runWithOverrides(
+              () => patcher.uploadSymbolArtifacts(
+                appId: appId,
+                patchId: patchId,
+                architectures: const [Arch.arm64],
+              ),
+            );
+
+            verify(
+              () => logger.warn(
+                any(that: contains('Patch $patchId was published')),
+              ),
+            ).called(1);
+            verifyZeroInteractions(codePushClientWrapper);
+            expect(tempDir.existsSync(), isFalse);
+          },
+        );
+
+        test('cleans up temporary debug info when upload fails', () async {
+          final tempDir = Directory(
+            splitDebugInfoDirectory(patcher.extraBuildArgs)!,
+          );
+          File(p.join(tempDir.path, 'app.test-arm64.symbols'))
+            ..createSync(recursive: true)
+            ..writeAsStringSync('debug info');
+
+          when(
+            () => codePushClientWrapper.createPatchSymbols(
+              appId: any(named: 'appId'),
+              patchId: any(named: 'patchId'),
+              platform: any(named: 'platform'),
+              arch: any(named: 'arch'),
+              format: any(named: 'format'),
+              symbols: any(named: 'symbols'),
+            ),
+          ).thenThrow(Exception('upload failed'));
+
+          await expectLater(
+            () => runWithOverrides(
+              () => patcher.uploadSymbolArtifacts(
+                appId: appId,
+                patchId: patchId,
+                architectures: const [Arch.arm64],
+              ),
+            ),
+            throwsException,
+          );
+          expect(tempDir.existsSync(), isFalse);
+        });
+
+        test(
+          'cleans up temporary debug info when extraBuildArgs later sets '
+          '--split-debug-info',
+          () {
+            final tempDir = Directory(
+              splitDebugInfoDirectory(patcher.extraBuildArgs)!,
+            );
+            expect(tempDir.existsSync(), isTrue);
+
+            patcher.extraBuildArgs = ['--split-debug-info=build/symbols'];
+
+            expect(tempDir.existsSync(), isFalse);
+            expect(patcher.splitDebugInfoPath, equals('build/symbols'));
+          },
+        );
+
+        test(
+          'does not create a temporary directory when crash reporting is off '
+          'or debugInfoFileNames is empty',
+          () {
+            patcher.crashReportingEnabled = false;
+            expect(patcher.extraBuildArgs, isEmpty);
+            expect(patcher.splitDebugInfoPath, isNull);
+
+            patcher
+              ..crashReportingEnabled = true
+              ..testDebugInfoFileNames = null;
+            expect(patcher.extraBuildArgs, isEmpty);
+            expect(patcher.splitDebugInfoPath, isNull);
+          },
+        );
+      });
+
+      test(
+        'does not delete user-provided --split-debug-info after upload',
+        () async {
+          debugInfo();
+          final userDir = Directory(p.join(projectRoot.path, 'symbols'));
+
+          await runWithOverrides(
+            () => patcher.uploadSymbolArtifacts(
+              appId: appId,
+              patchId: patchId,
+              architectures: const [Arch.arm64],
+            ),
+          );
+
+          expect(userDir.existsSync(), isTrue);
+        },
+      );
+
+      test(
+        'uses provided debugInfoFiles instead of reading the shared '
+        '--split-debug-info directory',
+        () async {
+          debugInfo().writeAsStringSync('overwritten by later build');
+          final stagedDir = Directory.systemTemp.createTempSync();
+          addTearDown(() => stagedDir.deleteSync(recursive: true));
+          final stagedFile = File(
+            p.join(stagedDir.path, 'staged.test-arm64.symbols'),
+          )..writeAsStringSync('staged symbols for release 1');
+
+          await runWithOverrides(
+            () => patcher.uploadSymbolArtifacts(
+              appId: appId,
+              patchId: patchId,
+              architectures: const [Arch.arm64],
+              debugInfoFiles: {Arch.arm64: stagedFile},
+            ),
+          );
+
+          verify(
+            () => symbolExtractor.writeIndex(
+              debugInfo: any(
+                named: 'debugInfo',
+                that: isA<File>().having(
+                  (f) => f.path,
+                  'path',
+                  equals(stagedFile.path),
+                ),
+              ),
+              output: any(
+                named: 'output',
+                that: isA<File>().having(
+                  (f) => f.path,
+                  'path',
+                  equals(p.setExtension(stagedFile.path, '.sbsymbols')),
+                ),
+              ),
+              image: SymbolImage.vmcode,
+            ),
+          ).called(1);
+          verify(
+            () => codePushClientWrapper.createPatchSymbols(
+              appId: appId,
+              patchId: patchId,
+              platform: ReleasePlatform.ios,
+              arch: Arch.arm64.arch,
+              format: SymbolsFormat.sbsymbols,
+              symbols: any(named: 'symbols'),
+            ),
+          ).called(1);
+        },
+      );
     });
 
     group('createDiffBundle', () {
@@ -493,15 +1228,135 @@ void main() {
               progress: progress,
             ),
           ),
-          throwsA(
-            isA<ProcessExit>().having(
-              (e) => e.exitCode,
-              'exitCode',
-              ExitCode.software.code,
-            ),
+          exitsWithError(
+            message: 'Failed to create the patch diff: Exception: diff failed',
+            exitCode: ExitCode.software,
           ),
         );
-        verify(() => progress.fail('Exception: diff failed')).called(1);
+        verify(() => progress.fail()).called(1);
+      });
+    });
+
+    group('damagedReleaseArtifactHint', () {
+      test('names the release command for the platform', () {
+        expect(
+          damagedReleaseArtifactHint(ReleaseType.ios),
+          equals(
+            'Re-run to download it again. If this persists, the release '
+            'artifact is damaged: create a new release and patch that one. '
+            'Run: shorebird release ios',
+          ),
+        );
+      });
+
+      test('asks an add-to-app release for a new version', () {
+        expect(
+          damagedReleaseArtifactHint(ReleaseType.iosFramework),
+          endsWith(
+            'Run: shorebird release ios-framework '
+            '--release-version=<new version>',
+          ),
+        );
+      });
+    });
+
+    group('extractReleaseArtifact', () {
+      late ArtifactManager artifactManager;
+      late Progress progress;
+      final zipFile = File('release.zip');
+      final outputDirectory = Directory('out');
+
+      setUp(() {
+        artifactManager = MockArtifactManager();
+        progress = MockProgress();
+      });
+
+      Future<void> runWithOverrides(Future<void> Function() body) {
+        return runScoped(
+          body,
+          values: {artifactManagerRef.overrideWith(() => artifactManager)},
+        );
+      }
+
+      test('extracts the artifact', () async {
+        when(
+          () => artifactManager.extractZip(
+            zipFile: any(named: 'zipFile'),
+            outputDirectory: any(named: 'outputDirectory'),
+          ),
+        ).thenAnswer((_) async {});
+
+        await runWithOverrides(
+          () => extractReleaseArtifact(
+            zipFile: zipFile,
+            outputDirectory: outputDirectory,
+            releaseType: ReleaseType.linux,
+            progress: progress,
+          ),
+        );
+
+        verify(
+          () => artifactManager.extractZip(
+            zipFile: zipFile,
+            outputDirectory: outputDirectory,
+          ),
+        ).called(1);
+        verifyNever(() => progress.fail(any()));
+      });
+
+      test('fails progress and exits when the artifact is damaged', () async {
+        when(
+          () => artifactManager.extractZip(
+            zipFile: any(named: 'zipFile'),
+            outputDirectory: any(named: 'outputDirectory'),
+          ),
+        ).thenThrow(
+          ArchiveException('zip: end of central directory not found'),
+        );
+
+        await expectLater(
+          () => runWithOverrides(
+            () => extractReleaseArtifact(
+              zipFile: zipFile,
+              outputDirectory: outputDirectory,
+              releaseType: ReleaseType.linux,
+              progress: progress,
+            ),
+          ),
+          exitsWithError(
+            message:
+                'The release artifact downloaded from Shorebird is damaged: '
+                'zip: end of central directory not found',
+            hint: damagedReleaseArtifactHint(ReleaseType.linux),
+            exitCode: ExitCode.software,
+          ),
+        );
+        verify(() => progress.fail()).called(1);
+      });
+
+      test('exits without a progress to fail', () async {
+        when(
+          () => artifactManager.extractZip(
+            zipFile: any(named: 'zipFile'),
+            outputDirectory: any(named: 'outputDirectory'),
+          ),
+        ).thenThrow(ArchiveException('zip: crc32 mismatch'));
+
+        await expectLater(
+          () => runWithOverrides(
+            () => extractReleaseArtifact(
+              zipFile: zipFile,
+              outputDirectory: outputDirectory,
+              releaseType: ReleaseType.linux,
+            ),
+          ),
+          exitsWithError(
+            message:
+                'The release artifact downloaded from Shorebird is damaged: '
+                'zip: crc32 mismatch',
+            exitCode: ExitCode.software,
+          ),
+        );
       });
     });
 
@@ -646,7 +1501,7 @@ void main() {
       });
 
       test(
-        'throws ProcessExit when signer present but no public key',
+        'exits with an error when signer present but no public key',
         () async {
           argResults = argParser.parse([
             '--${CommonArguments.privateKeyArg.name}=${privateKeyFile.path}',
@@ -670,13 +1525,11 @@ void main() {
             () async {
               await expectLater(
                 () => patcher.signHash('test-hash'),
-                throwsA(isA<ProcessExit>()),
-              );
-              verify(
-                () => logger.err(
-                  any(that: contains('public key is required')),
+                exitsWithError(
+                  message: 'A public key is required for code signing.',
+                  hint: 'Pass --public-key-path or --public-key-cmd.',
                 ),
-              ).called(1);
+              );
             },
             values: {
               codeSignerRef.overrideWith(() => codeSigner),
@@ -803,7 +1656,7 @@ void main() {
         },
       );
 
-      test('throws ProcessExit when sign-cmd fails', () async {
+      test('exits with an error when sign-cmd fails', () async {
         argResults = argParser.parse([
           '--${CommonArguments.publicKeyCmd.name}=get-key-cmd',
           '--${CommonArguments.signCmd.name}=bad-cmd',
@@ -829,11 +1682,11 @@ void main() {
           () async {
             await expectLater(
               () => patcher.signHash('test-hash'),
-              throwsA(isA<ProcessExit>()),
+              exitsWithError(
+                message: 'Failed to run --sign-cmd: command not found',
+                exitCode: ExitCode.software,
+              ),
             );
-            verify(
-              () => logger.err(any(that: contains('--sign-cmd'))),
-            ).called(1);
           },
           values: {
             codeSignerRef.overrideWith(() => codeSigner),
@@ -842,7 +1695,7 @@ void main() {
         );
       });
 
-      test('throws ProcessExit when public-key-cmd fails', () async {
+      test('exits with an error when public-key-cmd fails', () async {
         argResults = argParser.parse([
           '--${CommonArguments.publicKeyCmd.name}=bad-key-cmd',
           '--${CommonArguments.signCmd.name}=sign-cmd',
@@ -876,11 +1729,11 @@ void main() {
           () async {
             await expectLater(
               () => patcher.signHash('test-hash'),
-              throwsA(isA<ProcessExit>()),
+              exitsWithError(
+                message: 'Failed to run --public-key-cmd: command not found',
+                exitCode: ExitCode.software,
+              ),
             );
-            verify(
-              () => logger.err(any(that: contains('--public-key-cmd'))),
-            ).called(1);
           },
           values: {
             codeSignerRef.overrideWith(() => codeSigner),
@@ -933,7 +1786,7 @@ void main() {
         );
       });
 
-      test('throws ProcessExit when signature verification fails', () async {
+      test('exits with an error when signature verification fails', () async {
         argResults = argParser.parse([
           '--${CommonArguments.publicKeyCmd.name}=get-key-cmd',
           '--${CommonArguments.signCmd.name}=sign-cmd',
@@ -967,7 +1820,14 @@ void main() {
           () async {
             await expectLater(
               () => patcher.signHash('test-hash'),
-              throwsA(isA<ProcessExit>()),
+              exitsWithError(
+                message:
+                    'Signature verification failed: the signature does not '
+                    'match the provided public key.',
+                hint:
+                    'Pass the public key of the key pair that signs the patch.',
+                exitCode: ExitCode.software,
+              ),
             );
           },
           values: {
@@ -1025,6 +1885,15 @@ class _TestPatcher extends Patcher {
   Future<String> extractReleaseVersionFromArtifact(File artifact) {
     throw UnimplementedError();
   }
+
+  Map<Arch, String>? testDebugInfoFileNames = const {
+    Arch.arm64: 'app.test-arm64.symbols',
+    Arch.x86_64: 'app.test-x64.symbols',
+  };
+
+  @override
+  Map<Arch, String> get debugInfoFileNames =>
+      testDebugInfoFileNames ?? super.debugInfoFileNames;
 
   @override
   String get primaryReleaseArtifactArch => throw UnimplementedError();

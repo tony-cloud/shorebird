@@ -128,7 +128,51 @@ void main() {
         },
       );
 
-      test('no-op when the trace file does not exist', () {
+      test('merging again replaces what the last merge wrote', () {
+        traceFile.writeAsStringSync(
+          jsonEncode([
+            {
+              'ph': 'X',
+              'name': 'flutter build',
+              'cat': 'flutter',
+              'ts': 0,
+              'dur': 100,
+              'pid': 1,
+              'tid': 1,
+            },
+          ]),
+        );
+        tracer
+          ..addNetworkEvent(
+            name: 'POST api.shorebird.dev',
+            start: DateTime.fromMicrosecondsSinceEpoch(200),
+            duration: const Duration(microseconds: 50),
+          )
+          ..mergeInto(traceFile)
+          ..addNetworkEvent(
+            name: 'PUT storage.googleapis.com',
+            start: DateTime.fromMicrosecondsSinceEpoch(300),
+            duration: const Duration(microseconds: 50),
+          )
+          ..mergeInto(traceFile);
+
+        final names = (jsonDecode(traceFile.readAsStringSync()) as List)
+            .map((event) => (event as Map)['name'])
+            .toList();
+        expect(
+          names,
+          equals([
+            'flutter build',
+            'POST api.shorebird.dev',
+            'process_name',
+            'thread_name',
+            'thread_name',
+            'PUT storage.googleapis.com',
+          ]),
+        );
+      });
+
+      test('writes its own events when no trace file exists', () {
         tracer
           ..addNetworkEvent(
             name: 'x',
@@ -136,7 +180,9 @@ void main() {
             duration: const Duration(microseconds: 1),
           )
           ..mergeInto(traceFile);
-        expect(traceFile.existsSync(), isFalse);
+        final events = (jsonDecode(traceFile.readAsStringSync()) as List)
+            .cast<Map<String, Object?>>();
+        expect(events.where((e) => e['name'] == 'x'), hasLength(1));
       });
 
       test('no-op when existing file is not a JSON array', () {

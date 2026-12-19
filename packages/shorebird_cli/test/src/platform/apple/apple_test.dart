@@ -1,3 +1,4 @@
+// cspell:words xcuserdata xcuserdatad
 import 'dart:io' hide Platform;
 
 import 'package:mason_logger/mason_logger.dart';
@@ -130,6 +131,9 @@ Otherwise, to repair macos, run "flutter create . --platforms macos"''',
             'App.ct.link',
             'App.dt.link',
             'App.ft.link',
+            'App.sm.link',
+            'App.ref.link',
+            'App.pool.link',
             'App.dd.link',
             'App.dd_callers.link',
           ];
@@ -155,8 +159,100 @@ Otherwise, to repair macos, run "flutter create . --platforms macos"''',
               patchSnapshotDir: patchSnapshotDir,
             ),
           );
-          expect(Directory(releaseSnapshotDir.path).listSync(), hasLength(8));
-          expect(Directory(patchSnapshotDir.path).listSync(), hasLength(8));
+          expect(Directory(releaseSnapshotDir.path).listSync(), hasLength(11));
+          expect(Directory(patchSnapshotDir.path).listSync(), hasLength(11));
+          expect(
+            File(p.join(releaseSnapshotDir.path, 'App.sm.link')).existsSync(),
+            isTrue,
+          );
+          expect(
+            File(p.join(patchSnapshotDir.path, 'out.sm.link')).existsSync(),
+            isTrue,
+          );
+          expect(
+            File(p.join(releaseSnapshotDir.path, 'App.ref.link')).existsSync(),
+            isTrue,
+          );
+          expect(
+            File(p.join(patchSnapshotDir.path, 'out.ref.link')).existsSync(),
+            isTrue,
+          );
+          expect(
+            File(p.join(releaseSnapshotDir.path, 'App.pool.link')).existsSync(),
+            isTrue,
+          );
+          expect(
+            File(p.join(patchSnapshotDir.path, 'out.pool.link')).existsSync(),
+            isTrue,
+          );
+        });
+
+        test('names the patch files for the patch snapshot', () {
+          final releaseSupplementDir = Directory.systemTemp.createTempSync();
+          final patchSupplementDir = Directory.systemTemp.createTempSync();
+          File(p.join(releaseSupplementDir.path, 'App.ref.link')).createSync();
+          File(p.join(patchSupplementDir.path, 'App.ref.link')).createSync();
+          final releaseSnapshotDir = Directory.systemTemp.createTempSync();
+          final patchSnapshotDir = Directory.systemTemp.createTempSync();
+
+          runWithOverrides(
+            () => apple.copySupplementFilesToSnapshotDirs(
+              releaseSupplementDir: releaseSupplementDir,
+              releaseSnapshotDir: releaseSnapshotDir,
+              patchSupplementDir: patchSupplementDir,
+              patchSnapshotDir: patchSnapshotDir,
+              patchSnapshotBaseName: 'out.arm64',
+            ),
+          );
+
+          expect(
+            File(p.join(releaseSnapshotDir.path, 'App.ref.link')).existsSync(),
+            isTrue,
+          );
+          expect(
+            File(
+              p.join(patchSnapshotDir.path, 'out.arm64.ref.link'),
+            ).existsSync(),
+            isTrue,
+          );
+        });
+
+        test('deletes stale supplement files not present in current build', () {
+          final releaseSupplementDir = Directory.systemTemp.createTempSync();
+          final patchSupplementDir = Directory.systemTemp.createTempSync();
+          File(p.join(releaseSupplementDir.path, 'App.ct.link')).createSync();
+          File(p.join(patchSupplementDir.path, 'App.ct.link')).createSync();
+
+          final releaseSnapshotDir = Directory.systemTemp.createTempSync();
+          final patchSnapshotDir = Directory.systemTemp.createTempSync();
+          File(p.join(releaseSnapshotDir.path, 'App.dd.link')).createSync();
+          File(p.join(patchSnapshotDir.path, 'out.dd.link')).createSync();
+
+          runWithOverrides(
+            () => apple.copySupplementFilesToSnapshotDirs(
+              releaseSupplementDir: releaseSupplementDir,
+              releaseSnapshotDir: releaseSnapshotDir,
+              patchSupplementDir: patchSupplementDir,
+              patchSnapshotDir: patchSnapshotDir,
+            ),
+          );
+
+          expect(
+            File(p.join(releaseSnapshotDir.path, 'App.ct.link')).existsSync(),
+            isTrue,
+          );
+          expect(
+            File(p.join(patchSnapshotDir.path, 'out.ct.link')).existsSync(),
+            isTrue,
+          );
+          expect(
+            File(p.join(releaseSnapshotDir.path, 'App.dd.link')).existsSync(),
+            isFalse,
+          );
+          expect(
+            File(p.join(patchSnapshotDir.path, 'out.dd.link')).existsSync(),
+            isFalse,
+          );
         });
 
         test('copies only some files next to snapshots', () {
@@ -304,6 +400,45 @@ Otherwise, to repair macos, run "flutter create . --platforms macos"''',
                 () => apple.flavors(platform: ApplePlatform.ios),
               ),
               {'internal', 'beta', 'stable', 'dev'},
+            );
+          });
+        });
+
+        group('when a scheme is only in xcuserdata', () {
+          setUp(() {
+            File(
+                p.join(
+                  projectRoot.path,
+                  'ios',
+                  'Runner.xcodeproj',
+                  'xcuserdata',
+                  'dev.xcuserdatad',
+                  'xcschemes',
+                  'qa.xcscheme',
+                ),
+              )
+              ..createSync(recursive: true)
+              ..writeAsStringSync('<Scheme></Scheme>');
+          });
+
+          test('ignores it by default', () {
+            expect(
+              runWithOverrides(
+                () => apple.flavors(platform: ApplePlatform.ios),
+              ),
+              isNot(contains('qa')),
+            );
+          });
+
+          test('includes it with includeUserSchemes', () {
+            expect(
+              runWithOverrides(
+                () => apple.flavors(
+                  platform: ApplePlatform.ios,
+                  includeUserSchemes: true,
+                ),
+              ),
+              {'internal', 'beta', 'stable', 'dev', 'qa'},
             );
           });
         });
@@ -456,6 +591,56 @@ Otherwise, to repair macos, run "flutter create . --platforms macos"''',
         when(
           () => aotTools.isLinkDebugInfoSupported(),
         ).thenAnswer((_) async => false);
+        when(
+          () => aotTools.isLinkMetadataSupported(),
+        ).thenAnswer((_) async => true);
+      });
+
+      test('links with the given analyze_snapshot and gen_snapshot', () async {
+        final macosAnalyzeSnapshot = File(
+          p.join(buildDirectory.path, 'analyze-snapshot-macos-arm64'),
+        )..createSync();
+        final macosGenSnapshot = File(
+          p.join(buildDirectory.path, 'gen_snapshot_arm64'),
+        )..createSync();
+        when(
+          () => shorebirdArtifacts.getArtifactPath(
+            artifact: ShorebirdArtifact.analyzeSnapshotMacosArm64,
+          ),
+        ).thenReturn(macosAnalyzeSnapshot.path);
+        when(
+          () => shorebirdArtifacts.getArtifactPath(
+            artifact: ShorebirdArtifact.genSnapshotMacosArm64,
+          ),
+        ).thenReturn(macosGenSnapshot.path);
+
+        final result = await runWithOverrides(
+          () => apple.runLinker(
+            aotOutputFile: aotOutputFile,
+            kernelFile: File('app.dill'),
+            releaseArtifact: File('App'),
+            vmCodeFile: File('out.vmcode'),
+            splitDebugInfoArgs: [],
+            analyzeSnapshotArtifact:
+                ShorebirdArtifact.analyzeSnapshotMacosArm64,
+            genSnapshotArtifact: ShorebirdArtifact.genSnapshotMacosArm64,
+          ),
+        );
+
+        expect(result.exitCode, equals(ExitCode.success.code));
+        verify(
+          () => aotTools.link(
+            base: any(named: 'base'),
+            patch: any(named: 'patch'),
+            analyzeSnapshot: macosAnalyzeSnapshot.path,
+            genSnapshot: macosGenSnapshot.path,
+            kernel: any(named: 'kernel'),
+            outputPath: any(named: 'outputPath'),
+            workingDirectory: any(named: 'workingDirectory'),
+            additionalArgs: any(named: 'additionalArgs'),
+            dumpDebugInfoPath: any(named: 'dumpDebugInfoPath'),
+          ),
+        ).called(1);
       });
 
       group('when aot snapshot does not exist', () {
@@ -628,6 +813,33 @@ Otherwise, to repair macos, run "flutter create . --platforms macos"''',
             ),
           ).called(1);
           expect(tempRoot.listSync(), isEmpty);
+        });
+
+        test('passes the obfuscation map to link_metadata', () async {
+          when(
+            () => aotTools.getLinkMetadata(
+              debugDir: any(named: 'debugDir'),
+              workingDirectory: any(named: 'workingDirectory'),
+              obfuscationMapPath: any(named: 'obfuscationMapPath'),
+            ),
+          ).thenAnswer((_) async => {});
+          await runWithOverrides(
+            () => apple.runLinker(
+              aotOutputFile: aotOutputFile,
+              kernelFile: File('missing'),
+              releaseArtifact: File('missing'),
+              vmCodeFile: File('missing'),
+              splitDebugInfoArgs: [],
+              obfuscationMapPath: '/map.json',
+            ),
+          );
+          verify(
+            () => aotTools.getLinkMetadata(
+              debugDir: any(named: 'debugDir'),
+              workingDirectory: any(named: 'workingDirectory'),
+              obfuscationMapPath: '/map.json',
+            ),
+          ).called(1);
         });
 
         test('dumps debug info', () async {
@@ -850,6 +1062,41 @@ Otherwise, to repair macos, run "flutter create . --platforms macos"''',
           verify(() => progress.complete()).called(1);
           expect(result.exitCode, equals(0));
           expect(result.linkMetadata, equals({'error': 'Exception: oops'}));
+        });
+      });
+
+      group('when aot_tools has no link_metadata command', () {
+        setUp(() {
+          when(
+            () => aotTools.isLinkDebugInfoSupported(),
+          ).thenAnswer((_) async => true);
+          when(
+            () => aotTools.isLinkMetadataSupported(),
+          ).thenAnswer((_) async => false);
+        });
+
+        test('records no link metadata and does not warn', () async {
+          final result = await runWithOverrides(
+            () => apple.runLinker(
+              aotOutputFile: aotOutputFile,
+              kernelFile: File('missing'),
+              releaseArtifact: File('missing'),
+              vmCodeFile: File('missing'),
+              splitDebugInfoArgs: [],
+            ),
+          );
+
+          verify(() => aotTools.isLinkMetadataSupported()).called(1);
+          verifyNever(
+            () => aotTools.getLinkMetadata(
+              debugDir: any(named: 'debugDir'),
+              workingDirectory: any(named: 'workingDirectory'),
+            ),
+          );
+          verifyNever(() => logger.warn(any()));
+          verify(() => progress.complete()).called(1);
+          expect(result.exitCode, equals(0));
+          expect(result.linkMetadata, isNull);
         });
       });
     });

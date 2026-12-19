@@ -42,7 +42,7 @@ class FullReplacementArchiveDiffer extends AppleArchiveDiffer {
   );
 
   @override
-  Future<FileSetDiff> changedFiles(
+  Future<AppleFileSetDiff> changedFiles(
     String oldArchivePath,
     String newArchivePath,
   ) async {
@@ -94,16 +94,17 @@ class FullReplacementArchiveDiffer extends AppleArchiveDiffer {
     // Missing provenance is unknown, even if both old archives lack it. Route
     // this through native policy without claiming a verified byte difference.
     changed.addAll(unknown);
-    final nativeDiff = diff as AppleFileSetDiff;
     return AppleFileSetDiff.fromDiff(
       FileSetDiff(
         addedPaths: diff.addedPaths.difference(unknown),
         removedPaths: diff.removedPaths.difference(unknown),
         changedPaths: changed,
       ),
-      nativePaths: {...nativeDiff.nativePaths, ...unknown},
+      nativePaths: {...diff.nativePaths, ...unknown},
+      machODiffResults: diff.machODiffResults,
+      frameworkVersionChanges: diff.frameworkVersionChanges,
       nativeUncertaintyPaths: {
-        ...nativeDiff.nativeUncertaintyPaths,
+        ...diff.nativeUncertaintyPaths,
         ...unknown,
       },
     );

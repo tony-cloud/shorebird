@@ -70,6 +70,8 @@ class IosFrameworkPatcher extends Patcher
     archiveDiffer: archiveDifferOverride ?? const AppleArchiveDiffer(),
     allowAssetChanges: allowAssetDiffs,
     allowNativeChanges: allowNativeDiffs,
+    bundleAssets: bundleAssets,
+    confirmAssetChanges: confirmAssetChanges,
   );
 
   @override
@@ -83,6 +85,9 @@ class IosFrameworkPatcher extends Patcher
     ];
     final buildResult = await withInterpreterBaselineBuild(
       () async => artifactBuilder.buildIosFramework(
+        releaseVersion: releaseVersion,
+        appId: moduleAppId,
+        releaseSupplementDir: stageReleaseTfaFacts(platformSubdir: 'ios'),
         target: target,
         args: buildArgs,
         base64PublicKey: await getEncodedPublicKey(),
@@ -148,9 +153,11 @@ class IosFrameworkPatcher extends Patcher
         ? Directory.systemTemp.createTempSync()
         : null;
     try {
-      await artifactManager.extractZip(
+      await extractReleaseArtifact(
         zipFile: releaseArtifact,
         outputDirectory: releaseXcframeworkDirectory,
+        releaseType: releaseType,
+        progress: unzipProgress,
       );
 
       unzipProgress.complete();

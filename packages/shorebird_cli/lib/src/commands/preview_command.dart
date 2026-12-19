@@ -54,7 +54,9 @@ class PreviewCommand extends ShorebirdCommand {
       ..addOption(
         'device-id',
         abbr: 'd',
-        help: 'The ID of the device or simulator to preview the release on.',
+        help:
+            'The ID of the device or Android emulator to preview the release '
+            "on. iOS simulators aren't supported yet.",
       )
       ..addOption(
         CommonArguments.appIdArg.name,
@@ -472,10 +474,18 @@ This is only applicable when previewing Android releases.''',
   Future<String?> promptForApp() async {
     final apps = await codePushClientWrapper.getApps();
     if (apps.isEmpty) return null;
+    // Apps can share a display name, so tell those apart by their id.
+    final seenNames = <String>{};
+    final sharedNames = {
+      for (final app in apps)
+        if (!seenNames.add(app.displayName)) app.displayName,
+    };
     final app = logger.chooseOne(
       'Which app would you like to preview?',
       choices: apps,
-      display: (app) => app.displayName,
+      display: (app) => sharedNames.contains(app.displayName)
+          ? '${app.displayName} (${app.appId})'
+          : app.displayName,
       hint:
           'Pass --app-id=<app-id> to preview a specific app without '
           'prompting.',
@@ -548,14 +558,25 @@ This is only applicable when previewing Android releases.''',
     required DeploymentTrack track,
   }) async {
     const platform = ReleasePlatform.windows;
+    // This machine's own build when the release has one; otherwise the x64
+    // build, which Windows on Arm runs under emulation.
+    final nativeArch = windowsReleaseArtifactArch(
+      DesktopArchitecture.native('windows'),
+    );
+    final hasNativeBuild =
+        nativeArch == primaryWindowsReleaseArtifactArch ||
+        await codePushClientWrapper.maybeGetReleaseArtifact(
+              appId: appId,
+              releaseId: release.id,
+              arch: nativeArch,
+              platform: platform,
+            ) !=
+            null;
     final preview = await _downloadReleaseApp(
       appId: appId,
       release: release,
       platform: platform,
-      arch: DesktopArchitecture.artifact(
-        primaryWindowsReleaseArtifactArch,
-        DesktopArchitecture.native('windows'),
-      ),
+      arch: hasNativeBuild ? nativeArch : primaryWindowsReleaseArtifactArch,
       fileExtension: 'exe',
     );
 
@@ -732,7 +753,10 @@ This is only applicable when previewing Android releases.''',
     );
     if (!await _runStep(
       'Installing apks',
-      () => bundletool.installApks(apks: apksPath, deviceId: deviceId),
+      () async {
+        await adb.uninstallApp(package: package, deviceId: deviceId);
+        await bundletool.installApks(apks: apksPath, deviceId: deviceId);
+      },
     )) {
       return ExitCode.software.code;
     }
@@ -742,7 +766,6 @@ This is only applicable when previewing Android releases.''',
     // from whenever logcat happens to start.
     String? logsSince;
     if (!await _runStep('Starting app', () async {
-      await adb.clearAppData(package: package, deviceId: deviceId);
       logsSince = await adb.latestLogTimestamp(deviceId: deviceId);
       await adb.startApp(package: package, deviceId: deviceId);
     })) {
@@ -854,6 +877,7 @@ Skipping the ios-deploy fallback because it does not support iOS 17 or later.'''
           ? 'Using device ${deviceForLaunch.name}'
           : '''No iOS 17+ device found, looking for devices running iOS 16 or lower''';
       deviceLocateProgress.complete(progressCompleteMessage);
+      if (deviceForLaunch == null) logger.info(iosSimulatorNotSupportedMessage);
 
       logger.info(
         'This will reinstall the app and clear its data on the device.',
@@ -881,6 +905,14 @@ Skipping the ios-deploy fallback because it does not support iOS 17 or later.'''
       return ExitCode.software.code;
     }
   }
+
+  /// Printed when no iOS 17+ device is found, since people without a phone
+  /// expect a running simulator to be used.
+  @visibleForTesting
+  static const iosSimulatorNotSupportedMessage =
+      "`shorebird preview` doesn't support the iOS simulator yet: Shorebird "
+      "releases are release builds, which Flutter doesn't build for the "
+      'simulator. Use a physical iPhone or iPad.';
 
   /// Returns a paired iOS 17+ device that devicectl knows about but cannot
   /// currently reach (e.g. locked, screen off, off Wi-Fi while wireless
@@ -1005,6 +1037,7 @@ Skipping the ios-deploy fallback because it does not support iOS 17 or later.'''
       releaseId: release.id,
       platform: platform,
       cacheDirectory: cacheDirectory,
+      archiveKey: arch,
       appName: appName,
       extract: extract,
     );
@@ -1112,6 +1145,7 @@ Skipping the ios-deploy fallback because it does not support iOS 17 or later.'''
     required int releaseId,
     required ReleasePlatform platform,
     required Directory cacheDirectory,
+    required String archiveKey,
     required String appName,
     Future<void> Function(File archive, Directory outputDirectory)? extract,
   }) async {
@@ -1122,6 +1156,7 @@ Skipping the ios-deploy fallback because it does not support iOS 17 or later.'''
       'artifact_id': artifact.id,
       'platform': platform.name,
       'arch': artifact.arch,
+      'archive_key': archiveKey,
       'hash': artifact.hash,
       'size': artifact.size,
     });
@@ -1134,7 +1169,7 @@ Skipping the ios-deploy fallback because it does not support iOS 17 or later.'''
             readyFile.readAsStringSync() != readiness) {
           return null;
         }
-        return _validatePreviewLayout(platform, appDirectory);
+        return _validatePreviewLayout(platform, appDirectory, archiveKey);
       } on Object {
         return null;
       }
@@ -1175,7 +1210,11 @@ Skipping the ios-deploy fallback because it does not support iOS 17 or later.'''
           outputDirectory: stagedApp,
         );
       }
-      final stagedExecutable = _validatePreviewLayout(platform, stagedApp);
+      final stagedExecutable = _validatePreviewLayout(
+        platform,
+        stagedApp,
+        archiveKey,
+      );
       File(p.join(entry.path, readyFileName)).writeAsStringSync(
         readiness,
         flush: true,
@@ -1237,6 +1276,7 @@ Skipping the ios-deploy fallback because it does not support iOS 17 or later.'''
   static File _validatePreviewLayout(
     ReleasePlatform platform,
     Directory appDirectory,
+    String archiveKey,
   ) {
     File appFile(List<String> path) =>
         File(p.joinAll([appDirectory.path, ...path]));
@@ -1271,7 +1311,9 @@ Skipping the ios-deploy fallback because it does not support iOS 17 or later.'''
           architecture,
         );
       case ReleasePlatform.windows:
-        final architecture = DesktopArchitecture.native('windows');
+        final architecture = archiveKey == primaryWindowsReleaseArtifactArch
+            ? Arch.x86_64
+            : Arch.arm64;
         executable = windows.findExecutable(releaseDirectory: appDirectory);
         requireExecutable(executable);
         DesktopArchitecture.validateBinary(

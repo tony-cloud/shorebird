@@ -9,15 +9,21 @@ import 'package:path/path.dart' as p;
 import 'package:scoped_deps/scoped_deps.dart';
 import 'package:shorebird_cli/src/artifact_builder/artifact_builder.dart';
 import 'package:shorebird_cli/src/artifact_manager.dart';
+import 'package:shorebird_cli/src/build_flags.dart';
 import 'package:shorebird_cli/src/code_push_client_wrapper.dart';
 import 'package:shorebird_cli/src/code_signer.dart';
 import 'package:shorebird_cli/src/commands/release/releaser.dart';
 import 'package:shorebird_cli/src/common_arguments.dart';
 import 'package:shorebird_cli/src/config/config.dart';
 import 'package:shorebird_cli/src/logging/logging.dart';
+import 'package:shorebird_cli/src/platform/platform.dart';
+import 'package:shorebird_cli/src/release_artifact_source.dart';
 import 'package:shorebird_cli/src/release_type.dart';
 import 'package:shorebird_cli/src/shorebird_env.dart';
 import 'package:shorebird_cli/src/shorebird_flutter.dart';
+import 'package:shorebird_cli/src/split_debug_info.dart';
+import 'package:shorebird_cli/src/symbols/sbsymbols.dart';
+import 'package:shorebird_cli/src/symbols/symbol_extractor.dart';
 import 'package:shorebird_cli/src/third_party/flutter_tools/lib/src/base/process.dart';
 import 'package:shorebird_code_push_client/shorebird_code_push_client.dart';
 import 'package:test/test.dart';
@@ -39,6 +45,12 @@ class _TestReleaser extends Releaser {
 
   final File? nativePackage;
   final List<String> nativeArches;
+  Set<Arch>? testBuiltArchitectures;
+  Map<Arch, String>? testDebugInfoFileNames = const {
+    Arch.arm64: 'app.test-arm64.symbols',
+    Arch.x86_64: 'app.test-x64.symbols',
+  };
+
   @override
   FileSystemEntity? get nativeSelectionPackage => nativePackage;
   @override
@@ -54,6 +66,14 @@ class _TestReleaser extends Releaser {
 
   @override
   String get supplementArtifactArch => 'test_supplement';
+
+  @override
+  Map<Arch, String> get debugInfoFileNames =>
+      testDebugInfoFileNames ?? super.debugInfoFileNames;
+
+  @override
+  Set<Arch> get builtArchitectures =>
+      testBuiltArchitectures ?? super.builtArchitectures;
 
   @override
   String get postReleaseInstructions => '';
@@ -72,11 +92,12 @@ class _TestReleaser extends Releaser {
     required FileSystemEntity releaseArtifactRoot,
   }) async => '1.0.0';
 
+  /// What [releaseArtifactSources] returns.
+  List<ReleaseArtifactSource> artifacts = const [];
+
   @override
-  Future<void> uploadReleaseArtifacts({
-    required Release release,
-    required String appId,
-  }) async {}
+  Future<List<ReleaseArtifactSource>> releaseArtifactSources() async =>
+      artifacts;
 }
 
 void main() {
@@ -96,6 +117,7 @@ void main() {
     late ShorebirdEnv shorebirdEnv;
     late ShorebirdFlutter shorebirdFlutter;
     late ShorebirdLogger logger;
+    late SymbolExtractor symbolExtractor;
     late _TestReleaser releaser;
 
     R runWithOverrides<R>(R Function() body) {
@@ -109,6 +131,7 @@ void main() {
           loggerRef.overrideWith(() => logger),
           shorebirdEnvRef.overrideWith(() => shorebirdEnv),
           shorebirdFlutterRef.overrideWith(() => shorebirdFlutter),
+          symbolExtractorRef.overrideWith(() => symbolExtractor),
         },
       );
     }
@@ -122,7 +145,12 @@ void main() {
     }
 
     setUpAll(() {
+      registerFallbackValue(Directory(''));
       registerFallbackValue(ReleasePlatform.linux);
+      registerFallbackValue(<ReleaseArtifactSource>[]);
+      registerFallbackValue(File(''));
+      registerFallbackValue(SymbolImage.release);
+      registerFallbackValue(SymbolsFormat.sbsymbols);
     });
 
     setUp(() {
@@ -135,6 +163,7 @@ void main() {
       shorebirdEnv = MockShorebirdEnv();
       shorebirdFlutter = MockShorebirdFlutter();
       logger = MockShorebirdLogger();
+      symbolExtractor = MockSymbolExtractor();
 
       when(() => argResults.rest).thenReturn([]);
       when(() => argResults.wasParsed(any())).thenReturn(false);
@@ -153,6 +182,19 @@ void main() {
         () => codeSigner.base64PublicKeyFromPem(managedPem),
       ).thenReturn(managedKeyBase64);
 
+      when(
+        () => symbolExtractor.writeIndex(
+          debugInfo: any(named: 'debugInfo'),
+          output: any(named: 'output'),
+          image: any(named: 'image'),
+        ),
+      ).thenAnswer((invocation) {
+        final output = invocation.namedArguments[const Symbol('output')] as File
+          ..createSync(recursive: true)
+          ..writeAsStringSync('an index');
+        return output;
+      });
+
       releaser = _TestReleaser(argResults: argResults);
     });
 
@@ -164,22 +206,25 @@ void main() {
         );
       });
 
-      test('logs error and exits with usage code when passed', () {
-        when(() => argResults.wasParsed('release-version')).thenReturn(true);
+      test(
+        'exits with an error saying the flag is unsupported when passed',
+        () {
+          when(() => argResults.wasParsed('release-version')).thenReturn(true);
 
-        expect(
-          () => runWithOverrides(releaser.assertReleaseVersionFlagNotProvided),
-          exitsWithCode(ExitCode.usage),
-        );
-        verify(
-          () => logger.err(
-            '''
-The "--release-version" flag is only supported for aar and ios-framework releases.
-
-To change the version of this release, change your app's version in your pubspec.yaml.''',
-          ),
-        ).called(1);
-      });
+          expect(
+            () =>
+                runWithOverrides(releaser.assertReleaseVersionFlagNotProvided),
+            exitsWithError(
+              message:
+                  '--release-version is only supported for aar and '
+                  'ios-framework releases.',
+              hint:
+                  'Remove --release-version. This release takes its version '
+                  'from your pubspec.yaml.',
+            ),
+          );
+        },
+      );
     });
 
     group('useObfuscation', () {
@@ -209,8 +254,13 @@ To change the version of this release, change your app's version in your pubspec
         expect(releaser.ddMaxBytes, equals(10000));
       });
 
-      test('is null for 0, negative, or malformed values', () {
-        for (final value in ['0', '-1', 'abc']) {
+      test('passes 0 through, to turn DD off', () {
+        when(() => argResults['dd-max-bytes']).thenReturn('0');
+        expect(releaser.ddMaxBytes, equals(0));
+      });
+
+      test('is null for negative or malformed values', () {
+        for (final value in ['-1', 'abc']) {
           when(() => argResults['dd-max-bytes']).thenReturn(value);
           expect(releaser.ddMaxBytes, isNull, reason: value);
         }
@@ -242,6 +292,71 @@ To change the version of this release, change your app's version in your pubspec
         releaser.addSplitDebugInfoDefault(buildArgs);
         expect(buildArgs, equals(['--split-debug-info=my/symbols']));
       });
+
+      test(
+        'adds a temporary --split-debug-info when crash reporting is on',
+        () {
+          releaser.crashReportingEnabled = true;
+          final buildArgs = <String>[];
+          releaser.addSplitDebugInfoDefault(buildArgs);
+
+          final tempPath = splitDebugInfoDirectory(buildArgs);
+          expect(tempPath, isNotNull);
+          final tempDir = Directory(tempPath!);
+          addTearDown(() {
+            if (tempDir.existsSync()) tempDir.deleteSync(recursive: true);
+          });
+          expect(tempDir.existsSync(), isTrue);
+
+          final secondArgs = <String>[];
+          releaser.addSplitDebugInfoDefault(secondArgs);
+          expect(splitDebugInfoDirectory(secondArgs), equals(tempPath));
+        },
+      );
+
+      test(
+        'adds build/shorebird/symbols when crash reporting is on and the '
+        'symbol indexes must be kept',
+        () {
+          releaser
+            ..crashReportingEnabled = true
+            ..keepsSymbolIndexes = true;
+          final buildArgs = <String>[];
+          releaser.addSplitDebugInfoDefault(buildArgs);
+
+          expect(
+            buildArgs,
+            equals(['--split-debug-info=$defaultSplitDebugInfoPath']),
+          );
+          expect(
+            releaser.splitDebugInfoPath,
+            equals(defaultSplitDebugInfoPath),
+          );
+        },
+      );
+
+      test(
+        'does not add a temporary --split-debug-info when '
+        'debugInfoFileNames is empty',
+        () {
+          releaser
+            ..crashReportingEnabled = true
+            ..testDebugInfoFileNames = null;
+          final buildArgs = <String>[];
+          releaser.addSplitDebugInfoDefault(buildArgs);
+          expect(buildArgs, isEmpty);
+        },
+      );
+
+      test(
+        'preserves user --split-debug-info when crash reporting is on',
+        () {
+          releaser.crashReportingEnabled = true;
+          final buildArgs = ['--split-debug-info=my/symbols'];
+          releaser.addSplitDebugInfoDefault(buildArgs);
+          expect(buildArgs, equals(['--split-debug-info=my/symbols']));
+        },
+      );
     });
 
     group('addObfuscationMapArgs', () {
@@ -296,6 +411,59 @@ To change the version of this release, change your app's version in your pubspec
         await runWithOverrides(() => releaser.addObfuscationMapArgs(buildArgs));
 
         expect(buildArgs, equals([saveMapArg()]));
+      });
+
+      group('when the user passes --save-obfuscation-map', () {
+        const userArg =
+            '--extra-gen-snapshot-options='
+            '--save-obfuscation-map=build/map.json';
+
+        setUp(() {
+          when(() => argResults.rest).thenReturn([userArg]);
+        });
+
+        test('keeps theirs and reads the map from their path', () async {
+          setObfuscate(enabled: true);
+          stubPreStrip(preStrip: false);
+
+          final buildArgs = [userArg];
+          await runWithOverrides(
+            () => releaser.addObfuscationMapArgs(buildArgs),
+          );
+
+          expect(buildArgs, equals([userArg]));
+          expect(
+            runWithOverrides(() => releaser.obfuscationMapPath),
+            equals(p.join(projectRoot.path, 'build', 'map.json')),
+          );
+        });
+
+        test('finds it among comma-separated options', () {
+          // An absolute path in this platform's style.
+          final absolutePath = p.join(Directory.systemTemp.path, 'b.json');
+          when(() => argResults.rest).thenReturn([
+            '--extra-gen-snapshot-options=--foo,--save-obfuscation-map=a.json',
+            '--extra-gen-snapshot-options',
+            '--save-obfuscation-map=$absolutePath',
+          ]);
+          expect(
+            runWithOverrides(() => releaser.userObfuscationMapPath),
+            equals(absolutePath),
+          );
+          expect(
+            runWithOverrides(() => releaser.obfuscationMapPath),
+            equals(p.normalize(absolutePath)),
+          );
+        });
+
+        test('verifies the map at their path', () {
+          setObfuscate(enabled: true);
+          File(
+            p.join(projectRoot.path, 'build', 'map.json'),
+          ).createSync(recursive: true);
+
+          runWithOverrides(releaser.verifyObfuscationMap);
+        });
       });
     });
 
@@ -376,9 +544,14 @@ To change the version of this release, change your app's version in your pubspec
           () => codeSigner.base64PublicKeyFromPem('customer-pem'),
         ).thenReturn('Y3VzdG9tZXI=');
 
+        when(() => codeSigner.publicKeyBits('customer-pem')).thenReturn(2048);
+
         final key = await runWithOverrides(releaser.resolvePatchSigningKey);
 
         expect(key, equals('Y3VzdG9tZXI='));
+        verify(
+          () => logger.warn(any(that: contains('2048-bit RSA'))),
+        ).called(1);
         expect(
           releaser.signing,
           equals(
@@ -825,22 +998,19 @@ To change the version of this release, change your app's version in your pubspec
         ).called(1);
       });
 
-      test('logs error and exits when the map was not generated', () {
+      test('exits with an error when the map was not generated', () {
         setObfuscate(enabled: true);
 
         expect(
           () => runWithOverrides(releaser.verifyObfuscationMap),
-          exitsWithCode(ExitCode.software),
-        );
-        verify(
-          () => logger.err(
-            any(
-              that: contains(
-                'Obfuscation was enabled but the obfuscation map was not',
-              ),
+          exitsWithError(
+            message: contains(
+              'Obfuscation was enabled but the obfuscation map was not',
             ),
+            hint: 'Re-run with --verbose to see the build output.',
+            exitCode: ExitCode.software,
           ),
-        ).called(1);
+        );
       });
     });
 
@@ -888,22 +1058,99 @@ To change the version of this release, change your app's version in your pubspec
         ).called(1);
       });
 
-      test('returns null when there is no supplement directory', () {
+      test('returns null when there is no project', () {
         supplementDir.deleteSync(recursive: true);
+        when(
+          () => artifactManager.getReleaseSupplementDirectory(
+            platformSubdir: any(named: 'platformSubdir'),
+            create: any(named: 'create'),
+          ),
+        ).thenReturn(null);
 
         final result = runWithOverrides(releaser.assembleSupplementDirectory);
 
         expect(result, isNull);
       });
 
-      test('removes a stale obfuscation map and returns null', () {
+      test('records the build flags as hashes', () {
+        when(() => argResults.wasParsed('dart-define')).thenReturn(true);
+        when(() => argResults['dart-define']).thenReturn(['API_KEY=secret']);
+
+        final result = runWithOverrides(releaser.assembleSupplementDirectory);
+
+        final recorded = File(
+          p.join(result!.path, 'build_flags.json'),
+        ).readAsStringSync();
+        expect(recorded, isNot(contains('secret')));
+        expect(
+          BuildFlags.fromJson(
+            json.decode(recorded) as Map<String, dynamic>,
+          ).dartDefines.keys,
+          equals(['API_KEY']),
+        );
+      });
+
+      test(
+        "extracts each architecture's symbol index when crash reporting is on",
+        () {
+          releaser.crashReportingEnabled = true;
+          setObfuscate(enabled: true);
+          final debugInfo =
+              File(
+                  p.join(
+                    projectRoot.path,
+                    defaultSplitDebugInfoPath,
+                    'app.test-arm64.symbols',
+                  ),
+                )
+                ..createSync(recursive: true)
+                ..writeAsStringSync('debug info');
+
+          runWithOverrides(releaser.assembleSupplementDirectory);
+
+          verify(
+            () => symbolExtractor.writeIndex(
+              debugInfo: any(
+                named: 'debugInfo',
+                that: isA<File>().having((f) => f.path, 'path', debugInfo.path),
+              ),
+              output: any(named: 'output'),
+              image: SymbolImage.release,
+            ),
+          ).called(1);
+        },
+      );
+
+      test('skips symbol extraction when crash reporting is off', () {
+        setObfuscate(enabled: true);
+        File(
+            p.join(
+              projectRoot.path,
+              defaultSplitDebugInfoPath,
+              'app.test-arm64.symbols',
+            ),
+          )
+          ..createSync(recursive: true)
+          ..writeAsStringSync('debug info');
+
+        runWithOverrides(releaser.assembleSupplementDirectory);
+
+        verifyNever(
+          () => symbolExtractor.writeIndex(
+            debugInfo: any(named: 'debugInfo'),
+            output: any(named: 'output'),
+            image: any(named: 'image'),
+          ),
+        );
+      });
+
+      test('removes a stale obfuscation map', () {
         File(p.join(supplementDir.path, 'obfuscation_map.json'))
           ..createSync(recursive: true)
           ..writeAsStringSync('{"stale": true}');
 
-        final result = runWithOverrides(releaser.assembleSupplementDirectory);
+        runWithOverrides(releaser.assembleSupplementDirectory);
 
-        expect(result, isNull);
         expect(
           File(p.join(supplementDir.path, 'obfuscation_map.json')).existsSync(),
           isFalse,
@@ -916,21 +1163,205 @@ To change the version of this release, change your app's version in your pubspec
       });
     });
 
-    group('uploadSupplementArtifact', () {
-      setUp(() {
-        when(
-          () => codePushClientWrapper.createSupplementReleaseArtifact(
-            appId: any(named: 'appId'),
-            releaseId: any(named: 'releaseId'),
-            platform: any(named: 'platform'),
-            supplementDirectoryPath: any(named: 'supplementDirectoryPath'),
-            arch: any(named: 'arch'),
-            signing: any(named: 'signing'),
-          ),
-        ).thenAnswer((_) async {});
+    group('splitDebugInfoPath', () {
+      test('is null when the build writes no symbols', () {
+        expect(runWithOverrides(() => releaser.splitDebugInfoPath), isNull);
       });
 
-      test('uploads nothing when there is no supplement', () async {
+      test("is Shorebird's default for an obfuscated release", () {
+        setObfuscate(enabled: true);
+
+        expect(
+          runWithOverrides(() => releaser.splitDebugInfoPath),
+          equals(defaultSplitDebugInfoPath),
+        );
+      });
+
+      test('is the directory the user passed', () {
+        when(() => argResults.wasParsed('split-debug-info')).thenReturn(true);
+        when(() => argResults['split-debug-info']).thenReturn('my/symbols');
+
+        expect(
+          runWithOverrides(() => releaser.splitDebugInfoPath),
+          equals('my/symbols'),
+        );
+      });
+    });
+
+    group('debugInfoFiles', () {
+      setUp(() => setObfuscate(enabled: true));
+
+      File debugInfo(String name) =>
+          File(p.join(projectRoot.path, defaultSplitDebugInfoPath, name));
+
+      test('is empty when the build wrote no symbols', () {
+        setObfuscate(enabled: false);
+
+        expect(runWithOverrides(() => releaser.debugInfoFiles), isEmpty);
+      });
+
+      test('defaults debugInfoFileNames to empty and skips unnamed archs', () {
+        releaser
+          ..testDebugInfoFileNames = null
+          ..testBuiltArchitectures = const {Arch.arm64};
+
+        expect(releaser.debugInfoFileNames, isEmpty);
+        expect(runWithOverrides(() => releaser.debugInfoFiles), isEmpty);
+      });
+
+      test('holds only the architectures the build produced', () {
+        debugInfo('app.test-arm64.symbols')
+          ..createSync(recursive: true)
+          ..writeAsStringSync('arm64 debug info');
+        debugInfo('app.test-x64.symbols')
+          ..createSync(recursive: true)
+          ..writeAsStringSync('stale x64 debug info from an earlier build');
+        releaser.testBuiltArchitectures = const {Arch.arm64};
+
+        final files = runWithOverrides(() => releaser.debugInfoFiles);
+
+        expect(files.keys, equals([Arch.arm64]));
+        expect(
+          files[Arch.arm64]!.path,
+          equals(debugInfo('app.test-arm64.symbols').path),
+        );
+      });
+    });
+
+    group('extractSymbolIndexes', () {
+      setUp(() {
+        releaser.crashReportingEnabled = true;
+        setObfuscate(enabled: true);
+      });
+
+      File debugInfo(String name) =>
+          File(p.join(projectRoot.path, defaultSplitDebugInfoPath, name))
+            ..createSync(recursive: true)
+            ..writeAsStringSync('debug info');
+
+      test("writes an index beside each architecture's debug info", () {
+        final arm64 = debugInfo('app.test-arm64.symbols');
+        final x64 = debugInfo('app.test-x64.symbols');
+
+        runWithOverrides(releaser.extractSymbolIndexes);
+
+        for (final file in [arm64, x64]) {
+          verify(
+            () => symbolExtractor.writeIndex(
+              debugInfo: any(
+                named: 'debugInfo',
+                that: isA<File>().having((f) => f.path, 'path', file.path),
+              ),
+              output: any(
+                named: 'output',
+                that: isA<File>().having(
+                  (f) => f.path,
+                  'path',
+                  p.setExtension(file.path, '.sbsymbols'),
+                ),
+              ),
+              image: SymbolImage.release,
+            ),
+          ).called(1);
+        }
+      });
+
+      test('extracts nothing when crash reporting is off', () {
+        releaser.crashReportingEnabled = false;
+        debugInfo('app.test-arm64.symbols');
+
+        runWithOverrides(releaser.extractSymbolIndexes);
+
+        verifyNever(
+          () => symbolExtractor.writeIndex(
+            debugInfo: any(named: 'debugInfo'),
+            output: any(named: 'output'),
+            image: any(named: 'image'),
+          ),
+        );
+      });
+
+      test('says so at --verbose when there is no index to extract', () {
+        debugInfo('app.test-arm64.symbols');
+        when(
+          () => symbolExtractor.writeIndex(
+            debugInfo: any(named: 'debugInfo'),
+            output: any(named: 'output'),
+            image: any(named: 'image'),
+          ),
+        ).thenReturn(null);
+
+        runWithOverrides(releaser.extractSymbolIndexes);
+
+        verify(
+          () => logger.detail(
+            any(that: contains('No symbol index extracted from')),
+          ),
+        ).called(1);
+      });
+    });
+
+    group('deleteTempSplitDebugInfoDirectory', () {
+      test('deletes the temporary debug info of a default build, and forgets '
+          'its indexes', () async {
+        releaser.crashReportingEnabled = true;
+        setObfuscate(enabled: false);
+        late Directory tempDir;
+
+        await runWithOverrides(
+          () => releaser.runReleaseBuild((buildArgs, _) async {
+            tempDir = Directory(splitDebugInfoDirectory(buildArgs)!);
+            File(p.join(tempDir.path, 'app.test-arm64.symbols'))
+              ..createSync(recursive: true)
+              ..writeAsStringSync('debug info');
+          }),
+        );
+        runWithOverrides(releaser.extractSymbolIndexes);
+        expect(releaser.symbolIndexes, isNotEmpty);
+
+        releaser.deleteTempSplitDebugInfoDirectory();
+
+        expect(tempDir.existsSync(), isFalse);
+        expect(releaser.symbolIndexes, isEmpty);
+      });
+
+      test('cleans up temporary debug info when release build fails', () async {
+        releaser.crashReportingEnabled = true;
+        setObfuscate(enabled: false);
+        late Directory tempDir;
+
+        await expectLater(
+          () => runWithOverrides(
+            () => releaser.runReleaseBuild((buildArgs, _) async {
+              tempDir = Directory(splitDebugInfoDirectory(buildArgs)!);
+              throw Exception('build failed');
+            }),
+          ),
+          throwsException,
+        );
+        expect(tempDir.existsSync(), isFalse);
+      });
+
+      test('does not delete user-provided --split-debug-info', () async {
+        releaser.crashReportingEnabled = true;
+        setObfuscate(enabled: false);
+        final userDir = Directory(p.join(projectRoot.path, 'my', 'symbols'))
+          ..createSync(recursive: true);
+        when(() => argResults.wasParsed('split-debug-info')).thenReturn(true);
+        when(() => argResults['split-debug-info']).thenReturn('my/symbols');
+        File(p.join(userDir.path, 'app.test-arm64.symbols'))
+          ..createSync(recursive: true)
+          ..writeAsStringSync('debug info');
+
+        runWithOverrides(releaser.extractSymbolIndexes);
+        releaser.deleteTempSplitDebugInfoDirectory();
+
+        expect(userDir.existsSync(), isTrue);
+      });
+    });
+
+    group('supplementArtifactSource', () {
+      test('returns null when there is no supplement', () {
         when(
           () => artifactManager.getReleaseSupplementDirectory(
             platformSubdir: any(named: 'platformSubdir'),
@@ -938,19 +1369,9 @@ To change the version of this release, change your app's version in your pubspec
           ),
         ).thenReturn(null);
 
-        await runWithOverrides(
-          () => releaser.uploadSupplementArtifact(appId: 'app', releaseId: 1),
-        );
+        final result = runWithOverrides(releaser.supplementArtifactSource);
 
-        verifyNever(
-          () => codePushClientWrapper.createSupplementReleaseArtifact(
-            appId: any(named: 'appId'),
-            releaseId: any(named: 'releaseId'),
-            platform: any(named: 'platform'),
-            supplementDirectoryPath: any(named: 'supplementDirectoryPath'),
-            arch: any(named: 'arch'),
-          ),
-        );
+        expect(result, isNull);
       });
 
       test(
@@ -967,20 +1388,16 @@ To change the version of this release, change your app's version in your pubspec
               create: any(named: 'create'),
             ),
           ).thenReturn(supplement);
-          await runWithOverrides(
-            () => releaser.uploadSupplementArtifact(
-              appId: 'app',
-              releaseId: 42,
-              releaseVersion: '2.0.0+3',
-            ),
-          );
+          final source = runWithOverrides(releaser.supplementArtifactSource)!;
+          releaser.stampSupplement(Directory(source.path), 42, '2.0.0+3');
           final policy = jsonDecode(manifest.readAsStringSync()) as Map;
           expect(policy['release_id'], 42);
           expect(policy['app_build_id'], '2.0.0+3');
         },
       );
 
-      test('uploads the supplement directory when there is one', () async {
+      test('returns the assembled supplement directory, where it is, to be '
+          'zipped as its arch', () {
         setObfuscate(enabled: true);
         File(obfuscationMapPath()).createSync(recursive: true);
         final supplementDir = Directory(
@@ -992,26 +1409,29 @@ To change the version of this release, change your app's version in your pubspec
             create: any(named: 'create'),
           ),
         ).thenReturn(supplementDir);
-        const signing = ArtifactSigningRequest(
-          mode: ReleaseSigningMode.managed,
-          keyId: 7,
-        );
-        releaser.signing = signing;
 
-        await runWithOverrides(
-          () => releaser.uploadSupplementArtifact(appId: 'app', releaseId: 1),
-        );
+        final result = runWithOverrides(releaser.supplementArtifactSource);
 
-        verify(
-          () => codePushClientWrapper.createSupplementReleaseArtifact(
-            appId: 'app',
-            releaseId: 1,
-            platform: ReleasePlatform.linux,
-            supplementDirectoryPath: supplementDir.path,
-            arch: 'test_supplement',
-            signing: signing,
+        expect(
+          result,
+          equals(
+            ReleaseArtifactSource(
+              path: supplementDir.absolute.path,
+              packaging: ReleaseArtifactPackaging.zip,
+              zipName: 'test_supplement',
+              name: 'supplement',
+              arch: 'test_supplement',
+              platform: ReleasePlatform.linux,
+              canSideload: false,
+            ),
           ),
-        ).called(1);
+        );
+        expect(
+          File(
+            p.join(supplementDir.path, 'obfuscation_map.json'),
+          ).existsSync(),
+          isTrue,
+        );
       });
     });
   });

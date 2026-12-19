@@ -16,6 +16,7 @@ import 'package:shorebird_cli/src/extensions/directory.dart';
 import 'package:shorebird_cli/src/flutter_version_constraints.dart';
 import 'package:shorebird_cli/src/http_client/http_client.dart';
 import 'package:shorebird_cli/src/logging/logging.dart';
+import 'package:shorebird_cli/src/pinned_checksums.dart';
 import 'package:shorebird_cli/src/platform.dart';
 import 'package:shorebird_cli/src/platform/desktop_architecture.dart';
 import 'package:shorebird_cli/src/platform/platform.dart' show Arch;
@@ -263,11 +264,12 @@ class Cache {
   static const maxCachedPreviews = 10;
 
   /// Removes cached previews (`bin/cache/previews/<app>/<artifact>`) beyond
-  /// the [maxCachedPreviews] most recently used, and any not used within
-  /// [unusedCacheMaxAge], and returns the paths removed.
+  /// the [maxCachedPreviews] most recently used, any not used within
+  /// [unusedCacheMaxAge], and stale staging directories left behind by runs
+  /// that stopped, and returns the paths removed.
   ///
-  /// A preview is every artifact sharing a name up to its extension (see
-  /// [_previewName]), so an Android release's `.aab` and the `.apks` built
+  /// A preview is every artifact sharing a name up to its extension, see
+  /// [_previewName], so an Android release's `.aab` and the `.apks` built
   /// from it count once. Also
   /// removes markers whose artifact is gone and app directories left empty.
   /// A pruned preview is downloaded again on its next run.
@@ -286,11 +288,24 @@ class Cache {
         .whereType<Directory>()
         .toList();
 
+    final downloadCutoff = clock.now().subtract(releaseArtifactDownloadMaxAge);
+    final removed = <String>[];
     final previews = <String, List<FileSystemEntity>>{};
     for (final appDirectory in appDirectories) {
       for (final artifact in appDirectory.listSync()) {
         if (artifact.path.endsWith(previewLastUsedSuffix) ||
             p.basename(artifact.path).startsWith(previewStagingPrefix)) {
+          continue;
+        }
+        if (p
+            .basename(artifact.path)
+            .startsWith(
+              releaseArtifactDownloadPrefix,
+            )) {
+          if (!artifact.statSync().modified.isAfter(downloadCutoff) &&
+              deleteIgnoringErrors(artifact)) {
+            removed.add(artifact.path);
+          }
           continue;
         }
         previews
@@ -313,7 +328,6 @@ class Cache {
         (artifacts: artifacts, lastUsed: lastUsedOf(artifacts)),
     ]..sort((a, b) => b.lastUsed.compareTo(a.lastUsed));
 
-    final removed = <String>[];
     for (final (index, preview) in byRecency.indexed) {
       if (index < maxCachedPreviews && !isUnusedSince(preview.lastUsed)) {
         continue;
@@ -525,7 +539,9 @@ abstract class CachedArtifact {
   /// The SHA256 checksum of the artifact binary.
   ///
   /// When null, the checksum is not verified and the downloaded artifact
-  /// is assumed to be correct.
+  /// is assumed to be correct. Separately, [update] checks a download against
+  /// the checksum the Flutter checkout pins for its URL, if any (see
+  /// [pinnedChecksumFor]).
   String? get checksum;
 
   /// Extract the artifact from the provided [stream] to the [outputPath].
@@ -575,6 +591,16 @@ abstract class CachedArtifact {
     final updateProgress = logger.progress('Downloading $fileName...');
 
     final url = await storageUrl;
+    // Looked up before the request, so a damaged list fails without one.
+    final PinnedChecksum? pinned;
+    try {
+      pinned = _legacyShorebirdTool
+          ? pinnedChecksumFor(url, baseUrl: cache.artifactBaseUrl)
+          : null;
+    } catch (_) {
+      updateProgress.fail();
+      rethrow;
+    }
     final request = http.Request('GET', Uri.parse(url));
     final http.StreamedResponse response;
     try {
@@ -613,11 +639,29 @@ allowed to access $url.''');
 
     final extractProgress = logger.progress('Extracting $fileName...');
     final artifactDirectory = Directory(p.dirname(file.path));
+    Directory? downloadDirectory;
     try {
-      await extractArtifact(response.stream, artifactDirectory.path);
+      var stream = response.stream;
+      if (pinned != null) {
+        // Check the bytes as served (for the patch tool, the zip) before
+        // extracting any of them.
+        final directory = downloadDirectory = Directory.systemTemp
+            .createTempSync();
+        final download = File(p.join(directory.path, 'download'));
+        await stream.pipe(download.openWrite());
+        if (!checksumChecker.checkFile(download, pinned.sha256)) {
+          throw CacheUpdateFailure(
+            '''Failed to download $fileName from $url: checksum mismatch. ${pinned.source.path} pins ${pinned.path} to sha256 ${pinned.sha256}.''',
+          );
+        }
+        stream = http.ByteStream(download.openRead());
+      }
+      await extractArtifact(stream, artifactDirectory.path);
     } catch (_) {
       extractProgress.fail();
       rethrow;
+    } finally {
+      downloadDirectory?.deleteTemporarySync();
     }
 
     final expectedChecksum = checksum;

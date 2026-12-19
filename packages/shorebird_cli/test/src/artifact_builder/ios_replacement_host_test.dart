@@ -10,8 +10,10 @@ import 'package:scoped_deps/scoped_deps.dart';
 import 'package:shorebird_cli/src/abi.dart';
 import 'package:shorebird_cli/src/artifact_builder/artifact_builder.dart';
 import 'package:shorebird_cli/src/artifact_builder/ios_replacement_host.dart';
+import 'package:shorebird_cli/src/cache.dart';
 import 'package:shorebird_cli/src/engine_config.dart';
 import 'package:shorebird_cli/src/security_profile.dart';
+import 'package:shorebird_cli/src/shorebird_apple_boot_mount.dart';
 import 'package:shorebird_cli/src/shorebird_artifacts.dart';
 import 'package:shorebird_cli/src/shorebird_env.dart';
 import 'package:shorebird_cli/src/shorebird_process.dart';
@@ -608,6 +610,22 @@ void main() {
             processRef.overrideWith(() => process),
           },
         );
+        final enginePath = files[ShorebirdArtifact.macosEngineBinary]!.path;
+        if (!shorebirdAppleMountsValid(root.path, [enginePath])) {
+          await expectLater(
+            scoped(),
+            throwsA(
+              isA<CacheUpdateFailure>().having(
+                (failure) => failure.message,
+                'message',
+                contains('must be on the boot Data volume'),
+              ),
+            ),
+          );
+          // The fixture is outside the supported mount. Exercise the signed
+          // member checks separately using the mocked Flutter resolver.
+          when(() => env.appleBuildState).thenReturn(null);
+        }
         final host = await scoped();
         expect(host.hostAbi, hasLength(64));
         host.validateReleased(host.manifest);

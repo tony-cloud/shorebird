@@ -10,6 +10,7 @@ import 'package:meta/meta.dart';
 import 'package:scoped_deps/scoped_deps.dart';
 import 'package:shorebird_cli/src/api_error_exit.dart';
 import 'package:shorebird_cli/src/cache.dart';
+import 'package:shorebird_cli/src/command_error.dart';
 import 'package:shorebird_cli/src/commands/commands.dart';
 import 'package:shorebird_cli/src/commands/release/release_finalize_command.dart';
 import 'package:shorebird_cli/src/engine_config.dart';
@@ -17,6 +18,7 @@ import 'package:shorebird_cli/src/interactive_mode.dart';
 import 'package:shorebird_cli/src/json_output.dart';
 import 'package:shorebird_cli/src/logging/logging.dart';
 import 'package:shorebird_cli/src/platform.dart';
+import 'package:shorebird_cli/src/server_notices.dart';
 import 'package:shorebird_cli/src/shorebird_artifacts.dart';
 import 'package:shorebird_cli/src/shorebird_command.dart';
 import 'package:shorebird_cli/src/shorebird_documentation.dart';
@@ -95,8 +97,10 @@ class ShorebirdCliCommandRunner extends CompletionCommandRunner<int> {
     addCommand(AuthCommand());
     addCommand(CacheCommand());
     addCommand(ChannelsCommand());
+    addCommand(CrashesCommand());
     addCommand(CreateCommand());
     addCommand(DoctorCommand());
+    addCommand(EnterpriseCommand());
     addCommand(FlutterCommand());
     addCommand(InitCommand());
     addCommand(InvitationsCommand());
@@ -250,13 +254,6 @@ class ShorebirdCliCommandRunner extends CompletionCommandRunner<int> {
         );
       }
 
-      // In JSON mode, suppress verbose logging — it writes to stdout and
-      // would corrupt the JSON output. Verbose output still goes to the
-      // log file via ShorebirdLogger.detail.
-      if (!jsonMode && topLevelResults['verbose'] == true) {
-        logger.level = Level.verbose;
-      }
-
       shorebirdEnv.persistHostedUriFromEnvironment();
 
       final process = ShorebirdProcess();
@@ -277,9 +274,19 @@ class ShorebirdCliCommandRunner extends CompletionCommandRunner<int> {
       // Suppress ANSI escape codes when the user has opted into a
       // non-interactive output mode. When stdout/stderr aren't TTYs the io
       // package already disables ANSI automatically.
+      final notices = ServerNotices();
       Future<int?> runWithRefs() => runScoped<Future<int?>>(
-        () => runCommand(topLevelResults),
+        () {
+          // Set here, inside the --json redirect, because a logger writes to
+          // the stdout of the zone it is first read in: read outside, it
+          // would print verbose (and all other) lines into the envelope.
+          if (topLevelResults['verbose'] == true) {
+            logger.level = Level.verbose;
+          }
+          return runCommand(topLevelResults);
+        },
         values: {
+          serverNoticesRef.overrideWith(() => notices),
           engineConfigRef.overrideWith(() => engineConfig),
           isDevModeRef.overrideWith(() => devMode),
           isJsonModeRef.overrideWith(() => jsonMode),
@@ -380,6 +387,15 @@ class ShorebirdCliCommandRunner extends CompletionCommandRunner<int> {
       // --json command always leaves exactly one on stdout: the command's if
       // it wrote one, otherwise the runner's.
       final envelope = JsonEnvelopeTracker();
+      // Runs [body] where [jsonEnvelopeTrackerRef] reads [envelope], so an
+      // envelope written here is recorded and carries the command's
+      // errorData.
+      T inEnvelope<T>(T Function() body) => runScoped(
+        body,
+        values: {
+          jsonEnvelopeTrackerRef.overrideWith(() => envelope),
+        },
+      );
       final aliasNotice = _aliasNotice(topLevelResults);
       // Under --json, human lines already go to stderr, so the notice
       // never reaches the envelope.
@@ -391,12 +407,8 @@ class ShorebirdCliCommandRunner extends CompletionCommandRunner<int> {
         }
       }
       try {
-        exitCode = await runScoped(
-          () => super.runCommand(topLevelResults),
-          values: {
-            jsonEnvelopeTrackerRef.overrideWith(() => envelope),
-          },
-        );
+        await _installPinnedFlutterIfUsed(topLevelResults);
+        exitCode = await inEnvelope(() => super.runCommand(topLevelResults));
         // A command that fails by returning an exit code (a failed
         // precondition, say) may not have written an envelope. Write the
         // same one a thrown ProcessExit gets.
@@ -404,11 +416,18 @@ class ShorebirdCliCommandRunner extends CompletionCommandRunner<int> {
             !envelope.written &&
             exitCode != null &&
             exitCode != ExitCode.success.code) {
-          JsonResult.error(
-            code: JsonErrorCode.processExit,
-            message: 'Process exited with code $exitCode.',
-            command: commandName,
-          ).write();
+          inEnvelope(
+            () => JsonResult.error(
+              code: JsonErrorCode.processExit,
+              message: 'Process exited with code $exitCode.',
+              command: commandName,
+            ).write(),
+          );
+        }
+      } on CommandError catch (error) {
+        exitCode = error.exitCode;
+        if (!(isJsonMode && envelope.written)) {
+          inEnvelope(() => error.report(command: commandName));
         }
       } on ProcessExit catch (error) {
         exitCode = error.exitCode;
@@ -422,20 +441,22 @@ class ShorebirdCliCommandRunner extends CompletionCommandRunner<int> {
               ? error.failure
               : null;
           final apiError = error is ApiErrorExit ? error.error : null;
-          JsonResult.error(
-            code: failure == null
-                ? JsonErrorCode.processExit
-                : JsonErrorCode.preconditionFailed,
-            message:
-                failure?.message ??
-                apiError?.message ??
-                'Process exited with code ${error.exitCode}.',
-            hint: failure?.hint,
-            apiCode: apiError?.code,
-            details: apiError?.details,
-            documentationUrl: apiError?.documentationUrl,
-            command: commandName,
-          ).write();
+          inEnvelope(
+            () => JsonResult.error(
+              code: failure == null
+                  ? JsonErrorCode.processExit
+                  : JsonErrorCode.preconditionFailed,
+              message:
+                  failure?.message ??
+                  apiError?.message ??
+                  'Process exited with code ${error.exitCode}.',
+              hint: failure?.hint,
+              apiCode: apiError?.code,
+              details: apiError?.details,
+              documentationUrl: apiError?.documentationUrl,
+              command: commandName,
+            ).write(),
+          );
         }
       } on UsageException catch (e) {
         if (isJsonMode) {
@@ -444,12 +465,14 @@ class ShorebirdCliCommandRunner extends CompletionCommandRunner<int> {
           final hint = subcommand == null
               ? 'Run: shorebird --help'
               : 'Run: shorebird $subcommand --help'; // coverage:ignore-line
-          JsonResult.error(
-            code: JsonErrorCode.usageError,
-            message: e.message,
-            hint: hint,
-            command: commandName,
-          ).write();
+          inEnvelope(
+            () => JsonResult.error(
+              code: JsonErrorCode.usageError,
+              message: e.message,
+              hint: hint,
+              command: commandName,
+            ).write(),
+          );
         } else {
           logger
             ..err(e.message)
@@ -461,12 +484,14 @@ class ShorebirdCliCommandRunner extends CompletionCommandRunner<int> {
       } on InteractivePromptRequiredException catch (e) {
         if (isJsonMode) {
           if (envelope.written) return ExitCode.usage.code;
-          JsonResult.error(
-            code: JsonErrorCode.interactivePromptRequired,
-            message: e.promptText,
-            hint: e.hint,
-            command: commandName,
-          ).write();
+          inEnvelope(
+            () => JsonResult.error(
+              code: JsonErrorCode.interactivePromptRequired,
+              message: e.promptText,
+              hint: e.hint,
+              command: commandName,
+            ).write(),
+          );
         } else {
           logger
             ..err(
@@ -484,16 +509,26 @@ class ShorebirdCliCommandRunner extends CompletionCommandRunner<int> {
         // ignore: avoid_catches_without_on_clauses
       } catch (error, stackTrace) {
         if (isJsonMode && !envelope.written) {
-          JsonResult.error(
-            code: JsonErrorCode.softwareError,
-            message: '$error',
-            command: commandName,
-          ).write();
+          inEnvelope(
+            () => JsonResult.error(
+              code: JsonErrorCode.softwareError,
+              message: '$error',
+              command: commandName,
+            ).write(),
+          );
         }
         logger
           ..err('$error')
           ..detail('$stackTrace');
         exitCode = ExitCode.software.code;
+      }
+      // After the command's own output and any error, so the notice is the
+      // last thing read. In --json mode it goes to stderr with the rest of
+      // the human output, as it does for a command that reserves stdout.
+      if (_reservesStdout(topLevelResults)) {
+        await runWithStdoutOnStderr(() async => serverNotices.printAll());
+      } else {
+        serverNotices.printAll();
       }
       // Every --json run leaves exactly one envelope on stdout. A command
       // that succeeded without writing one (it has no JSON output, or it only
@@ -527,6 +562,10 @@ You can also $fileAnIssue if you think this is a bug. Please include the followi
 ${currentRunLogFile.absolute.path}
 ''');
     }
+
+    // A command that has to stay fast and quiet (the shims' `flutter path
+    // --install`) gets neither pruning nor the update check.
+    if (!_runsUpkeep(topLevelResults)) return exitCode;
 
     if (reservesStdout) {
       await runWithStdoutOnStderr(() async => _pruneUnusedCaches());
@@ -571,9 +610,26 @@ ${currentRunLogFile.absolute.path}
         '`$executableName ${canonical.join(' ')}`.';
   }
 
-  /// Whether the command [topLevelResults] ran is a [ShorebirdCommand] whose
-  /// output owns stdout (see [ShorebirdCommand.reservesStdout]).
-  bool _reservesStdout(ArgResults topLevelResults) {
+  /// Whether [topLevelResults] only asks for help: `--help` anywhere, or a
+  /// command that has subcommands and no default, which prints its usage.
+  bool _onlyShowsHelp(ArgResults topLevelResults) {
+    for (
+      var results = topLevelResults.command;
+      results != null;
+      results = results.command
+    ) {
+      if (results.options.contains('help') && results.flag('help')) {
+        return true;
+      }
+    }
+    final command = _commandOf(topLevelResults);
+    return command != null &&
+        command.subcommands.isNotEmpty &&
+        (command is! ShorebirdCommand || command.defaultSubcommand == null);
+  }
+
+  /// The command [topLevelResults] runs, or null if it names none.
+  Command<int>? _commandOf(ArgResults topLevelResults) {
     Command<int>? command;
     var available = commands;
     for (
@@ -582,10 +638,53 @@ ${currentRunLogFile.absolute.path}
       results = results.command
     ) {
       command = available[results.name];
-      if (command == null) return false;
+      if (command == null) return null;
       available = command.subcommands;
     }
+    return command;
+  }
+
+  /// Whether the command [topLevelResults] ran is a [ShorebirdCommand] whose
+  /// output owns stdout (see [ShorebirdCommand.reservesStdout]).
+  bool _reservesStdout(ArgResults topLevelResults) {
+    final command = _commandOf(topLevelResults);
     return command is ShorebirdCommand && command.reservesStdout;
+  }
+
+  /// Whether the command [topLevelResults] ran wants the runner's upkeep
+  /// after it (see [ShorebirdCommand.runsUpkeep]). A command that isn't a
+  /// [ShorebirdCommand], or none, gets it.
+  bool _runsUpkeep(ArgResults topLevelResults) {
+    final command = _commandOf(topLevelResults);
+    return command is! ShorebirdCommand || command.runsUpkeep;
+  }
+
+  /// Installs the pinned Flutter before a command that may use it, if it
+  /// isn't installed (see [ShorebirdCommand.usesPinnedFlutter]).
+  ///
+  /// The launcher no longer needs that Flutter to run the CLI, so it is
+  /// installed here, the first time a command needs it. A command that isn't
+  /// a [ShorebirdCommand] (help, say) needs none.
+  Future<void> _installPinnedFlutterIfUsed(ArgResults topLevelResults) async {
+    final command = _commandOf(topLevelResults);
+    if (command is! ShorebirdCommand || !command.usesPinnedFlutter) return;
+    if (_onlyShowsHelp(topLevelResults)) return;
+    final revision = shorebirdEnv.flutterRevision;
+    if (shorebirdFlutter.isInstalled(revision: revision)) return;
+    // The install's own lines (a reinstall notice, say) are not the
+    // command's output, so a command that owns stdout gets them on stderr.
+    Future<void> install() =>
+        shorebirdFlutter.installRevision(revision: revision);
+    try {
+      if (_reservesStdout(topLevelResults)) {
+        await runWithStdoutOnStderr(install);
+      } else {
+        await install();
+      }
+    } on Exception {
+      // installRevision has already said what failed.
+      throw ProcessExit(ExitCode.software.code);
+    }
   }
 
   /// Removes Flutter installs, engine artifacts and previews that have gone
@@ -631,25 +730,81 @@ ${currentRunLogFile.absolute.path}
   /// The hint to print under an unknown-option error.
   ///
   /// `shorebird patch --force` (or any override-shaped option) gets the
-  /// flags that actually bypass the patch safety checks; everything else
-  /// gets the `--` pass-through explanation.
-  String _unknownOptionHint(String option, List<String> args) {
+  /// flags that actually bypass the patch safety checks; other options on
+  /// release and patch get the `--` pass-through explanation, and other
+  /// commands get no hint.
+  String? _unknownOptionHint(String option, List<String> args) {
     final commandName = args.where((a) => !a.startsWith('-')).firstOrNull;
+    if (option == 'enterprise' ||
+        option == 'no-enterprise' ||
+        option.startsWith('enterprise-')) {
+      return _enterpriseOptionHint(args);
+    }
     if (commandName == 'patch' && _safetyOverridePattern.hasMatch(option)) {
       return '''
 shorebird patch has no --$option flag. The patch safety checks are bypassed per check:
-  ${lightCyan.wrap('--allow-native-diffs')}  publish even though native code changed
-  ${lightCyan.wrap('--allow-asset-diffs')}   publish even though assets changed
+  ${lightCyan.wrap('--allow-native-diffs')}      publish even though native code changed
+  ${lightCyan.wrap('--allow-asset-diffs')}       publish even though assets changed
+  ${lightCyan.wrap('--allow-build-flag-diffs')}  build even though --dart-define or --target differ from the release
 The warning that fails the patch names the one that applies.''';
     }
 
+    // Only release and patch forward options to flutter build.
+    if (commandName != 'release' && commandName != 'patch') return null;
+
     final separator = platform.isWindows ? "'--'" : '--';
+    // Move the option (as typed, with any `=value`) after the separator.
+    final index = args.indexWhere(
+      (a) => a == '--$option' || a.startsWith('--$option='),
+    );
+    final typed = index == -1 ? '--$option' : args[index];
+    final others = [...args];
+    if (index != -1) others.removeAt(index);
+    final separatorIndex = others.indexOf('--');
+    final example = [
+      'shorebird',
+      if (separatorIndex == -1) ...[
+        ...others,
+        separator,
+        typed,
+      ] else ...[
+        ...others.take(separatorIndex),
+        separator,
+        typed,
+        ...others.skip(separatorIndex + 1),
+      ],
+    ].join(' ');
     return '''
-To proxy an option to the flutter command, use the $separator --<option> syntax.
+To pass --$option to flutter build, put it after $separator:
 
-Example:
+  ${lightCyan.wrap(example)}''';
+  }
 
-${lightCyan.wrap("shorebird release android $separator --no-pub lib/main.dart")}''';
+  /// The hint for `--enterprise` (or `--enterprise-id`) on any command.
+  ///
+  /// It exists only to make agents' wrong guesses land: 12 of 30 agents in
+  /// a blind test (2026-10-28) guessed `--enterprise`, so this is a cheap
+  /// redirect to the command's copy under `shorebird enterprise` (or to
+  /// `shorebird enterprise --help` when it has none). Safe to remove any
+  /// time.
+  String _enterpriseOptionHint(List<String> args) {
+    final names = <String>[];
+    var target = commands['enterprise'];
+    var level = commands;
+    for (final arg in args) {
+      if (arg == '--') break;
+      if (arg.startsWith('-')) continue;
+      final command = level[arg];
+      if (command == null) break;
+      names.add(command.name);
+      target = target?.subcommands[command.name];
+      level = command.subcommands;
+    }
+    if (names.isEmpty || target == null) {
+      return 'Commands for your whole enterprise are under '
+          '`shorebird enterprise`. Run: shorebird enterprise --help';
+    }
+    return 'Run `shorebird enterprise ${names.join(' ')}`.';
   }
 
   /// If this version of shorebird is on the `stable` branch, checks to see if

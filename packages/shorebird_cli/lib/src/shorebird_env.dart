@@ -178,6 +178,7 @@ class ShorebirdEnv {
   ShorebirdEnv copyWith({String? flutterRevisionOverride}) => ShorebirdEnv(
     flutterRevisionOverride:
         flutterRevisionOverride ?? _flutterRevisionOverride,
+    flutterProjectRootOverride: _flutterProjectRootOverride,
   );
 
   /// Default URL for the open self-hosted Shorebird server.
@@ -752,6 +753,26 @@ class ShorebirdEnv {
     );
   }
 
+  /// A bare, treeless clone of the Flutter fork that answers version and ref
+  /// lookups when no Flutter checkout is installed. It sits beside the
+  /// Flutter cache rather than in it, so pruning never takes it for a
+  /// revision.
+  Directory get flutterRefsDirectory {
+    return Directory(
+      p.join(shorebirdRoot.path, 'bin', 'cache', 'flutter-refs'),
+    );
+  }
+
+  /// The pin cache the `flutter` and `dart` shims in bin/ read: one file per
+  /// `flutter_version` pin, named for it and holding the revision it
+  /// resolved to and the CLI's Flutter revision it resolved under. See
+  /// bin/internal/flutter_shim.sh.
+  Directory get flutterPinsDirectory {
+    return Directory(
+      p.join(shorebirdRoot.path, 'bin', 'cache', 'flutter_pins'),
+    );
+  }
+
   /// The Shorebird-vended Flutter binary.
   File get flutterBinaryFile {
     final flutter = platform.isWindows ? 'flutter.bat' : 'flutter';
@@ -798,6 +819,11 @@ class ShorebirdEnv {
   Directory get iosSupplementDirectory =>
       Directory(p.join(buildDirectory.path, 'ios', 'shorebird'));
 
+  /// Where `flutter build macos` writes the arm64 snapshot's link supplement
+  /// files, on Flutter versions that link macOS arm64 patches.
+  Directory get macosSupplementDirectory =>
+      Directory(p.join(buildDirectory.path, 'macos', 'shorebird'));
+
   /// The `shorebird.yaml` file for this project.
   File getShorebirdYamlFile({required Directory cwd}) {
     return File(p.join(cwd.path, 'shorebird.yaml'));
@@ -806,6 +832,11 @@ class ShorebirdEnv {
   /// The `pubspec.yaml` file for this project.
   File getPubspecYamlFile({required Directory cwd}) {
     return File(p.join(cwd.path, 'pubspec.yaml'));
+  }
+
+  /// The `pubspec.lock` file for this project.
+  File getPubspecLockFile({required Directory cwd}) {
+    return File(p.join(cwd.path, 'pubspec.lock'));
   }
 
   /// Finds nearest ancestor file

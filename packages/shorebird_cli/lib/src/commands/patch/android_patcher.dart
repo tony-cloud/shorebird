@@ -2,11 +2,11 @@ import 'dart:async';
 import 'dart:io';
 
 import 'package:mason_logger/mason_logger.dart';
-import 'package:pub_semver/pub_semver.dart';
 import 'package:shorebird_cli/src/archive_analysis/android_archive_differ.dart';
 import 'package:shorebird_cli/src/artifact_builder/artifact_builder.dart';
 import 'package:shorebird_cli/src/artifact_manager.dart';
 import 'package:shorebird_cli/src/code_push_client_wrapper.dart';
+import 'package:shorebird_cli/src/command_error.dart';
 import 'package:shorebird_cli/src/commands/build_preconditions.dart';
 import 'package:shorebird_cli/src/commands/patch/android_patcher_mixin.dart';
 import 'package:shorebird_cli/src/commands/patch/patcher.dart';
@@ -18,8 +18,8 @@ import 'package:shorebird_cli/src/platform/platform.dart';
 import 'package:shorebird_cli/src/release_type.dart';
 import 'package:shorebird_cli/src/shorebird_android_artifacts.dart';
 import 'package:shorebird_cli/src/shorebird_documentation.dart';
+import 'package:shorebird_cli/src/shorebird_env.dart';
 import 'package:shorebird_cli/src/shorebird_flutter.dart';
-import 'package:shorebird_cli/src/third_party/flutter_tools/lib/flutter_tools.dart';
 import 'package:shorebird_code_push_client/shorebird_code_push_client.dart';
 
 /// {@template android_patcher}
@@ -34,13 +34,13 @@ class AndroidPatcher extends Patcher with AndroidPatcherMixin {
     required super.target,
   });
 
-  /// Android versions prior to 3.24.2 have a bug that can cause patches to
-  /// be erroneously uninstalled.
-  /// Fixed in Flutter 3.24.2.
+  /// Flutter versions prior to 3.24.2 have a bug that can cause patches to
+  /// be erroneously uninstalled on Android. See the November 17, 2025 note at
+  /// https://docs.shorebird.dev/getting-started/flutter-version/#flutter-version-notes
   static final updaterPatchErrorWarning =
       '''
 Your version of flutter contains a known issue that can cause patches to be erroneously uninstalled in apps that use package:flutter_foreground_task or other plugins that start their own Flutter engines.
-This issue was fixed in Flutter 3.24.2. Please upgrade to a newer version of Flutter to avoid this issue.
+This issue was fixed in Flutter 3.24.2, and in Flutter 3.24.1 for releases created with Shorebird 1.3.1 or later. Please upgrade to a newer version of Flutter to avoid this issue.
 
 See more info in the open issue tracker: ${link(uri: Uri.parse(openShorebirdIssueUrl), message: 'open issue tracker')}
 ''';
@@ -64,14 +64,18 @@ See more info in the open issue tracker: ${link(uri: Uri.parse(openShorebirdIssu
     required ReleaseArtifact releaseArtifact,
     required File releaseArchive,
     required File patchArchive,
-  }) => patchDiffChecker.confirmUnpatchableDiffsIfNecessary(
-    localArchive: patchArchive,
-    releaseArchive: releaseArchive,
-    archiveDiffer: const AndroidArchiveDiffer(),
-    allowAssetChanges: allowAssetDiffs,
-    allowNativeChanges: allowNativeDiffs,
-    showDexDiff: showDexDiff,
-  );
+  }) async {
+    return patchDiffChecker.confirmUnpatchableDiffsIfNecessary(
+      localArchive: patchArchive,
+      releaseArchive: releaseArchive,
+      archiveDiffer: const AndroidArchiveDiffer(),
+      allowAssetChanges: allowAssetDiffs,
+      allowNativeChanges: allowNativeDiffs,
+      bundleAssets: bundleAssets,
+      confirmAssetChanges: confirmAssetChanges,
+      showDexDiff: showDexDiff,
+    );
+  }
 
   @override
   Future<void> assertPreconditions() => assertBuildPreconditions(
@@ -81,24 +85,28 @@ See more info in the open issue tracker: ${link(uri: Uri.parse(openShorebirdIssu
   @override
   Future<File> buildPatchArtifact({String? releaseVersion}) async {
     final flutterVersion = await shorebirdFlutter.getVersion();
-    // Android versions prior to 3.24.2 have a bug that can cause patches to
-    // be erroneously uninstalled.
-    // Fixed in Flutter 3.24.2.
-    if (flutterVersion != null && flutterVersion < Version(3, 24, 2)) {
+    // Flutter versions prior to 3.24.2 (except the patched 3.24.1 revision)
+    // have a bug that can cause patches to be erroneously uninstalled on
+    // Android. See [updaterPatchErrorWarning].
+    if (flutterVersion != null &&
+        !updaterPatchErrorFixConstraint.isSatisfiedBy(
+          version: flutterVersion,
+          revision: shorebirdEnv.flutterRevision,
+        )) {
       logger.warn(updaterPatchErrorWarning);
     }
 
-    final buildArgs = [
-      ...argResults.forwardedArgs,
-      ...extraBuildArgs,
-      ...buildNameAndNumberArgsFromReleaseVersion(releaseVersion),
-    ];
     final aabFile = await artifactBuilder.buildAppBundle(
       flavor: flavor,
       target: target,
       targetPlatforms: releaseTargetPlatforms,
-      args: buildArgs,
+      args: [
+        ...argResults.forwardedArgs,
+        ...extraBuildArgs,
+        ...buildNameAndNumberArgsFromReleaseVersion(releaseVersion),
+      ],
       base64PublicKey: await getEncodedPublicKey(),
+      releaseSupplementDir: stageReleaseSupplement(),
     );
 
     // When the built .aab never packaged libapp.so, fail fast with an accurate
@@ -108,8 +116,10 @@ See more info in the open issue tracker: ${link(uri: Uri.parse(openShorebirdIssu
     final missingLibappMessage =
         await ArtifactManager.describeMissingLibappInAab(aabFile);
     if (missingLibappMessage != null) {
-      logger.err(missingLibappMessage);
-      throw ProcessExit(ExitCode.software.code);
+      throw CommandError(
+        message: missingLibappMessage,
+        exitCode: ExitCode.software,
+      );
     }
 
     _patchAab = aabFile;
@@ -145,17 +155,17 @@ See more info in the open issue tracker: ${link(uri: Uri.parse(openShorebirdIssu
       requireAab: selectionProtocol >= 2,
       action: (patchArchsBuildDir) async {
         if (patchArchsBuildDir == null) {
-          logger
-            ..err('Cannot find patch build artifacts.')
-            ..info('''
-Please run `shorebird cache clean` and try again. If the issue persists, please
-file a bug report at https://github.com/tony-cloud/shorebird/issues/new.
-
-Looked in:
-  - the libapp.so entries inside the built .aab
-  - build/app/intermediates/stripped_native_libs/{variant}/strip{Variant}ReleaseDebugSymbols/out/lib
-  - build/app/intermediates/stripped_native_libs/{variant}/out/lib''');
-          throw ProcessExit(ExitCode.software.code);
+          throw CommandError(
+            message:
+                'Cannot find patch build artifacts: no libapp.so in the '
+                'built .aab or in '
+                'build/app/intermediates/stripped_native_libs.',
+            hint:
+                'Clear the cache and try again, and file an issue at '
+                'https://github.com/tony-cloud/shorebird/issues/new if '
+                'this persists. Run: shorebird cache clean',
+            exitCode: ExitCode.software,
+          );
         }
 
         return createAndroidPatchArtifactBundles(

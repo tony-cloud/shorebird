@@ -6,8 +6,9 @@ import 'package:open_aot_patch_tools/open_aot_patch_tools.dart';
 import 'package:path/path.dart' as p;
 import 'package:shorebird_cli/src/artifact_builder/artifact_builder.dart';
 import 'package:shorebird_cli/src/artifact_manager.dart';
-import 'package:shorebird_cli/src/code_push_client_wrapper.dart';
+import 'package:shorebird_cli/src/command_error.dart';
 import 'package:shorebird_cli/src/commands/apple_build_helpers.dart';
+import 'package:shorebird_cli/src/commands/patch/apple_patcher_mixin.dart';
 import 'package:shorebird_cli/src/commands/release/apple_releaser_mixin.dart';
 import 'package:shorebird_cli/src/commands/release/releaser.dart';
 import 'package:shorebird_cli/src/common_arguments.dart';
@@ -18,8 +19,10 @@ import 'package:shorebird_cli/src/extensions/arg_results.dart';
 import 'package:shorebird_cli/src/ios_aot_link.dart';
 import 'package:shorebird_cli/src/logging/logging.dart';
 import 'package:shorebird_cli/src/platform/apple/apple.dart';
+import 'package:shorebird_cli/src/release_artifact_source.dart';
 import 'package:shorebird_cli/src/release_type.dart';
 import 'package:shorebird_cli/src/shorebird_env.dart';
+import 'package:shorebird_cli/src/split_debug_info.dart';
 import 'package:shorebird_cli/src/third_party/flutter_tools/lib/flutter_tools.dart';
 import 'package:shorebird_cli/src/validators/validators.dart';
 import 'package:shorebird_code_push_client/shorebird_code_push_client.dart';
@@ -53,6 +56,7 @@ class IosReleaser extends Releaser with AppleReleaserMixin {
   /// The kernel the `aot-link` release build produced.
   @visibleForTesting
   File? aotLinkKernel;
+  Directory? _aotLinkSupplement;
 
   /// Whether this release uses the iOS `aot-link` profile.
   bool get usesAotLink {
@@ -140,9 +144,11 @@ If left checked, Xcode will rewrite the build number in the uploaded IPA, so the
         );
     }
 
+    String? splitDebugInfo;
     final aotLink = usesAotLink;
     final aotLinkDd = aotLink ? aotLinkDdMaxBytes : 0;
     final build = await runReleaseBuild((buildArgs, base64PublicKey) async {
+      splitDebugInfo = splitDebugInfoDirectory(buildArgs);
       // Other profiles leave the build environment alone.
       final previous = aotLink
           ? artifactBuilder.iosInterpreterBuildEnvironment
@@ -169,6 +175,7 @@ If left checked, Xcode will rewrite the build number in the uploaded IPA, so the
           args: buildArgs,
           base64PublicKey: base64PublicKey,
           ddMaxBytes: aotLink ? null : ddMaxBytes,
+          applyLegacyDdDefault: !aotLink,
         );
       } finally {
         if (previous != null) {
@@ -177,11 +184,17 @@ If left checked, Xcode will rewrite the build number in the uploaded IPA, so the
       }
     });
     if (aotLink) aotLinkKernel = build.kernelFile;
+    if (splitDebugInfo != null) warnIfDebugSymbolsHaveNoDwarf(splitDebugInfo!);
 
     final xcarchiveDirectory = artifactManager.getXcarchiveDirectory();
     if (xcarchiveDirectory == null) {
-      logger.err('Unable to find .xcarchive directory');
-      throw ProcessExit(ExitCode.software.code);
+      throw CommandError(
+        message:
+            'Unable to find the .xcarchive directory in the iOS build '
+            'output.',
+        hint: 'Re-run with --verbose to see the build output.',
+        exitCode: ExitCode.software,
+      );
     }
 
     final appDirectory = artifactManager.getIosAppDirectory(
@@ -189,8 +202,11 @@ If left checked, Xcode will rewrite the build number in the uploaded IPA, so the
     );
 
     if (appDirectory == null) {
-      logger.err('Unable to find .app directory');
-      throw ProcessExit(ExitCode.software.code);
+      throw CommandError(
+        message: 'Unable to find the .app directory in the .xcarchive.',
+        hint: 'Re-run with --verbose to see the build output.',
+        exitCode: ExitCode.software,
+      );
     }
 
     // Surface mismatched app extension versions here rather than letting the
@@ -210,16 +226,48 @@ If left checked, Xcode will rewrite the build number in the uploaded IPA, so the
     // report a successful release and point the user at an .ipa that does not
     // exist. See https://github.com/tony-cloud/shorebird/issues/3807.
     if (argResults.appleCodesign && artifactManager.getIpa() == null) {
-      logger.err(
-        '''
-Unable to find generated IPA. This usually means that the IPA export step of "flutter build ipa" failed (for example, due to a missing or invalid code signing certificate). Review the build output above for the underlying error.
-
-If you do not need a signed IPA (for example, you will sign the .xcarchive in Xcode), re-run this command with --no-codesign.''',
+      throw CommandError(
+        message:
+            '`flutter build ipa` exported no .ipa, usually because code '
+            'signing failed. The build output above has the cause.',
+        hint:
+            'To sign the .xcarchive in Xcode instead, release it unsigned. '
+            'Run: shorebird release ios --no-codesign',
+        exitCode: ExitCode.software,
       );
-      throw ProcessExit(ExitCode.software.code);
     }
 
+    _aotLinkSupplement = aotLink ? await assembleAotLinkSupplement() : null;
     return xcarchiveDirectory;
+  }
+
+  /// Warns when the `--split-debug-info` dSYM in [directory] has no
+  /// `__debug_info`. It is still a valid dSYM with a matching UUID, so symbol
+  /// uploads succeed, but Dart frames in crash reports have no names.
+  ///
+  /// Xcode 27's linker writes no debug map for Dart's snapshot on Flutter
+  /// versions whose Dart emits an empty `DW_AT_comp_dir`, so dsymutil makes
+  /// a dSYM with no DWARF. See
+  /// https://github.com/shorebirdtech/shorebird/issues/4270.
+  @visibleForTesting
+  void warnIfDebugSymbolsHaveNoDwarf(String directory) {
+    final symbolsFile = File(
+      p.join(
+        projectRoot.path,
+        directory,
+        ApplePatcherMixin.splitDebugInfoFileName,
+      ),
+    );
+    // Flutter versions before the Mach-O dSYM write an ELF here, which
+    // debugInfoSize returns null for.
+    if (!symbolsFile.existsSync()) return;
+    if (MachO.debugInfoSize(symbolsFile) != 0) return;
+    logger.warn(
+      '''
+${p.relative(symbolsFile.path, from: projectRoot.path)} has no Dart debug info (no __debug_info section), so Dart frames in this release's crash reports will have no function names.
+
+The likely cause is Xcode 27's linker with a Flutter version that doesn't support it yet. To get Dart symbols, run `flutter clean` and build the release with Xcode 26. https://github.com/shorebirdtech/shorebird/issues/4270 tracks the fix.''',
+    );
   }
 
   @override
@@ -227,27 +275,44 @@ If you do not need a signed IPA (for example, you will sign the .xcarchive in Xc
     required FileSystemEntity releaseArtifactRoot,
   }) async => readReleaseVersionFromInfoPlist(
     File(p.join(releaseArtifactRoot.path, 'Info.plist')),
+    hint: 'Re-run with --verbose to see the build output.',
   );
 
   @override
-  Future<void> uploadReleaseArtifacts({
-    required Release release,
-    required String appId,
-  }) async {
+  Future<List<ReleaseArtifactSource>> releaseArtifactSources() async {
     final xcarchiveDirectory = artifactManager.getXcarchiveDirectory()!;
-    await codePushClientWrapper.createIosReleaseArtifacts(
-      appId: appId,
-      releaseId: release.id,
-      xcarchivePath: xcarchiveDirectory.path,
-      runnerPath: artifactManager
-          .getIosAppDirectory(xcarchiveDirectory: xcarchiveDirectory)!
-          .path,
-      isCodesigned: argResults.appleCodesign,
-      podfileLockHash: shorebirdEnv.iosPodfileLockHash,
-      signing: signing,
-      preservePackage: release.selectionProtocol == 3,
-    );
+    final podfileLockHash = shorebirdEnv.iosPodfileLockHash;
+    return [
+      // Protocol 3 verifies every packaged loader, including dylibs.
+      ReleaseArtifactSource(
+        path: xcarchiveDirectory.absolute.path,
+        packaging: selectionProtocol == 3
+            ? ReleaseArtifactPackaging.ditto
+            : ReleaseArtifactPackaging.xcarchive,
+        name: 'xcarchive',
+        arch: 'xcarchive',
+        platform: ReleasePlatform.ios,
+        canSideload: false,
+        podfileLockHash: podfileLockHash,
+      ),
+      ReleaseArtifactSource(
+        path: artifactManager
+            .getIosAppDirectory(xcarchiveDirectory: xcarchiveDirectory)!
+            .absolute
+            .path,
+        packaging: ReleaseArtifactPackaging.zip,
+        name: 'runner.app',
+        arch: 'runner',
+        platform: ReleasePlatform.ios,
+        canSideload: argResults.appleCodesign,
+        podfileLockHash: podfileLockHash,
+      ),
+    ];
   }
+
+  @override
+  Directory? assembleSupplementDirectory() =>
+      _aotLinkSupplement ?? super.assembleSupplementDirectory();
 
   /// Assembles the `aot-link` supplement in a fresh directory next to (never
   /// inside) the build outputs: the sidecar and optional DD targets
@@ -322,33 +387,18 @@ If you do not need a signed IPA (for example, you will sign the .xcarchive in Xc
   }
 
   @override
-  Future<void> uploadSupplementArtifact({
-    required String appId,
-    required int releaseId,
-    String? releaseVersion,
-  }) async {
+  void stampSupplement(
+    Directory directory,
+    int releaseId,
+    String releaseVersion,
+  ) {
     if (!usesAotLink) {
-      return super.uploadSupplementArtifact(
-        appId: appId,
-        releaseId: releaseId,
-        releaseVersion: releaseVersion,
-      );
+      return super.stampSupplement(directory, releaseId, releaseVersion);
     }
-    final directory = await assembleAotLinkSupplement();
     AotLinkSupplement.stamp(
       directory,
       releaseId: releaseId,
       appBuildId: releaseVersion,
-    );
-    // The same signed supplement upload every other profile uses; the manifest
-    // inside carries the SHA-256 of every file.
-    await codePushClientWrapper.createSupplementReleaseArtifact(
-      appId: appId,
-      releaseId: releaseId,
-      platform: releaseType.releasePlatform,
-      supplementDirectoryPath: directory.path,
-      arch: supplementArtifactArch,
-      signing: signing,
     );
   }
 

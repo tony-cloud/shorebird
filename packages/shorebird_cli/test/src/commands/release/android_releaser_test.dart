@@ -19,6 +19,7 @@ import 'package:shorebird_cli/src/logging/logging.dart';
 import 'package:shorebird_cli/src/metadata/metadata.dart';
 import 'package:shorebird_cli/src/os/operating_system_interface.dart';
 import 'package:shorebird_cli/src/platform/platform.dart';
+import 'package:shorebird_cli/src/release_artifact_source.dart';
 import 'package:shorebird_cli/src/release_type.dart';
 import 'package:shorebird_cli/src/shorebird_android_artifacts.dart';
 import 'package:shorebird_cli/src/shorebird_env.dart';
@@ -159,6 +160,19 @@ void main() {
       });
     });
 
+    group('debugInfoFileNames', () {
+      test("names one file per architecture, as Flutter's build does", () {
+        expect(
+          runWithOverrides(() => androidReleaser.debugInfoFileNames),
+          equals({
+            Arch.arm32: 'app.android-arm.symbols',
+            Arch.arm64: 'app.android-arm64.symbols',
+            Arch.x86_64: 'app.android-x64.symbols',
+          }),
+        );
+      });
+    });
+
     group('architectures', () {
       test('returns all architectures by default', () {
         final architectures = runWithOverrides(
@@ -238,20 +252,18 @@ void main() {
           when(() => argResults.wasParsed('release-version')).thenReturn(true);
         });
 
-        test('logs error and exits with usage err', () async {
+        test('exits with an error saying the flag is unsupported', () async {
           await expectLater(
             () => runWithOverrides(androidReleaser.assertArgsAreValid),
-            exitsWithCode(ExitCode.usage),
-          );
-
-          verify(
-            () => logger.err(
-              '''
-The "--release-version" flag is only supported for aar and ios-framework releases.
-
-To change the version of this release, change your app's version in your pubspec.yaml.''',
+            exitsWithError(
+              message:
+                  '--release-version is only supported for aar and '
+                  'ios-framework releases.',
+              hint:
+                  'Remove --release-version. This release takes its version '
+                  'from your pubspec.yaml.',
             ),
-          ).called(1);
+          );
         });
       });
 
@@ -261,12 +273,21 @@ To change the version of this release, change your app's version in your pubspec
           when(() => argResults['split-per-abi']).thenReturn(true);
         });
 
-        test('exits with code 69', () async {
-          await expectLater(
-            () => runWithOverrides(androidReleaser.assertArgsAreValid),
-            exitsWithCode(ExitCode.unavailable),
-          );
-        });
+        test(
+          'exits with an error saying split-per-abi is unsupported',
+          () async {
+            await expectLater(
+              () => runWithOverrides(androidReleaser.assertArgsAreValid),
+              exitsWithError(
+                message: startsWith(
+                  'Shorebird does not support --split-per-abi',
+                ),
+                hint: startsWith('Re-run without --split-per-abi.'),
+                exitCode: ExitCode.unavailable,
+              ),
+            );
+          },
+        );
       });
 
       group('when arguments are valid', () {
@@ -521,7 +542,6 @@ To change the version of this release, change your app's version in your pubspec
               targetPlatforms: any(named: 'targetPlatforms'),
               args: any(named: 'args'),
               base64PublicKey: any(named: 'base64PublicKey'),
-              ddMaxBytes: any(named: 'ddMaxBytes'),
             ),
           ).thenAnswer((_) async => aabFile);
           when(
@@ -531,7 +551,6 @@ To change the version of this release, change your app's version in your pubspec
               targetPlatforms: any(named: 'targetPlatforms'),
               args: any(named: 'args'),
               base64PublicKey: any(named: 'base64PublicKey'),
-              ddMaxBytes: any(named: 'ddMaxBytes'),
             ),
           ).thenAnswer((_) async => File(''));
 
@@ -621,6 +640,73 @@ To change the version of this release, change your app's version in your pubspec
         ).called(1);
       });
 
+      group('when the version name has characters iOS versions cannot', () {
+        setUp(() {
+          when(
+            () => shorebirdAndroidArtifacts.extractReleaseVersionFromAppBundle(
+              any(),
+            ),
+          ).thenAnswer((_) async => '1.0.0-stage+1');
+        });
+
+        test('explains it when the app has an iOS project', () async {
+          Directory(p.join(projectRoot.path, 'ios')).createSync();
+          await runWithOverrides(
+            () => androidReleaser.getReleaseVersion(
+              releaseArtifactRoot: Directory(''),
+            ),
+          );
+          verify(
+            () => logger.info(
+              any(
+                that: contains(
+                  "Android's version name 1.0.0-stage has characters iOS "
+                  "versions can't",
+                ),
+              ),
+            ),
+          ).called(1);
+        });
+
+        test('explains nothing when the app has no iOS project', () async {
+          await runWithOverrides(
+            () => androidReleaser.getReleaseVersion(
+              releaseArtifactRoot: Directory(''),
+            ),
+          );
+          verifyNever(() => logger.info(any(that: contains('version name'))));
+        });
+      });
+
+      group('when the version name is empty', () {
+        test('explains nothing', () async {
+          when(
+            () => shorebirdAndroidArtifacts.extractReleaseVersionFromAppBundle(
+              any(),
+            ),
+          ).thenAnswer((_) async => '+4280');
+          Directory(p.join(projectRoot.path, 'ios')).createSync();
+          await runWithOverrides(
+            () => androidReleaser.getReleaseVersion(
+              releaseArtifactRoot: Directory(''),
+            ),
+          );
+          verifyNever(() => logger.info(any(that: contains('version name'))));
+        });
+      });
+
+      group('when the version name is only digits and dots', () {
+        test('explains nothing', () async {
+          Directory(p.join(projectRoot.path, 'ios')).createSync();
+          await runWithOverrides(
+            () => androidReleaser.getReleaseVersion(
+              releaseArtifactRoot: Directory(''),
+            ),
+          );
+          verifyNever(() => logger.info(any(that: contains('version name'))));
+        });
+      });
+
       group('when artifactManager throws exception', () {
         setUp(() {
           when(
@@ -630,55 +716,57 @@ To change the version of this release, change your app's version in your pubspec
           ).thenThrow(Exception('oops'));
         });
 
-        test('logs error and exits with code 70', () async {
+        test('fails progress and exits with the error', () async {
           await expectLater(
             () => runWithOverrides(
               () => androidReleaser.getReleaseVersion(
                 releaseArtifactRoot: Directory(''),
               ),
             ),
-            exitsWithCode(ExitCode.software),
+            exitsWithError(
+              message:
+                  'Unable to read the release version from the app bundle: '
+                  'Exception: oops',
+              exitCode: ExitCode.software,
+            ),
           );
-          verify(() => progress.fail('Exception: oops')).called(1);
+          verify(() => progress.fail()).called(1);
         });
       });
     });
 
-    group('uploadReleaseArtifacts', () {
-      const releaseVersion = '1.0.0';
-      const appId = 'appId';
-      const flutterRevision = 'deadbeef';
-      const flutterVersion = '3.22.1';
-
-      final release = Release(
-        id: 42,
-        appId: appId,
-        version: releaseVersion,
-        flutterRevision: flutterRevision,
-        flutterVersion: flutterVersion,
-        displayName: '1.2.3+1',
-        platforms: const {},
-        createdAt: DateTime(2023),
-        updatedAt: DateTime(2023),
-      );
-
+    group('releaseArtifactSources', () {
       late File aabFile;
+      late List<ReleaseArtifactSource> artifacts;
 
       setUp(() {
         aabFile = File(p.join(projectRoot.path, 'app.aab'))..createSync();
+        artifacts = [
+          ReleaseArtifactSource(
+            path: File('libapp.so').path,
+            name: Arch.arm64.arch,
+            arch: Arch.arm64.arch,
+            platform: ReleasePlatform.android,
+            canSideload: false,
+          ),
+          ReleaseArtifactSource(
+            path: aabFile.path,
+            name: 'aab',
+            arch: 'aab',
+            platform: ReleasePlatform.android,
+            canSideload: true,
+          ),
+        ];
 
         when(
-          () => codePushClientWrapper.createAndroidReleaseArtifacts(
-            appId: any(named: 'appId'),
-            releaseId: any(named: 'releaseId'),
+          () => codePushClientWrapper.androidReleaseArtifactSources(
             projectRoot: any(named: 'projectRoot'),
             aabPath: any(named: 'aabPath'),
             platform: any(named: 'platform'),
             architectures: any(named: 'architectures'),
             flavor: any(named: 'flavor'),
-            signing: any(named: 'signing'),
           ),
-        ).thenAnswer((_) async {});
+        ).thenAnswer((_) async => artifacts);
         when(
           () => shorebirdAndroidArtifacts.findAab(
             project: any(named: 'project'),
@@ -687,52 +775,41 @@ To change the version of this release, change your app's version in your pubspec
         ).thenReturn(aabFile);
       });
 
-      test('records how the build is signed on its artifacts', () async {
-        const signing = ArtifactSigningRequest(
-          mode: ReleaseSigningMode.managed,
-          keyId: 7,
+      test('returns the android artifacts', () async {
+        final result = await runWithOverrides(
+          () => androidReleaser.releaseArtifactSources(),
         );
-        androidReleaser.signing = signing;
-        await runWithOverrides(
-          () => androidReleaser.uploadReleaseArtifacts(
-            appId: appId,
-            release: release,
-          ),
-        );
+
+        expect(result, equals(artifacts));
         verify(
-          () => codePushClientWrapper.createAndroidReleaseArtifacts(
-            appId: appId,
-            releaseId: release.id,
+          () => codePushClientWrapper.androidReleaseArtifactSources(
             projectRoot: projectRoot.path,
             aabPath: aabFile.path,
             platform: ReleasePlatform.android,
             architectures: Arch.values,
             flavor: androidReleaser.flavor,
-            signing: signing,
           ),
         ).called(1);
       });
 
       test(
-        'calls codePushClientWrapper.createAndroidReleaseArtifacts',
+        'narrows builtArchitectures to the ABIs the bundle packaged',
         () async {
-          await runWithOverrides(
-            () => androidReleaser.uploadReleaseArtifacts(
-              appId: appId,
-              release: release,
-            ),
+          when(
+            () => argResults['target-platform'],
+          ).thenReturn(
+            Arch.values.map((a) => a.targetPlatformCliArg).toList(),
           );
-          verify(
-            () => codePushClientWrapper.createAndroidReleaseArtifacts(
-              appId: appId,
-              releaseId: release.id,
-              projectRoot: projectRoot.path,
-              aabPath: aabFile.path,
-              platform: ReleasePlatform.android,
-              architectures: Arch.values,
-              flavor: androidReleaser.flavor,
-            ),
-          ).called(1);
+          expect(
+            runWithOverrides(() => androidReleaser.builtArchitectures),
+            equals(Arch.values.toSet()),
+          );
+
+          await runWithOverrides(
+            () => androidReleaser.releaseArtifactSources(),
+          );
+
+          expect(androidReleaser.builtArchitectures, equals({Arch.arm64}));
         },
       );
     });

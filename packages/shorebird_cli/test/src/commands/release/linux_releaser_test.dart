@@ -1,3 +1,4 @@
+import 'dart:ffi' show Abi;
 import 'dart:io';
 
 import 'package:args/args.dart';
@@ -16,6 +17,7 @@ import 'package:shorebird_cli/src/common_arguments.dart';
 import 'package:shorebird_cli/src/doctor.dart';
 import 'package:shorebird_cli/src/logging/logging.dart';
 import 'package:shorebird_cli/src/platform/platform.dart';
+import 'package:shorebird_cli/src/release_artifact_source.dart';
 import 'package:shorebird_cli/src/release_type.dart';
 import 'package:shorebird_cli/src/shorebird_env.dart';
 import 'package:shorebird_cli/src/shorebird_flutter.dart';
@@ -32,6 +34,7 @@ import '../../mocks.dart';
 void main() {
   useTempWorkingDirectory();
   group(LinuxReleaser, () {
+    late Abi abi;
     late ArgResults argResults;
     late ArtifactBuilder artifactBuilder;
     late ArtifactManager artifactManager;
@@ -54,7 +57,7 @@ void main() {
       return runScoped(
         body,
         values: {
-          abiRef.overrideWith(() => const TestDesktopAbi()),
+          abiRef.overrideWith(() => TestDesktopAbi(abi)),
           artifactBuilderRef.overrideWith(() => artifactBuilder),
           artifactManagerRef.overrideWith(() => artifactManager),
           codePushClientWrapperRef.overrideWith(() => codePushClientWrapper),
@@ -77,6 +80,7 @@ void main() {
     });
 
     setUp(() {
+      abi = Abi.linuxX64;
       argResults = MockArgResults();
       // Managed signing, the default, is covered in releaser_test.dart.
       when(() => argResults['patch-signing']).thenReturn(false);
@@ -167,20 +171,18 @@ void main() {
           when(() => argResults.wasParsed('release-version')).thenReturn(true);
         });
 
-        test('logs error and exits with usage err', () async {
+        test('exits with an error saying the flag is unsupported', () async {
           await expectLater(
             () => runWithOverrides(releaser.assertArgsAreValid),
-            exitsWithCode(ExitCode.usage),
-          );
-
-          verify(
-            () => logger.err(
-              '''
-The "--release-version" flag is only supported for aar and ios-framework releases.
-
-To change the version of this release, change your app's version in your pubspec.yaml.''',
+            exitsWithError(
+              message:
+                  '--release-version is only supported for aar and '
+                  'ios-framework releases.',
+              hint:
+                  'Remove --release-version. This release takes its version '
+                  'from your pubspec.yaml.',
             ),
-          ).called(1);
+          );
         });
       });
 
@@ -242,7 +244,6 @@ To change the version of this release, change your app's version in your pubspec
             target: any(named: 'target'),
             args: any(named: 'args'),
             base64PublicKey: any(named: 'base64PublicKey'),
-            ddMaxBytes: any(named: 'ddMaxBytes'),
           ),
         ).thenAnswer((_) async => projectRoot);
       });
@@ -335,7 +336,6 @@ To change the version of this release, change your app's version in your pubspec
               target: any(named: 'target'),
               args: any(named: 'args'),
               base64PublicKey: any(named: 'base64PublicKey'),
-              ddMaxBytes: any(named: 'ddMaxBytes'),
             ),
           ).thenAnswer((_) async {
             final mapPath = p.join(
@@ -358,7 +358,6 @@ To change the version of this release, change your app's version in your pubspec
               target: any(named: 'target'),
               args: captureAny(named: 'args'),
               base64PublicKey: any(named: 'base64PublicKey'),
-              ddMaxBytes: any(named: 'ddMaxBytes'),
             ),
           ).captured;
 
@@ -403,34 +402,55 @@ To change the version of this release, change your app's version in your pubspec
       });
     });
 
-    group('uploadReleaseArtifacts', () {
-      const appId = 'my-app';
-      const releaseId = 123;
-      late Release release;
+    group('releaseArtifactSources', () {
+      void writeApp({bool arm64 = false}) {
+        File(p.join(releaseDirectory.path, 'lib', 'libapp.so'))
+          ..createSync(recursive: true)
+          ..writeAsBytesSync(desktopElfHeader(arm64: arm64));
+      }
 
-      setUp(() {
-        release = MockRelease();
-        when(() => release.id).thenReturn(releaseId);
-        when(
-          () => codePushClientWrapper.createLinuxReleaseArtifacts(
-            appId: any(named: 'appId'),
-            releaseId: any(named: 'releaseId'),
-            bundle: any(named: 'bundle'),
-          ),
-        ).thenAnswer((_) async {});
+      setUp(() => writeApp());
+
+      test('uses separate ARM64 bundle and supplement keys', () async {
+        abi = Abi.linuxArm64;
+        writeApp(arm64: true);
+        final result = await runWithOverrides(releaser.releaseArtifactSources);
+        expect(
+          result.single.arch,
+          '${primaryLinuxReleaseArtifactArch}_aarch64',
+        );
+        expect(
+          runWithOverrides(() => releaser.supplementArtifactArch),
+          'linux_supplement_aarch64',
+        );
       });
 
-      test('zips and uploads release directory', () async {
-        await runWithOverrides(
-          () => releaser.uploadReleaseArtifacts(release: release, appId: appId),
+      test('rejects a non-native app snapshot', () async {
+        writeApp(arm64: true);
+        await expectLater(
+          runWithOverrides(releaser.releaseArtifactSources),
+          throwsFormatException,
         );
-        verify(
-          () => codePushClientWrapper.createLinuxReleaseArtifacts(
-            appId: appId,
-            releaseId: releaseId,
-            bundle: any(named: 'bundle'),
-          ),
-        ).called(1);
+      });
+
+      test('returns the bundle, to be zipped', () async {
+        final result = await runWithOverrides(
+          () => releaser.releaseArtifactSources(),
+        );
+
+        expect(
+          result,
+          equals([
+            ReleaseArtifactSource(
+              path: releaseDirectory.absolute.path,
+              packaging: ReleaseArtifactPackaging.zip,
+              name: 'bundle',
+              arch: primaryLinuxReleaseArtifactArch,
+              platform: ReleasePlatform.linux,
+              canSideload: true,
+            ),
+          ]),
+        );
       });
     });
 

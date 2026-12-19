@@ -301,6 +301,10 @@ void main() {
         AuthenticatedClient(
           credentials: CredentialChain(sources),
           httpClient: httpClient,
+          trustedUris: [
+            Uri.parse('https://example.com'),
+            Uri.parse('http://localhost:8080'),
+          ],
         );
 
     test('sends the source answer as the Authorization header', () async {
@@ -316,6 +320,49 @@ void main() {
       expect(request.headers['Authorization'], equals('Bearer token'));
     });
 
+    group('sends no credentials off the API origin', () {
+      for (final url in [
+        'https://storage.googleapis.com/bucket/object?sig=a',
+        'https://example.com.evil.dev/',
+        'https://evil.dev/?host=example.com',
+        'http://example.com/',
+        'https://example.com:8443/',
+        'https://example.com@evil.dev/',
+        'http://localhost:9090/',
+      ]) {
+        test(url, () async {
+          final source = _FakeSource('Bearer token');
+          final client = clientFor([source]);
+
+          await runWithOverrides(() => client.get(Uri.parse(url)));
+
+          final request =
+              verify(() => httpClient.send(captureAny())).captured.single
+                  as http.BaseRequest;
+          expect(request.url, equals(Uri.parse(url)));
+          expect(request.headers, isNot(contains('Authorization')));
+          // Nor does it refresh or exchange a token for the request.
+          expect(source.calls, equals(0));
+        });
+      }
+    });
+
+    for (final url in [
+      'https://EXAMPLE.com:443/api/v1/apps',
+      'http://localhost:8080/api/v1/apps',
+    ]) {
+      test('sends credentials to a trusted origin: $url', () async {
+        final client = clientFor([_FakeSource('Bearer token')]);
+
+        await runWithOverrides(() => client.get(Uri.parse(url)));
+
+        final request =
+            verify(() => httpClient.send(captureAny())).captured.single
+                as http.BaseRequest;
+        expect(request.headers['Authorization'], equals('Bearer token'));
+      });
+    }
+
     test('asks the source again for each request', () async {
       final source = _FakeSource('Bearer token');
       final client = clientFor([source]);
@@ -325,6 +372,25 @@ void main() {
         await client.get(Uri.parse('https://example.com'));
       });
 
+      expect(source.calls, equals(2));
+    });
+
+    test('asks the source again for each retry', () async {
+      final source = _FakeSource('Bearer token');
+      var attempts = 0;
+      when(() => httpClient.send(any())).thenAnswer(
+        (_) async => http.StreamedResponse(
+          const Stream.empty(),
+          attempts++ == 0 ? 503 : 200,
+        ),
+      );
+      final client = clientFor([source]);
+
+      final response = await runWithOverrides(
+        () => client.get(Uri.parse('https://example.com')),
+      );
+
+      expect(response.statusCode, equals(200));
       expect(source.calls, equals(2));
     });
 

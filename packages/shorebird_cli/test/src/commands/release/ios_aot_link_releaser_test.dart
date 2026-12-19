@@ -10,7 +10,6 @@ import 'package:platform/testing.dart';
 import 'package:scoped_deps/scoped_deps.dart';
 import 'package:shorebird_cli/src/artifact_builder/artifact_builder.dart';
 import 'package:shorebird_cli/src/artifact_manager.dart';
-import 'package:shorebird_cli/src/code_push_client_wrapper.dart';
 import 'package:shorebird_cli/src/commands/release/release.dart';
 import 'package:shorebird_cli/src/config/config.dart';
 import 'package:shorebird_cli/src/executables/ios_linker.dart';
@@ -36,7 +35,6 @@ void main() {
     late ArgResults argResults;
     late ArtifactBuilder artifactBuilder;
     late ArtifactManager artifactManager;
-    late CodePushClientWrapper codePushClientWrapper;
     late IosLinker iosLinker;
     late ShorebirdLogger logger;
     late ShorebirdEnv shorebirdEnv;
@@ -58,7 +56,6 @@ void main() {
       values: {
         artifactBuilderRef.overrideWith(() => artifactBuilder),
         artifactManagerRef.overrideWith(() => artifactManager),
-        codePushClientWrapperRef.overrideWith(() => codePushClientWrapper),
         iosLinkerRef.overrideWith(() => iosLinker),
         loggerRef.overrideWith(() => logger),
         cli_platform.platformRef.overrideWith(() => platform),
@@ -76,7 +73,6 @@ void main() {
       argResults = MockArgResults();
       artifactBuilder = MockArtifactBuilder();
       artifactManager = MockArtifactManager();
-      codePushClientWrapper = MockCodePushClientWrapper();
       iosLinker = MockIosLinker();
       logger = MockShorebirdLogger();
       shorebirdEnv = MockShorebirdEnv();
@@ -217,49 +213,16 @@ void main() {
       });
     });
 
-    group('uploadSupplementArtifact', () {
-      test(
-        'uploads the signed supplement with the release id stamped',
-        () async {
-          late Directory uploaded;
-          when(
-            () => codePushClientWrapper.createSupplementReleaseArtifact(
-              appId: any(named: 'appId'),
-              releaseId: any(named: 'releaseId'),
-              platform: any(named: 'platform'),
-              supplementDirectoryPath: any(named: 'supplementDirectoryPath'),
-              arch: any(named: 'arch'),
-              signing: any(named: 'signing'),
-            ),
-          ).thenAnswer((i) async {
-            uploaded = Directory(
-              i.namedArguments[#supplementDirectoryPath] as String,
-            );
-            // Verify while the call is in flight, as the zip step would.
-            AotLinkSupplement.verify(uploaded);
-          });
-          await runWithOverrides(
-            () => releaser.uploadSupplementArtifact(
-              appId: 'app',
-              releaseId: 12,
-              releaseVersion: '1.0.0+1',
-            ),
-          );
-          final supplement = AotLinkSupplement.verify(uploaded);
-          expect(supplement.releaseId, 12);
-          expect(supplement.appBuildId, '1.0.0+1');
-          verify(
-            () => codePushClientWrapper.createSupplementReleaseArtifact(
-              appId: 'app',
-              releaseId: 12,
-              platform: ReleasePlatform.ios,
-              supplementDirectoryPath: uploaded.path,
-              arch: 'ios_supplement',
-              signing: releaser.signing,
-            ),
-          ).called(1);
-        },
+    test('binds the supplement to its published release', () async {
+      final directory = await runWithOverrides(
+        releaser.assembleAotLinkSupplement,
       );
+      runWithOverrides(
+        () => releaser.stampSupplement(directory, 12, '1.0.0+1'),
+      );
+      final supplement = AotLinkSupplement.verify(directory);
+      expect(supplement.releaseId, 12);
+      expect(supplement.appBuildId, '1.0.0+1');
     });
 
     group('assertArgsAreValid', () {

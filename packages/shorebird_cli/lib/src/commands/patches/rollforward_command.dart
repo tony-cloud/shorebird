@@ -1,5 +1,6 @@
 import 'package:shorebird_cli/src/code_push_client_wrapper.dart';
 import 'package:shorebird_cli/src/commands/patches/patch_rollback_state_command.dart';
+import 'package:shorebird_code_push_client/shorebird_code_push_client.dart';
 
 /// {@template rollforward_command}
 /// Rolls forward (reactivates) a previously rolled-back patch on a release.
@@ -47,10 +48,31 @@ class RollforwardCommand extends PatchRollbackStateCommand {
     required int releaseId,
     required int patchId,
     required int patchNumber,
+    List<ReleasePlatform>? platforms,
   }) => codePushClientWrapper.rollforwardPatch(
     appId: appId,
     releaseId: releaseId,
     patchId: patchId,
     patchNumber: patchNumber,
+    platforms: platforms,
   );
+
+  @override
+  Future<PatchGroupRollbackResult> changePatchGroupState({
+    required String appId,
+    required String groupName,
+    List<ReleasePlatform>? platforms,
+  }) async {
+    final response = await codePushClientWrapper.codePushClient
+        .rollforwardPatchGroup(
+          appId: appId,
+          groupName: groupName,
+          platforms: platforms,
+        );
+    return (
+      patchIds: response.patchIds,
+      releaseVersions: response.releaseVersions,
+      cacheRefreshFailed: response.cacheRefreshFailed,
+    );
+  }
 }

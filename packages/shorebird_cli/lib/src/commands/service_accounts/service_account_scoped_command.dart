@@ -1,6 +1,7 @@
 import 'package:collection/collection.dart';
 import 'package:shorebird_cli/src/code_push_client_wrapper.dart';
 import 'package:shorebird_cli/src/commands/orgs/organization_scoped_command.dart';
+import 'package:shorebird_cli/src/formatters/formatters.dart';
 import 'package:shorebird_cli/src/json_output.dart';
 import 'package:shorebird_cli/src/shorebird_command.dart';
 import 'package:shorebird_code_push_protocol/shorebird_code_push_protocol.dart';
@@ -147,13 +148,6 @@ mixin ServiceAccountScopedCommand
       '${shellQuote(account.name)} (id: ${account.id})';
 }
 
-/// [value], single-quoted when a shell would split or expand it, so a
-/// command built from it runs when pasted.
-String shellQuote(String value) {
-  if (RegExp(r'^[A-Za-z0-9_@%+=:,./-]+$').hasMatch(value)) return value;
-  return "'${value.replaceAll("'", r"'\''")}'";
-}
-
 /// [time]'s UTC calendar date, as YYYY-MM-DD, or [none] when null.
 String formatDate(DateTime? time, {String none = 'never'}) =>
     time == null ? none : time.toUtc().toIso8601String().substring(0, 10);
@@ -173,6 +167,20 @@ Map<String, Object?> serviceAccountJson(ServiceAccount account) => {
   'last_auth_at': jsonTime(account.lastAuthAt),
 };
 
+/// [account], listed across an enterprise, for `--json` output: the fields
+/// of [serviceAccountJson] the enterprise listing has (no `label` or
+/// `organization_id`).
+Map<String, Object?> enterpriseServiceAccountJson(
+  EnterpriseServiceAccount account,
+) => {
+  'id': account.userId,
+  'name': account.name,
+  'role': account.role.value,
+  'created_at': jsonTime(account.createdAt),
+  'created_by_email': account.createdByEmail,
+  'last_auth_at': jsonTime(account.lastAuthAt),
+};
+
 /// [key] for `--json` output.
 Map<String, Object?> serviceAccountKeyJson(ServiceAccountKey key) => {
   'id': key.id,
@@ -187,3 +195,26 @@ String serviceAccountKeyLine(ServiceAccountKey key) =>
     '${key.id}  ${key.name}  created ${formatDate(key.createdAt)}  '
     'expires ${formatDate(key.expiresAt)}  '
     'last used ${formatDate(key.lastUsedAt)}';
+
+/// [rule] for `--json` output.
+Map<String, Object?> trustRuleJson(ServiceAccountTrustRule rule) => {
+  'id': rule.id,
+  'provider': rule.provider.value,
+  'repository_owner': rule.github.repositoryOwner,
+  'repository_owner_id': rule.github.repositoryOwnerId,
+  'repository_name': rule.github.repositoryName,
+  'workflow_path': rule.github.workflowPath,
+  'environment': rule.github.environment,
+  'ref_pattern': rule.github.refPattern,
+  'created_at': jsonTime(rule.createdAt),
+  'last_used_at': jsonTime(rule.lastUsedAt),
+};
+
+/// [rule] as one line of human-readable output.
+String trustRuleLine(ServiceAccountTrustRule rule) {
+  final github = rule.github;
+  return '${rule.id}  ${github.repositoryOwner}/${github.repositoryName}  '
+      '${github.workflowPath}  ref ${github.refPattern ?? 'any'}  '
+      'environment ${github.environment ?? 'any'}  '
+      'last used ${formatDate(rule.lastUsedAt)}';
+}

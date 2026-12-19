@@ -2,6 +2,7 @@ import 'dart:convert';
 import 'dart:io';
 
 import 'package:args/args.dart';
+import 'package:clock/clock.dart';
 import 'package:mason_logger/mason_logger.dart';
 import 'package:mocktail/mocktail.dart';
 import 'package:scoped_deps/scoped_deps.dart';
@@ -16,6 +17,7 @@ import 'package:test/test.dart';
 
 import '../../helpers.dart';
 import '../../mocks.dart';
+import '../enterprises/enterprise_test_harness.dart';
 import 'audit_log_test_helpers.dart';
 
 void main() {
@@ -170,6 +172,22 @@ void main() {
         );
       });
 
+      test('resumes from the time a duration meant', () async {
+        stubOption('start', '7d');
+        final (:exitCode, :stdout, :stderr) = await withClock(
+          Clock.fixed(DateTime.utc(2026, 10, 28, 12, 30, 15)),
+          runExport,
+        );
+        expect(exitCode, ExitCode.success.code);
+        expect(
+          stderr,
+          contains(
+            'To export newer entries later: shorebird audit-log export '
+            '--org-id 42 --start 2026-10-21T12:30:15Z --order asc --cursor p2',
+          ),
+        );
+      });
+
       test('--json gives the cursor to resume from', () async {
         final (:exitCode, :json) = await captureJson(
           () => runWithOverrides(command.run, json: true),
@@ -241,6 +259,41 @@ void main() {
       final data = json['data'] as Map<String, dynamic>;
       expect(entryIds(data['entries'] as List), ['1', '2']);
       expect(data['next_cursor'], isNull);
+    });
+  });
+
+  group('AuditLogExportCommand under shorebird enterprise', () {
+    late EnterpriseHarness h;
+    late AuditLogExportCommand command;
+
+    setUpAll(() => registerFallbackValue(AuditLogOrder.desc));
+
+    setUp(() {
+      h = EnterpriseHarness();
+      when(
+        () => anyEnterpriseAuditLogFetch(h.codePushClientWrapper),
+      ).thenAnswer(
+        (_) async => GetOrganizationAuditLogsResponse(data: [auditLogEntry()]),
+      );
+      command = h.run(() => AuditLogExportCommand(enterpriseRoute: true));
+    });
+
+    test("--json exports the enterprise's whole log", () async {
+      command.testArgResults = command.argParser.parse([]);
+      final (:exitCode, :json) = await captureJson(
+        () => h.run(command.run, json: true),
+      );
+      expect(exitCode, ExitCode.success.code);
+      final data = json['data'] as Map<String, dynamic>;
+      expect(data['enterprise_id'], 7);
+      expect(entryIds(data['entries'] as List), ['1']);
+      verify(
+        () => h.codePushClientWrapper.getEnterpriseAuditLogs(
+          enterpriseId: 7,
+          perPage: 100,
+          order: AuditLogOrder.desc,
+        ),
+      ).called(1);
     });
   });
 }

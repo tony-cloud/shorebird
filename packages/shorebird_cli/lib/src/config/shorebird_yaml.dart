@@ -24,6 +24,40 @@ enum PatchResponseVerification {
   required,
 }
 
+/// Default warning threshold in bytes for total patched asset size (5 MiB).
+const int defaultAssetWarnSizeBytes = 5 * 1024 * 1024;
+
+/// {@template assets_config}
+/// Asset patching configuration in `shorebird.yaml`.
+/// {@endtemplate}
+@JsonSerializable(anyMap: true, disallowUnrecognizedKeys: true)
+class AssetsConfig {
+  /// {@macro assets_config}
+  const AssetsConfig({
+    this.ignore,
+    this.warnSizeBytes,
+    this.maxSizeBytes,
+  });
+
+  /// Creates an [AssetsConfig] from a JSON map.
+  factory AssetsConfig.fromJson(Map<dynamic, dynamic> json) =>
+      _$AssetsConfigFromJson(json);
+
+  /// Converts this [AssetsConfig] to a JSON map.
+  Map<String, dynamic> toJson() => _$AssetsConfigToJson(this);
+
+  /// Glob patterns matched against canonical `flutter_assets` keys to exclude
+  /// from asset patches.
+  final List<String>? ignore;
+
+  /// Optional warning threshold in bytes for total patched asset size.
+  /// Defaults to [defaultAssetWarnSizeBytes] (5 MiB) when unset.
+  final int? warnSizeBytes;
+
+  /// Optional hard-stop limit in bytes for total patched asset size.
+  final int? maxSizeBytes;
+}
+
 /// {@template shorebird_yaml}
 /// A Shorebird configuration file which contains metadata about the app.
 /// {@endtemplate}
@@ -55,6 +89,9 @@ class ShorebirdYaml {
     this.aotPatchBaseSnapshotHash,
     this.aotPatchObfuscationMapHash,
     this.aotPatchOfflineExpiresAt,
+    this.crashReporting,
+    this.flutterVersionValue,
+    this.assets,
   });
 
   /// Creates a [ShorebirdYaml] from a JSON map.
@@ -232,6 +269,21 @@ class ShorebirdYaml {
 
   /// Optional offline expiration timestamp for the patch artifact.
   final String? aotPatchOfflineExpiresAt;
+
+  /// Whether or not to enable crash reporting for the app.
+  @JsonKey(includeIfNull: false)
+  final bool? crashReporting;
+
+  /// `flutter_version` as a YAML parser reads it, which can be wrong:
+  /// `flutter_version: 3.40` is the number 3.4. Declared so the key is
+  /// accepted; read the pin with `findFlutterPin` (flutter_pin.dart), which
+  /// reads the text written.
+  @JsonKey(name: 'flutter_version', includeToJson: false)
+  final Object? flutterVersionValue;
+
+  /// Optional asset patching configuration (`assets` in `shorebird.yaml`).
+  @JsonKey(includeIfNull: false)
+  final AssetsConfig? assets;
 }
 
 /// Extension on [ShorebirdYaml] to get the app id for a specific flavor.

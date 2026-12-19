@@ -27,9 +27,12 @@ class CreatePatchMetadata extends Equatable {
     required this.inferredReleaseVersion,
     required this.environment,
     required this.isSigned,
+    this.usedDefaultTrack = false,
     this.linkPercentage,
     this.linkMetadata,
     this.buildTraceSummary,
+    this.attemptedAssetBytes,
+    this.nativeDiffSummary,
   });
 
   // coverage:ignore-start
@@ -43,9 +46,12 @@ class CreatePatchMetadata extends Equatable {
     bool hasNativeChanges = false,
     bool inferredReleaseVersion = false,
     bool isSigned = false,
+    bool usedDefaultTrack = false,
     double? linkPercentage,
     Json? linkMetadata,
     Json? buildTraceSummary,
+    int? attemptedAssetBytes,
+    Json? nativeDiffSummary,
     BuildEnvironmentMetadata? environment,
   }) => CreatePatchMetadata(
     releasePlatform: releasePlatform,
@@ -54,10 +60,13 @@ class CreatePatchMetadata extends Equatable {
     usedIgnoreNativeChangesFlag: usedIgnoreNativeChangesFlag,
     hasNativeChanges: hasNativeChanges,
     isSigned: isSigned,
+    usedDefaultTrack: usedDefaultTrack,
     inferredReleaseVersion: inferredReleaseVersion,
     linkPercentage: linkPercentage,
     linkMetadata: linkMetadata,
     buildTraceSummary: buildTraceSummary,
+    attemptedAssetBytes: attemptedAssetBytes,
+    nativeDiffSummary: nativeDiffSummary,
     environment: environment ?? BuildEnvironmentMetadata.forTest(),
   );
   // coverage:ignore-end
@@ -79,9 +88,12 @@ class CreatePatchMetadata extends Equatable {
     bool? hasNativeChanges,
     bool? inferredReleaseVersion,
     bool? isSigned,
+    bool? usedDefaultTrack,
     double? linkPercentage,
     Json? linkMetadata,
     Json? buildTraceSummary,
+    int? attemptedAssetBytes,
+    Json? nativeDiffSummary,
     BuildEnvironmentMetadata? environment,
   }) => CreatePatchMetadata(
     releasePlatform: releasePlatform ?? this.releasePlatform,
@@ -94,9 +106,12 @@ class CreatePatchMetadata extends Equatable {
     inferredReleaseVersion:
         inferredReleaseVersion ?? this.inferredReleaseVersion,
     isSigned: isSigned ?? this.isSigned,
+    usedDefaultTrack: usedDefaultTrack ?? this.usedDefaultTrack,
     linkPercentage: linkPercentage ?? this.linkPercentage,
     linkMetadata: linkMetadata ?? this.linkMetadata,
     buildTraceSummary: buildTraceSummary ?? this.buildTraceSummary,
+    attemptedAssetBytes: attemptedAssetBytes ?? this.attemptedAssetBytes,
+    nativeDiffSummary: nativeDiffSummary ?? this.nativeDiffSummary,
     environment: environment ?? this.environment,
   );
 
@@ -149,6 +164,13 @@ class CreatePatchMetadata extends Equatable {
   /// issues.
   final bool isSigned;
 
+  /// Whether the patch went to the stable track only because no --track was
+  /// given and the CLI could not ask for one.
+  ///
+  /// Reason: that default is deprecated; this counts who still relies on it
+  /// before it becomes an error.
+  final bool usedDefaultTrack;
+
   /// Properties about the environment in which the patch was created.
   ///
   /// Reason: see [BuildEnvironmentMetadata].
@@ -163,6 +185,17 @@ class CreatePatchMetadata extends Equatable {
   /// server consumes the blob as-is.
   final Json? buildTraceSummary;
 
+  /// Total unique changed asset bytes planned for this patch, if any.
+  final int? attemptedAssetBytes;
+
+  /// Privacy-safe aggregate summary of Apple Mach-O native differences, if any.
+  ///
+  /// Contains only integer counts per `MachODifferenceKind.name`
+  /// (`breaking_counts`, `safe_counts`) and booleans (`is_layout_noise_only`,
+  /// `warned_only`). Never contains symbol names, C strings, section names,
+  /// file paths, or binary bytes.
+  final Json? nativeDiffSummary;
+
   @override
   List<Object?> get props => [
     releasePlatform,
@@ -173,8 +206,11 @@ class CreatePatchMetadata extends Equatable {
     linkPercentage,
     linkMetadata,
     inferredReleaseVersion,
+    usedDefaultTrack,
     isSigned,
     environment,
     buildTraceSummary,
+    attemptedAssetBytes,
+    nativeDiffSummary,
   ];
 }

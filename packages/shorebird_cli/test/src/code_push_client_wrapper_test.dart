@@ -1,17 +1,18 @@
 import 'dart:convert';
-import 'dart:ffi' show Abi;
 import 'dart:io';
+import 'dart:typed_data';
 
 import 'package:archive/archive_io.dart';
+import 'package:crypto/crypto.dart' as crypto;
 import 'package:http/http.dart' as http;
 import 'package:mason_logger/mason_logger.dart';
 import 'package:mocktail/mocktail.dart';
 import 'package:path/path.dart' as p;
 import 'package:platform/testing.dart';
 import 'package:scoped_deps/scoped_deps.dart';
-import 'package:shorebird_cli/src/abi.dart';
 import 'package:shorebird_cli/src/api_error_exit.dart';
 import 'package:shorebird_cli/src/artifact_manager.dart';
+import 'package:shorebird_cli/src/asset_patching/asset_patch_planner.dart';
 import 'package:shorebird_cli/src/auth/auth.dart';
 import 'package:shorebird_cli/src/code_push_client_wrapper.dart';
 import 'package:shorebird_cli/src/config/shorebird_yaml.dart';
@@ -20,13 +21,18 @@ import 'package:shorebird_cli/src/executables/executables.dart';
 import 'package:shorebird_cli/src/logging/logging.dart';
 import 'package:shorebird_cli/src/platform.dart';
 import 'package:shorebird_cli/src/platform/platform.dart';
+import 'package:shorebird_cli/src/release_artifact_source.dart';
+import 'package:shorebird_cli/src/rollout_schedule.dart';
+import 'package:shorebird_cli/src/server_notices.dart';
 import 'package:shorebird_cli/src/shorebird_env.dart';
 import 'package:shorebird_cli/src/shorebird_flutter.dart';
 import 'package:shorebird_cli/src/shorebird_web_console.dart';
+import 'package:shorebird_cli/src/symbols/symbol_extractor.dart';
 import 'package:shorebird_cli/src/version.dart';
 import 'package:shorebird_code_push_client/shorebird_code_push_client.dart';
 import 'package:test/test.dart';
 
+import 'commands/enterprises/enterprise_fixtures.dart';
 import 'fakes.dart';
 import 'helpers.dart';
 import 'matchers.dart';
@@ -83,6 +89,7 @@ void main() {
         values: {
           codePushClientWrapperRef,
           authRef.overrideWith(() => auth),
+          serverNoticesRef,
           platformRef.overrideWith(() => platform),
           shorebirdEnvRef.overrideWith(() => shorebirdEnv),
           shorebirdFlutterRef.overrideWith(() => shorebirdFlutter),
@@ -107,6 +114,37 @@ void main() {
               as http.BaseRequest;
 
       expect(request.headers['x-cli-version'], equals(packageVersion));
+    });
+    test('hands the notices its client receives to serverNotices', () async {
+      when(() => httpClient.send(any())).thenAnswer(
+        (_) async => http.StreamedResponse(
+          Stream.value(
+            utf8.encode(json.encode(const GetAppsResponse(apps: []).toJson())),
+          ),
+          HttpStatus.ok,
+          headers: {'shorebird-notice': '"Patches are paused."'},
+        ),
+      );
+      final notices = _MockServerNotices();
+      // Built fresh: the ref holds one instance for the whole run, and an
+      // earlier test's would carry that test's client.
+      final instance = runScoped(
+        buildCodePushClientWrapper,
+        values: {
+          authRef.overrideWith(() => auth),
+          platformRef.overrideWith(() => platform),
+          serverNoticesRef.overrideWith(() => notices),
+          shorebirdEnvRef.overrideWith(() => shorebirdEnv),
+          shorebirdFlutterRef.overrideWith(() => shorebirdFlutter),
+        },
+      );
+
+      await runScoped(
+        instance.getApps,
+        values: {loggerRef.overrideWith(() => logger)},
+      );
+
+      verify(() => notices.add('Patches are paused.')).called(1);
     });
   });
 
@@ -172,29 +210,39 @@ void main() {
     late TestNativePlatform platform;
     late Directory projectRoot;
 
-    R runWithOverrides<R>(
-      R Function() body, {
-      LocalAbi processAbi = const TestDesktopAbi(),
-    }) {
+    R runWithOverrides<R>(R Function() body) {
       return runScoped(
         body,
         values: {
-          abiRef.overrideWith(() => processAbi),
           artifactManagerRef.overrideWith(() => artifactManager),
           dittoRef.overrideWith(() => ditto),
           loggerRef.overrideWith(() => logger),
           platformRef.overrideWith(() => platform),
           shorebirdEnvRef.overrideWith(() => shorebirdEnv),
           shorebirdFlutterRef.overrideWith(() => shorebirdFlutter),
+          symbolExtractorRef,
         },
       );
     }
 
     setUpAll(() {
       registerFallbackValue(ReleasePlatform.android);
+      registerFallbackValue(ReleaseProductionSetting.automatic);
+      registerFallbackValue(
+        const SetPatchRolloutPercentageRequest(rolloutPercentage: 100),
+      );
       registerFallbackValue(ReleaseStatus.draft);
+      registerFallbackValue(SymbolsFormat.sbsymbols);
+      registerFallbackValue(SymbolsCompression.gzip);
       registerFallbackValue(
         const ArtifactSigningRequest(mode: ReleaseSigningMode.unsigned),
+      );
+      registerFallbackValue(
+        const PatchAssetBlobUpload(
+          hash: 'a',
+          url: 'https://example.com',
+          uploadMethod: ArtifactUploadMethod.resumable,
+        ),
       );
     });
 
@@ -222,6 +270,9 @@ void main() {
 
       shorebirdEnv = MockShorebirdEnv();
       shorebirdFlutter = MockShorebirdFlutter();
+      when(() => shorebirdEnv.getShorebirdYaml()).thenReturn(
+        const ShorebirdYaml(appId: appId, selectionProtocol: 1),
+      );
 
       when(
         () => ditto.archive(
@@ -317,9 +368,15 @@ void main() {
 
           await expectLater(
             () async => runWithOverrides(codePushClientWrapper.getCurrentUser),
-            exitsWithCode(ExitCode.software),
+            exitsWithError(
+              message: 'No Shorebird account found for these credentials.',
+              hint: allOf(
+                contains('Check your account at'),
+                contains('SHOREBIRD_TOKEN'),
+              ),
+              exitCode: ExitCode.software,
+            ),
           );
-          verify(() => logger.err('Could not find current user.')).called(1);
         });
 
         test('returns the current user on success', () async {
@@ -337,6 +394,108 @@ void main() {
           );
 
           expect(user, equals(expectedUser));
+          verify(() => progress.complete()).called(1);
+        });
+      });
+
+      group('getPlan', () {
+        test('exits with code 70 when getting the plan fails', () async {
+          const error = 'something went wrong';
+          when(() => codePushClient.getPlan()).thenThrow(error);
+          await expectLater(
+            () async => runWithOverrides(codePushClientWrapper.getPlan),
+            exitsWithCode(ExitCode.software),
+          );
+          verify(() => progress.fail(error)).called(1);
+        });
+
+        test('returns the plan on success', () async {
+          final plan = Plan(
+            name: 'Pro',
+            currency: 'usd',
+            basePrice: 2000,
+            baseInstallCount: 50000,
+            patchInstallCredit: 0,
+            patchOverageLimit: null,
+            pricePerOverageInstall: null,
+            currentPeriodStart: DateTime.utc(2026, 12),
+            currentPeriodEnd: DateTime.utc(2027),
+            cancelAtPeriodEnd: false,
+            isTiered: false,
+            isTrial: false,
+            baseStanding: 'paid',
+            overageStanding: 'paid',
+            overageState: 'capped',
+            overageBlockedBy: null,
+            overagePeriodStart: null,
+            overagePeriodEnd: null,
+            features: const [],
+            level: 'pro',
+            minimumReleasesKept: null,
+            maxTeamSize: null,
+            availableRoles: const [Role.owner],
+            billingInterval: 'month',
+            billingIntervalCount: 1,
+            subscriberSince: null,
+            appOverageCentsPerApp: 2000,
+            patchOverageEnabled: true,
+            appOverageEnabled: false,
+            overageSpendCapCents: 50000,
+          );
+          when(() => codePushClient.getPlan()).thenAnswer((_) async => plan);
+          expect(
+            await runWithOverrides(codePushClientWrapper.getPlan),
+            equals(plan),
+          );
+          verify(() => progress.complete()).called(1);
+        });
+      });
+
+      group('updateOverageSettings', () {
+        test('passes the settings through', () async {
+          when(
+            () => codePushClient.updateOverageSettings(
+              patchOverageEnabled: any(named: 'patchOverageEnabled'),
+              appOverageEnabled: any(named: 'appOverageEnabled'),
+              overageSpendCapCents: any(named: 'overageSpendCapCents'),
+              removeOverageSpendCap: any(named: 'removeOverageSpendCap'),
+            ),
+          ).thenAnswer((_) async {});
+          await runWithOverrides(
+            () => codePushClientWrapper.updateOverageSettings(
+              appOverageEnabled: true,
+              removeOverageSpendCap: true,
+            ),
+          );
+          verify(
+            () => codePushClient.updateOverageSettings(
+              appOverageEnabled: true,
+              removeOverageSpendCap: true,
+            ),
+          ).called(1);
+          verify(() => progress.complete()).called(1);
+        });
+      });
+
+      group('createBillingPortalSession', () {
+        test('returns the portal URL', () async {
+          final returnUrl = Uri.parse('https://console.shorebird.dev/');
+          final url = Uri.parse('https://billing.stripe.com/p/session/x');
+          when(
+            () => codePushClient.createBillingPortalSession(
+              returnUrl: returnUrl,
+              paymentMethodUpdate: true,
+            ),
+          ).thenAnswer((_) async => url);
+          expect(
+            await runWithOverrides(
+              () => codePushClientWrapper.createBillingPortalSession(
+                returnUrl: returnUrl,
+                paymentMethodUpdate: true,
+              ),
+            ),
+            equals(url),
+          );
           verify(() => progress.complete()).called(1);
         });
       });
@@ -760,15 +919,14 @@ void main() {
             () async => runWithOverrides(
               () => codePushClientWrapper.getApp(appId: appId),
             ),
-            exitsWithCode(ExitCode.software),
+            exitsWithError(
+              message: contains('Could not find app with id: "$appId"'),
+              hint: contains('shorebird apps list'),
+              exitCode: ExitCode.software,
+            ),
           );
 
           verify(() => progress.complete()).called(1);
-          verify(
-            () => logger.err(
-              any(that: contains('Could not find app with id: "$appId"')),
-            ),
-          ).called(1);
         });
 
         test('returns app when app exists', () async {
@@ -1084,6 +1242,74 @@ void main() {
             verify(() => progress.complete()).called(1);
           });
 
+          test('trust rule calls pass through', () async {
+            final rule = ServiceAccountTrustRule(
+              id: 7,
+              provider: TrustRuleProvider.github,
+              createdAt: DateTime(2026),
+              createdByUserId: null,
+              lastUsedAt: null,
+              github: const GithubTrustRule(
+                repositoryOwner: 'acme',
+                repositoryOwnerId: 1,
+                repositoryName: 'app',
+                workflowPath: '.github/workflows/release.yml',
+                environment: null,
+                refPattern: null,
+              ),
+            );
+            const request = CreateServiceAccountTrustRuleRequest(
+              provider: TrustRuleProvider.github,
+              repositoryOwner: 'acme',
+              repositoryName: 'app',
+              workflowPath: '.github/workflows/release.yml',
+            );
+            when(
+              () => codePushClient.getServiceAccountTrustRules(
+                organizationId: 42,
+                serviceAccountId: 383,
+              ),
+            ).thenAnswer((_) async => [rule]);
+            when(
+              () => codePushClient.createServiceAccountTrustRule(
+                organizationId: 42,
+                serviceAccountId: 383,
+                rule: request,
+              ),
+            ).thenAnswer((_) async => rule);
+            when(
+              () => codePushClient.deleteServiceAccountTrustRule(
+                organizationId: 42,
+                serviceAccountId: 383,
+                ruleId: 7,
+              ),
+            ).thenAnswer((_) async {});
+
+            await runWithOverrides(() async {
+              expect(
+                await codePushClientWrapper.getServiceAccountTrustRules(
+                  organizationId: 42,
+                  serviceAccountId: 383,
+                ),
+                [rule],
+              );
+              expect(
+                await codePushClientWrapper.createServiceAccountTrustRule(
+                  organizationId: 42,
+                  serviceAccountId: 383,
+                  rule: request,
+                ),
+                rule,
+              );
+              await codePushClientWrapper.deleteServiceAccountTrustRule(
+                organizationId: 42,
+                serviceAccountId: 383,
+                ruleId: 7,
+              );
+            });
+            verify(() => progress.complete()).called(3);
+          });
+
           test('exits with code 70 when a call fails', () async {
             when(
               () => codePushClient.getServiceAccounts(organizationId: 42),
@@ -1237,6 +1463,71 @@ void main() {
           verify(() => progress.complete()).called(7);
         });
 
+        test('enterprise calls pass through and complete progress', () async {
+          final member = EnterpriseFixtures.member();
+          when(
+            () => codePushClient.getEnterprises(),
+          ).thenAnswer((_) async => [EnterpriseFixtures.acme]);
+          when(
+            () => codePushClient.getEnterprise(enterpriseId: 7),
+          ).thenAnswer((_) async => EnterpriseFixtures.acmeEnterprise);
+          when(
+            () => codePushClient.getEnterpriseOrganizations(enterpriseId: 7),
+          ).thenAnswer((_) async => [EnterpriseFixtures.mobile]);
+          when(
+            () => codePushClient.getEnterpriseApps(enterpriseId: 7),
+          ).thenAnswer((_) async => [EnterpriseFixtures.app]);
+          when(
+            () => codePushClient.getEnterpriseMembers(enterpriseId: 7),
+          ).thenAnswer((_) async => [member]);
+          when(
+            () => codePushClient.getEnterpriseGuests(enterpriseId: 7),
+          ).thenAnswer((_) async => [EnterpriseFixtures.guest]);
+          when(
+            () => codePushClient.setEnterpriseMemberRole(
+              enterpriseId: 7,
+              userId: 9,
+              role: EnterpriseRole.admin,
+            ),
+          ).thenAnswer((_) async {});
+
+          await runWithOverrides(() async {
+            expect(await codePushClientWrapper.getEnterprises(), [
+              EnterpriseFixtures.acme,
+            ]);
+            expect(
+              await codePushClientWrapper.getEnterprise(enterpriseId: 7),
+              EnterpriseFixtures.acmeEnterprise,
+            );
+            expect(
+              await codePushClientWrapper.getEnterpriseOrganizations(
+                enterpriseId: 7,
+              ),
+              [EnterpriseFixtures.mobile],
+            );
+            expect(
+              await codePushClientWrapper.getEnterpriseApps(enterpriseId: 7),
+              [EnterpriseFixtures.app],
+            );
+            expect(
+              await codePushClientWrapper.getEnterpriseMembers(
+                enterpriseId: 7,
+              ),
+              [member],
+            );
+            expect(
+              await codePushClientWrapper.getEnterpriseGuests(enterpriseId: 7),
+              [EnterpriseFixtures.guest],
+            );
+            await codePushClientWrapper.setEnterpriseMemberRole(
+              enterpriseId: 7,
+              userId: 9,
+              role: EnterpriseRole.admin,
+            );
+          });
+          verify(() => progress.complete()).called(7);
+        });
+
         test('getOrganizationAuditLogs passes the filters through', () async {
           const page = GetOrganizationAuditLogsResponse(data: []);
           when(
@@ -1330,6 +1621,78 @@ void main() {
           verify(() => progress.complete()).called(1);
         });
 
+        test('getEnterpriseServiceAccounts passes through', () async {
+          when(
+            () => codePushClient.getEnterpriseServiceAccounts(enterpriseId: 7),
+          ).thenAnswer((_) async => []);
+          await expectLater(
+            runWithOverrides(
+              () => codePushClientWrapper.getEnterpriseServiceAccounts(
+                enterpriseId: 7,
+              ),
+            ),
+            completion(isEmpty),
+          );
+          verify(() => progress.complete()).called(1);
+        });
+
+        test('enterprise audit log and billing pass through', () async {
+          const page = GetOrganizationAuditLogsResponse(data: []);
+          final billing = EnterpriseBilling.fromJson(const {
+            'has_billing_account': false,
+            'plan': null,
+            'position': null,
+          });
+          when(
+            () => codePushClient.getEnterpriseAuditLogs(
+              enterpriseId: 7,
+              perPage: 100,
+              cursor: 'c2',
+              order: AuditLogOrder.asc,
+              startDate: DateTime.utc(2026, 10),
+              endDate: DateTime.utc(2026, 11),
+              appId: 'app-1',
+              actorId: 9,
+              operation: 'app.create',
+            ),
+          ).thenAnswer((_) async => page);
+          when(
+            () => codePushClient.getEnterpriseBilling(enterpriseId: 7),
+          ).thenAnswer((_) async => billing);
+          when(
+            () => codePushClient.getEnterpriseBillingOrganizations(
+              enterpriseId: 7,
+            ),
+          ).thenAnswer((_) async => []);
+          await runWithOverrides(() async {
+            expect(
+              await codePushClientWrapper.getEnterpriseAuditLogs(
+                enterpriseId: 7,
+                perPage: 100,
+                cursor: 'c2',
+                order: AuditLogOrder.asc,
+                startDate: DateTime.utc(2026, 10),
+                endDate: DateTime.utc(2026, 11),
+                appId: 'app-1',
+                actorId: 9,
+                operation: 'app.create',
+              ),
+              page,
+            );
+            expect(
+              await codePushClientWrapper.getEnterpriseBilling(enterpriseId: 7),
+              billing,
+            );
+            expect(
+              await codePushClientWrapper.getEnterpriseBillingOrganizations(
+                enterpriseId: 7,
+              ),
+              isEmpty,
+            );
+          });
+          verify(() => progress.complete()).called(3);
+        });
+
         test('updateCurrentUser sends the display name', () async {
           when(
             () => codePushClient.updateCurrentUser(
@@ -1411,6 +1774,64 @@ void main() {
               appId: appId,
               displayName: displayName,
             ),
+          );
+
+          verify(() => progress.complete()).called(1);
+        });
+      });
+
+      group('archiveApp', () {
+        test('exits with code 70 when archiving the app fails', () async {
+          const error = 'something went wrong';
+          when(
+            () => codePushClient.archiveApp(appId: any(named: 'appId')),
+          ).thenThrow(error);
+
+          await expectLater(
+            () async => runWithOverrides(
+              () => codePushClientWrapper.archiveApp(appId: appId),
+            ),
+            exitsWithCode(ExitCode.software),
+          );
+          verify(() => progress.fail(error)).called(1);
+        });
+
+        test('completes when the app is successfully archived', () async {
+          when(
+            () => codePushClient.archiveApp(appId: appId),
+          ).thenAnswer((_) async {});
+
+          await runWithOverrides(
+            () => codePushClientWrapper.archiveApp(appId: appId),
+          );
+
+          verify(() => progress.complete()).called(1);
+        });
+      });
+
+      group('unarchiveApp', () {
+        test('exits with code 70 when unarchiving the app fails', () async {
+          const error = 'something went wrong';
+          when(
+            () => codePushClient.unarchiveApp(appId: any(named: 'appId')),
+          ).thenThrow(error);
+
+          await expectLater(
+            () async => runWithOverrides(
+              () => codePushClientWrapper.unarchiveApp(appId: appId),
+            ),
+            exitsWithCode(ExitCode.software),
+          );
+          verify(() => progress.fail(error)).called(1);
+        });
+
+        test('completes when the app is successfully unarchived', () async {
+          when(
+            () => codePushClient.unarchiveApp(appId: appId),
+          ).thenAnswer((_) async {});
+
+          await runWithOverrides(
+            () => codePushClientWrapper.unarchiveApp(appId: appId),
           );
 
           verify(() => progress.complete()).called(1);
@@ -1505,6 +1926,119 @@ void main() {
 
           verify(
             () => logger.progress('Deleting ios release artifacts'),
+          ).called(1);
+          verify(() => progress.complete()).called(1);
+        });
+      });
+
+      group('getReleaseProduction', () {
+        const releaseId = 42;
+
+        test('exits with code 70 when fetching fails', () async {
+          final error = CodePushForbiddenException(message: 'Forbidden');
+          when(
+            () => codePushClient.getReleaseProduction(
+              appId: any(named: 'appId'),
+              releaseId: any(named: 'releaseId'),
+            ),
+          ).thenThrow(error);
+
+          await expectLater(
+            () async => runWithOverrides(
+              () => codePushClientWrapper.getReleaseProduction(
+                appId: appId,
+                releaseId: releaseId,
+              ),
+            ),
+            exitsWithCode(ExitCode.software),
+          );
+          verify(() => progress.fail('$error')).called(1);
+        });
+
+        test('returns the production answer', () async {
+          const production = ReleaseProduction(
+            ios: ReleasePlatformProduction(setting: 'automatic'),
+          );
+          when(
+            () => codePushClient.getReleaseProduction(
+              appId: appId,
+              releaseId: releaseId,
+            ),
+          ).thenAnswer((_) async => production);
+
+          await expectLater(
+            runWithOverrides(
+              () => codePushClientWrapper.getReleaseProduction(
+                appId: appId,
+                releaseId: releaseId,
+              ),
+            ),
+            completion(equals(production)),
+          );
+          verify(
+            () => logger.progress('Fetching release production'),
+          ).called(1);
+          verify(() => progress.complete()).called(1);
+        });
+      });
+
+      group('setReleasePlatformProduction', () {
+        const releaseId = 42;
+
+        test('exits with code 70 when setting fails', () async {
+          final error = CodePushForbiddenException(message: 'Forbidden');
+          when(
+            () => codePushClient.setReleasePlatformProduction(
+              appId: any(named: 'appId'),
+              releaseId: any(named: 'releaseId'),
+              platform: any(named: 'platform'),
+              setting: any(named: 'setting'),
+            ),
+          ).thenThrow(error);
+
+          await expectLater(
+            () async => runWithOverrides(
+              () => codePushClientWrapper.setReleasePlatformProduction(
+                appId: appId,
+                releaseId: releaseId,
+                platform: ReleasePlatform.ios,
+                setting: ReleaseProductionSetting.production,
+              ),
+            ),
+            exitsWithCode(ExitCode.software),
+          );
+          verify(() => progress.fail('$error')).called(1);
+        });
+
+        test('returns the platform answer', () async {
+          const answer = ReleasePlatformProduction(
+            setting: 'production',
+            source: 'user',
+          );
+          when(
+            () => codePushClient.setReleasePlatformProduction(
+              appId: appId,
+              releaseId: releaseId,
+              platform: ReleasePlatform.ios,
+              setting: ReleaseProductionSetting.production,
+            ),
+          ).thenAnswer((_) async => answer);
+
+          await expectLater(
+            runWithOverrides(
+              () => codePushClientWrapper.setReleasePlatformProduction(
+                appId: appId,
+                releaseId: releaseId,
+                platform: ReleasePlatform.ios,
+                setting: ReleaseProductionSetting.production,
+              ),
+            ),
+            completion(equals(answer)),
+          );
+          verify(
+            () => logger.progress(
+              'Setting the ios production setting to production',
+            ),
           ).called(1);
           verify(() => progress.complete()).called(1);
         });
@@ -1903,15 +2437,14 @@ You can manage this release in the ${link(uri: uri, message: 'Shorebird Console'
                 releaseVersion: releaseVersion,
               ),
             ),
-            exitsWithCode(ExitCode.software),
+            exitsWithError(
+              message: contains('Release not found: "$releaseVersion"'),
+              hint: contains('shorebird releases list --app-id $appId'),
+              exitCode: ExitCode.software,
+            ),
           );
 
           verify(() => progress.complete()).called(1);
-          verify(
-            () => logger.err(
-              any(that: contains('Release not found: "$releaseVersion"')),
-            ),
-          ).called(1);
         });
 
         test('returns release when release exists', () async {
@@ -2104,6 +2637,49 @@ You can manage this release in the ${link(uri: uri, message: 'Shorebird Console'
             ),
           ).called(1);
           verify(() => progress.complete()).called(1);
+        });
+
+        test('uses a given Flutter version instead of looking it up', () async {
+          when(
+            () => codePushClient.createRelease(
+              appId: any(named: 'appId'),
+              version: any(named: 'version'),
+              flutterRevision: any(named: 'flutterRevision'),
+              flutterVersion: any(named: 'flutterVersion'),
+            ),
+          ).thenAnswer((_) async => release);
+          when(
+            () => codePushClient.updateReleaseStatus(
+              appId: any(named: 'appId'),
+              releaseId: any(named: 'releaseId'),
+              platform: any(named: 'platform'),
+              status: any(named: 'status'),
+            ),
+          ).thenAnswer((_) async {});
+
+          await runWithOverrides(
+            () async => codePushClientWrapper.createRelease(
+              appId: appId,
+              version: releaseVersion,
+              flutterRevision: flutterRevision,
+              flutterVersion: '3.99.0',
+              platform: releasePlatform,
+            ),
+          );
+
+          verify(
+            () => codePushClient.createRelease(
+              appId: appId,
+              version: releaseVersion,
+              flutterRevision: flutterRevision,
+              flutterVersion: '3.99.0',
+            ),
+          ).called(1);
+          verifyNever(
+            () => shorebirdFlutter.getVersionForRevision(
+              flutterRevision: any(named: 'flutterRevision'),
+            ),
+          );
         });
       });
     });
@@ -2347,57 +2923,46 @@ You can manage this release in the ${link(uri: uri, message: 'Shorebird Console'
         });
       });
 
-      group('createAndroidReleaseArtifacts', () {
+      group('androidReleaseArtifactSources', () {
         final aabPath = p.join('path', 'to', 'app.aab');
+
+        String libappPath(Arch arch, {String? flavor}) => p.join(
+          projectRoot.path,
+          'build',
+          'app',
+          'intermediates',
+          'stripped_native_libs',
+          flavor != null ? '${flavor}Release' : 'release',
+          'out',
+          'lib',
+          arch.androidBuildPath,
+          'libapp.so',
+        );
 
         void setUpProjectRoot({String? flavor}) {
           File(p.join(projectRoot.path, aabPath)).createSync(recursive: true);
-          for (final archMetadata in Arch.values) {
-            final artifactPath = p.join(
-              projectRoot.path,
-              'build',
-              'app',
-              'intermediates',
-              'stripped_native_libs',
-              flavor != null ? '${flavor}Release' : 'release',
-              'out',
-              'lib',
-              archMetadata.androidBuildPath,
-              'libapp.so',
-            );
-            File(artifactPath).createSync(recursive: true);
+          for (final arch in Arch.values) {
+            File(libappPath(arch, flavor: flavor))
+              ..createSync(recursive: true)
+              ..writeAsStringSync('${flavor ?? ''}${arch.arch}');
           }
         }
 
-        setUp(() {
-          when(
-            () => codePushClient.createReleaseArtifact(
-              appId: any(named: 'appId'),
-              artifactPath: any(named: 'artifactPath'),
-              releaseId: any(named: 'releaseId'),
-              arch: any(named: 'arch'),
-              platform: any(named: 'platform'),
-              hash: any(named: 'hash'),
-              canSideload: any(named: 'canSideload'),
-              podfileLockHash: any(named: 'podfileLockHash'),
-            ),
-          ).thenAnswer((_) async {});
-        });
+        Future<List<ReleaseArtifactSource>> prepare({
+          String? aab,
+          String? flavor,
+        }) => runWithOverrides(
+          () => codePushClientWrapper.androidReleaseArtifactSources(
+            platform: ReleasePlatform.android,
+            projectRoot: projectRoot.path,
+            aabPath: aab ?? p.join(projectRoot.path, aabPath),
+            architectures: Arch.values,
+            flavor: flavor,
+          ),
+        );
 
         test('exits with code 70 when artifacts cannot be found', () async {
-          await expectLater(
-            () async => runWithOverrides(
-              () async => codePushClientWrapper.createAndroidReleaseArtifacts(
-                appId: app.appId,
-                releaseId: releaseId,
-                platform: releasePlatform,
-                projectRoot: projectRoot.path,
-                aabPath: p.join(projectRoot.path, aabPath),
-                architectures: Arch.values,
-              ),
-            ),
-            exitsWithCode(ExitCode.software),
-          );
+          await expectLater(prepare, exitsWithCode(ExitCode.software));
 
           verify(
             () => progress.fail(
@@ -2406,147 +2971,58 @@ You can manage this release in the ${link(uri: uri, message: 'Shorebird Console'
           ).called(1);
         });
 
-        test(
-          'logs message when uploading release artifact that already exists',
-          () async {
-            const error = 'something went wrong';
-            when(
-              () => codePushClient.createReleaseArtifact(
-                appId: any(named: 'appId'),
-                artifactPath: any(named: 'artifactPath'),
-                releaseId: any(named: 'releaseId'),
-                arch: any(named: 'arch'),
-                platform: any(named: 'platform'),
-                hash: any(named: 'hash'),
-                canSideload: any(named: 'canSideload'),
-                podfileLockHash: any(named: 'podfileLockHash'),
-              ),
-            ).thenThrow(const CodePushConflictException(message: error));
-            setUpProjectRoot();
+        for (final protocol in [null, 2, 3]) {
+          test(
+            'rejects a damaged aab with selection protocol $protocol',
+            () async {
+              when(() => shorebirdEnv.getShorebirdYaml()).thenReturn(
+                ShorebirdYaml(appId: appId, selectionProtocol: protocol),
+              );
+              setUpProjectRoot();
+              final aab = File(p.join(projectRoot.path, 'damaged.aab'))
+                ..writeAsBytesSync(
+                  damagedZipBytes(entryName: 'base/lib/arm64-v8a/libapp.so'),
+                );
 
-            await runWithOverrides(
-              () => codePushClientWrapper.createAndroidReleaseArtifacts(
-                appId: app.appId,
-                releaseId: releaseId,
-                platform: releasePlatform,
-                projectRoot: projectRoot.path,
-                aabPath: p.join(projectRoot.path, aabPath),
-                architectures: Arch.values,
-              ),
-            );
+              await expectLater(
+                () => prepare(aab: aab.path),
+                exitsWithCode(ExitCode.software),
+              );
+              verifyNever(() => progress.complete());
+            },
+          );
+        }
 
-            // 1 for each arch, 1 for the aab
-            final numArtifactsUploaded = Arch.values.length + 1;
-            verify(
-              () => logger.info(any(that: contains('already exists'))),
-            ).called(numArtifactsUploaded);
-            verifyNever(() => progress.fail(error));
-          },
-        );
-
-        test(
-          'exits with code 70 when storage rejects an upload with a 409',
-          () async {
-            when(
-              () => codePushClient.createReleaseArtifact(
-                appId: any(named: 'appId'),
-                artifactPath: any(named: 'artifactPath'),
-                releaseId: any(named: 'releaseId'),
-                arch: any(named: 'arch'),
-                platform: any(named: 'platform'),
-                hash: any(named: 'hash'),
-                canSideload: any(named: 'canSideload'),
-                podfileLockHash: any(named: 'podfileLockHash'),
-              ),
-            ).thenThrow(
-              const CodePushUploadException(
-                message: 'Failed to upload artifact (Conflict 409)',
-                statusCode: HttpStatus.conflict,
-              ),
-            );
-            setUpProjectRoot();
-
-            await expectLater(
-              () => runWithOverrides(
-                () => codePushClientWrapper.createAndroidReleaseArtifacts(
-                  appId: app.appId,
-                  releaseId: releaseId,
-                  platform: releasePlatform,
-                  projectRoot: projectRoot.path,
-                  aabPath: p.join(projectRoot.path, aabPath),
-                  architectures: Arch.values,
-                ),
-              ),
-              exitsWithCode(ExitCode.software),
-            );
-            verifyNever(
-              () => logger.info(any(that: contains('already exists'))),
-            );
-          },
-        );
-
-        test('completes successfully when all artifacts are created', () async {
-          when(
-            () => codePushClient.createReleaseArtifact(
-              appId: any(named: 'appId'),
-              artifactPath: any(named: 'artifactPath'),
-              releaseId: any(named: 'releaseId'),
-              arch: any(named: 'arch'),
-              platform: any(named: 'platform'),
-              hash: any(named: 'hash'),
-              canSideload: any(named: 'canSideload'),
-              podfileLockHash: any(named: 'podfileLockHash'),
-            ),
-          ).thenAnswer((_) async {});
+        test('returns the libapp.so of each arch in the strip output, where '
+            'it is, and the aab, when the aab cannot be read', () async {
           setUpProjectRoot();
 
-          await runWithOverrides(
-            () async => codePushClientWrapper.createAndroidReleaseArtifacts(
-              appId: app.appId,
-              releaseId: releaseId,
-              platform: releasePlatform,
-              projectRoot: projectRoot.path,
-              aabPath: p.join(projectRoot.path, aabPath),
-              architectures: Arch.values,
-            ),
-          );
+          final artifacts = await prepare();
 
+          expect(
+            artifacts,
+            equals([
+              for (final arch in Arch.values)
+                ReleaseArtifactSource(
+                  path: libappPath(arch),
+                  name: arch.arch,
+                  arch: arch.arch,
+                  platform: ReleasePlatform.android,
+                  canSideload: false,
+                ),
+              ReleaseArtifactSource(
+                path: p.join(projectRoot.path, aabPath),
+                name: 'aab',
+                arch: 'aab',
+                platform: ReleasePlatform.android,
+                canSideload: true,
+              ),
+            ]),
+          );
+          verify(() => logger.progress('Preparing artifacts')).called(1);
           verify(() => progress.complete()).called(1);
           verifyNever(() => progress.fail(any()));
-          for (final arch in Arch.values) {
-            verify(
-              () => codePushClient.createReleaseArtifact(
-                appId: app.appId,
-                artifactPath: any(
-                  named: 'artifactPath',
-                  that: endsWith(p.join(arch.androidBuildPath, 'libapp.so')),
-                ),
-                releaseId: releaseId,
-                arch: arch.arch,
-                platform: releasePlatform,
-                hash: any(named: 'hash'),
-                canSideload: false,
-                podfileLockHash: null,
-              ),
-            ).called(1);
-          }
-          verify(
-            () => codePushClient.createReleaseArtifact(
-              appId: app.appId,
-              artifactPath: p.join(projectRoot.path, aabPath),
-              releaseId: releaseId,
-              arch: 'aab',
-              platform: releasePlatform,
-              hash: any(named: 'hash'),
-              canSideload: true,
-              podfileLockHash: null,
-            ),
-          ).called(1);
-        });
-
-        test('completes successfully when a flavor is provided', () async {
-          const flavorName = 'myFlavor';
-          when(
+          verifyNever(
             () => codePushClient.createReleaseArtifact(
               appId: any(named: 'appId'),
               artifactPath: any(named: 'artifactPath'),
@@ -2557,36 +3033,22 @@ You can manage this release in the ${link(uri: uri, message: 'Shorebird Console'
               canSideload: any(named: 'canSideload'),
               podfileLockHash: any(named: 'podfileLockHash'),
             ),
-          ).thenAnswer((_) async {});
+          );
+        });
+
+        test('looks in the flavor build directory when a flavor is '
+            'provided', () async {
+          const flavorName = 'myFlavor';
           setUpProjectRoot(flavor: flavorName);
 
-          await runWithOverrides(
-            () async => codePushClientWrapper.createAndroidReleaseArtifacts(
-              appId: app.appId,
-              releaseId: releaseId,
-              platform: releasePlatform,
-              projectRoot: projectRoot.path,
-              aabPath: p.join(projectRoot.path, aabPath),
-              architectures: Arch.values,
-              flavor: flavorName,
-            ),
-          );
+          final artifacts = await prepare(flavor: flavorName);
 
-          verify(
-            () => codePushClient.createReleaseArtifact(
-              appId: app.appId,
-              artifactPath: any(
-                named: 'artifactPath',
-                that: contains(flavorName),
-              ),
-              releaseId: releaseId,
-              arch: any(named: 'arch'),
-              platform: releasePlatform,
-              hash: any(named: 'hash'),
-              canSideload: any(named: 'canSideload'),
-              podfileLockHash: null,
-            ),
-          ).called(Arch.values.length);
+          expect(
+            artifacts
+                .take(Arch.values.length)
+                .map((a) => File(a.path).readAsStringSync()),
+            equals([for (final arch in Arch.values) '$flavorName${arch.arch}']),
+          );
           verify(() => progress.complete()).called(1);
           verifyNever(() => progress.fail(any()));
         });
@@ -2598,57 +3060,15 @@ You can manage this release in the ${link(uri: uri, message: 'Shorebird Console'
             // Simulate AGP filtering: remove armeabi-v7a libapp.so to mirror
             // a project with ndk.abiFilters that excludes arm32.
             const missingArch = Arch.arm32;
-            File(
-              p.join(
-                projectRoot.path,
-                'build',
-                'app',
-                'intermediates',
-                'stripped_native_libs',
-                'release',
-                'out',
-                'lib',
-                missingArch.androidBuildPath,
-                'libapp.so',
-              ),
-            ).deleteSync();
+            File(libappPath(missingArch)).deleteSync();
 
-            await runWithOverrides(
-              () async => codePushClientWrapper.createAndroidReleaseArtifacts(
-                appId: app.appId,
-                releaseId: releaseId,
-                platform: releasePlatform,
-                projectRoot: projectRoot.path,
-                aabPath: p.join(projectRoot.path, aabPath),
-                architectures: Arch.values,
-              ),
-            );
+            final artifacts = await prepare();
 
-            // One upload per surviving arch, plus one for the aab.
-            final expectedUploads = Arch.values.length - 1 + 1;
-            verify(
-              () => codePushClient.createReleaseArtifact(
-                appId: any(named: 'appId'),
-                artifactPath: any(named: 'artifactPath'),
-                releaseId: any(named: 'releaseId'),
-                arch: any(named: 'arch'),
-                platform: any(named: 'platform'),
-                hash: any(named: 'hash'),
-                canSideload: any(named: 'canSideload'),
-                podfileLockHash: any(named: 'podfileLockHash'),
-              ),
-            ).called(expectedUploads);
-            verifyNever(
-              () => codePushClient.createReleaseArtifact(
-                appId: any(named: 'appId'),
-                artifactPath: any(named: 'artifactPath'),
-                releaseId: any(named: 'releaseId'),
-                arch: missingArch.arch,
-                platform: any(named: 'platform'),
-                hash: any(named: 'hash'),
-                canSideload: any(named: 'canSideload'),
-                podfileLockHash: any(named: 'podfileLockHash'),
-              ),
+            // One artifact per surviving arch, plus one for the aab.
+            expect(artifacts, hasLength(Arch.values.length - 1 + 1));
+            expect(
+              artifacts.map((a) => a.arch),
+              isNot(contains(missingArch.arch)),
             );
             verify(() => progress.complete()).called(1);
             verifyNever(() => progress.fail(any()));
@@ -2661,36 +3081,12 @@ You can manage this release in the ${link(uri: uri, message: 'Shorebird Console'
             // Create the archs directory but no libapp.so files inside it.
             // This mirrors AGP producing an empty strip output (all archs
             // filtered out).
-            for (final archMetadata in Arch.values) {
-              Directory(
-                p.join(
-                  projectRoot.path,
-                  'build',
-                  'app',
-                  'intermediates',
-                  'stripped_native_libs',
-                  'release',
-                  'out',
-                  'lib',
-                  archMetadata.androidBuildPath,
-                ),
-              ).createSync(recursive: true);
+            for (final arch in Arch.values) {
+              File(libappPath(arch)).parent.createSync(recursive: true);
             }
             File(p.join(projectRoot.path, aabPath)).createSync(recursive: true);
 
-            await expectLater(
-              () async => runWithOverrides(
-                () async => codePushClientWrapper.createAndroidReleaseArtifacts(
-                  appId: app.appId,
-                  releaseId: releaseId,
-                  platform: releasePlatform,
-                  projectRoot: projectRoot.path,
-                  aabPath: p.join(projectRoot.path, aabPath),
-                  architectures: Arch.values,
-                ),
-              ),
-              exitsWithCode(ExitCode.software),
-            );
+            await expectLater(prepare, exitsWithCode(ExitCode.software));
 
             verify(
               () => progress.fail(
@@ -2699,42 +3095,19 @@ You can manage this release in the ${link(uri: uri, message: 'Shorebird Console'
                 ),
               ),
             ).called(1);
-            verifyNever(
-              () => codePushClient.createReleaseArtifact(
-                appId: any(named: 'appId'),
-                artifactPath: any(named: 'artifactPath'),
-                releaseId: any(named: 'releaseId'),
-                arch: any(named: 'arch'),
-                platform: any(named: 'platform'),
-                hash: any(named: 'hash'),
-                canSideload: any(named: 'canSideload'),
-                podfileLockHash: any(named: 'podfileLockHash'),
-              ),
-            );
+            verifyNever(() => progress.complete());
           },
         );
 
         test(
-          'extracts libapp.so from the aab when the strip output is empty',
+          'takes each libapp.so from the aab, as it is uploaded, even when '
+          'the strip output is empty',
           () async {
             // The strip output dirs exist but contain no libapp.so, as happens
             // when AGP's strip task emits nothing on Flutter 3.44+. The
-            // libraries still ship inside the aab, which is read first, so the
-            // upload succeeds regardless of the strip output.
-            for (final archMetadata in Arch.values) {
-              Directory(
-                p.join(
-                  projectRoot.path,
-                  'build',
-                  'app',
-                  'intermediates',
-                  'stripped_native_libs',
-                  'release',
-                  'out',
-                  'lib',
-                  archMetadata.androidBuildPath,
-                ),
-              ).createSync(recursive: true);
+            // libraries still ship inside the aab, which is read first.
+            for (final arch in Arch.values) {
+              File(libappPath(arch)).parent.createSync(recursive: true);
             }
             // A real aab containing base/lib/<arch>/libapp.so for three arches.
             final aab = File(
@@ -2742,41 +3115,86 @@ You can manage this release in the ${link(uri: uri, message: 'Shorebird Console'
             );
 
             final systemTemp = createSystemTemp();
+            late final List<ReleaseArtifactSource> artifacts;
             await runWithSystemTemp(
               systemTemp,
-              () => runWithOverrides(
-                () async => codePushClientWrapper.createAndroidReleaseArtifacts(
-                  appId: app.appId,
-                  releaseId: releaseId,
-                  platform: releasePlatform,
-                  projectRoot: projectRoot.path,
-                  aabPath: aab.path,
-                  architectures: Arch.values,
-                ),
-              ),
+              () async => artifacts = await prepare(aab: aab.path),
             );
 
-            // The directory the aab was extracted into is deleted afterwards.
+            // Nothing is extracted or copied until the upload.
             expect(systemTemp.listSync(), isEmpty);
-            // Each per-arch artifact was uploaded from the directory the aab
-            // was extracted into, not from the empty strip output.
-            verify(
-              () => codePushClient.createReleaseArtifact(
-                appId: any(named: 'appId'),
-                artifactPath: any(
-                  named: 'artifactPath',
-                  that: contains('shorebird_aab_libapps'),
+            expect(
+              artifacts,
+              equals([
+                for (final arch in [Arch.arm32, Arch.arm64, Arch.x86_64])
+                  ReleaseArtifactSource(
+                    path: aab.absolute.path,
+                    packaging: ReleaseArtifactPackaging.zipEntry,
+                    entry: 'base/lib/${arch.androidBuildPath}/libapp.so',
+                    name: arch.arch,
+                    arch: arch.arch,
+                    platform: ReleasePlatform.android,
+                    canSideload: false,
+                  ),
+                ReleaseArtifactSource(
+                  path: aab.absolute.path,
+                  name: 'aab',
+                  arch: 'aab',
+                  platform: ReleasePlatform.android,
+                  canSideload: true,
                 ),
-                releaseId: any(named: 'releaseId'),
-                arch: any(named: 'arch'),
-                platform: any(named: 'platform'),
-                hash: any(named: 'hash'),
-                canSideload: any(named: 'canSideload'),
-                podfileLockHash: any(named: 'podfileLockHash'),
-              ),
-            ).called(3);
+              ]),
+            );
             verify(() => progress.complete()).called(1);
             verifyNever(() => progress.fail(any()));
+          },
+        );
+
+        test(
+          'falls back to the strip output, before uploading anything, when a '
+          'libapp.so in the aab is damaged',
+          () async {
+            setUpProjectRoot();
+            final aab = File(p.join(projectRoot.path, 'damaged.aab'))
+              ..writeAsBytesSync(
+                damagedZipBytes(entryName: 'base/lib/arm64-v8a/libapp.so'),
+              );
+
+            final artifacts = await prepare(aab: aab.path);
+
+            expect(
+              artifacts.take(Arch.values.length).map((a) => a.path),
+              equals([for (final arch in Arch.values) libappPath(arch)]),
+            );
+            verifyNever(() => progress.fail(any()));
+          },
+        );
+
+        test(
+          'exits when the aab packages libapp.so only for archs not '
+          'requested, rather than reading the strip output',
+          () async {
+            setUpProjectRoot();
+            final aab = File(p.join(projectRoot.path, 'other.aab'))
+              ..writeAsBytesSync(
+                ZipEncoder().encode(
+                  Archive()..addFile(
+                    ArchiveFile.string('base/lib/mips/libapp.so', 'x'),
+                  ),
+                ),
+              );
+
+            await expectLater(
+              () => prepare(aab: aab.path),
+              exitsWithCode(ExitCode.software),
+            );
+            verify(
+              () => progress.fail(
+                any(
+                  that: contains('No architecture artifacts found to upload'),
+                ),
+              ),
+            ).called(1);
           },
         );
 
@@ -2795,16 +3213,7 @@ You can manage this release in the ${link(uri: uri, message: 'Shorebird Console'
               ..writeAsBytesSync(ZipEncoder().encode(archive));
 
             await expectLater(
-              () async => runWithOverrides(
-                () async => codePushClientWrapper.createAndroidReleaseArtifacts(
-                  appId: app.appId,
-                  releaseId: releaseId,
-                  platform: releasePlatform,
-                  projectRoot: projectRoot.path,
-                  aabPath: aab.path,
-                  architectures: Arch.values,
-                ),
-              ),
+              () => prepare(aab: aab.path),
               exitsWithCode(ExitCode.software),
             );
 
@@ -2821,22 +3230,217 @@ You can manage this release in the ${link(uri: uri, message: 'Shorebird Console'
         );
       });
 
-      group('createWindowsReleaseArtifacts', () {
-        late Directory releaseDirectory;
-        setUp(() {
-          releaseDirectory = Directory(
-            p.join(projectRoot.path, 'path', 'to', 'Release'),
-          )..createSync(recursive: true);
-          File(
-            p.join(releaseDirectory.path, 'app.exe'),
-          ).writeAsStringSync('exe');
-          File(p.join(releaseDirectory.path, 'data', 'app.so'))
-            ..createSync(recursive: true)
-            ..writeAsBytesSync(desktopElfHeader());
+      group('androidArchiveReleaseArtifactSources', () {
+        late File aar;
+
+        void writeAar(Iterable<Arch> archs) {
+          final archive = Archive();
+          for (final arch in archs) {
+            archive.addFile(
+              ArchiveFile.string(
+                'jni/${arch.androidBuildPath}/libapp.so',
+                arch.arch,
+              ),
+            );
+          }
+          archive.addFile(ArchiveFile.string('AndroidManifest.xml', '<x/>'));
+          aar = File(p.join(projectRoot.path, 'flutter_release-1.0.aar'))
+            ..writeAsBytesSync(ZipEncoder().encode(archive));
+        }
+
+        Future<List<ReleaseArtifactSource>> prepare() => runWithOverrides(
+          () => codePushClientWrapper.androidArchiveReleaseArtifactSources(
+            platform: ReleasePlatform.android,
+            aarPath: aar.path,
+            architectures: Arch.values,
+          ),
+        );
+
+        test('returns the libapp.so of each arch, to be taken from the aar '
+            'as it is uploaded, and the aar', () async {
+          writeAar(Arch.values);
+
+          final artifacts = await prepare();
+
+          expect(
+            artifacts,
+            equals([
+              for (final arch in Arch.values)
+                ReleaseArtifactSource(
+                  path: aar.absolute.path,
+                  packaging: ReleaseArtifactPackaging.zipEntry,
+                  entry: 'jni/${arch.androidBuildPath}/libapp.so',
+                  name: arch.arch,
+                  arch: arch.arch,
+                  platform: ReleasePlatform.android,
+                  canSideload: false,
+                ),
+              ReleaseArtifactSource(
+                path: aar.absolute.path,
+                name: 'aar',
+                arch: 'aar',
+                platform: ReleasePlatform.android,
+                canSideload: false,
+              ),
+            ]),
+          );
+          verify(() => logger.progress('Preparing artifacts')).called(1);
+          verify(() => progress.complete()).called(1);
+          verifyNever(() => progress.fail(any()));
         });
 
-        group('when createReleaseArtifact succeeds', () {
+        test('skips archs with no libapp.so and returns the rest', () async {
+          const missingArch = Arch.x86_64;
+          writeAar(Arch.values.where((arch) => arch != missingArch));
+
+          final artifacts = await prepare();
+
+          // One artifact per surviving arch, plus one for the aar.
+          expect(artifacts, hasLength(Arch.values.length));
+          expect(
+            artifacts.map((a) => a.arch),
+            isNot(contains(missingArch.arch)),
+          );
+          verify(() => progress.complete()).called(1);
+          verifyNever(() => progress.fail(any()));
+        });
+
+        test(
+          'exits with code 70 when every requested arch is missing',
+          () async {
+            writeAar(const []);
+
+            await expectLater(prepare, exitsWithCode(ExitCode.software));
+
+            verify(
+              () => progress.fail(
+                any(
+                  that: allOf(
+                    contains('No architecture artifacts found to upload'),
+                    contains('  - ${Arch.arm64.androidBuildPath}\n'),
+                  ),
+                ),
+              ),
+            ).called(1);
+            verifyNever(() => progress.complete());
+          },
+        );
+
+        test('exits with code 70, before uploading anything, when any entry '
+            'of the aar is damaged', () async {
+          aar = File(p.join(projectRoot.path, 'flutter_release-1.0.aar'))
+            ..writeAsBytesSync(damagedZipBytes(entryName: 'classes.jar'));
+
+          await expectLater(prepare, exitsWithCode(ExitCode.software));
+
+          verify(
+            () => progress.fail(any(that: startsWith('Could not read'))),
+          ).called(1);
+        });
+
+        test('exits with code 70 when the aar cannot be read', () async {
+          aar = File(p.join(projectRoot.path, 'flutter_release-1.0.aar'))
+            ..writeAsStringSync('not a zip');
+
+          await expectLater(prepare, exitsWithCode(ExitCode.software));
+
+          verify(
+            () => progress.fail(any(that: startsWith('Could not read'))),
+          ).called(1);
+        });
+      });
+
+      group('uploadReleaseArtifacts', () {
+        late File firstFile;
+        late File secondFile;
+        late List<ReleaseArtifactSource> artifacts;
+
+        setUp(() {
+          final dir = Directory.systemTemp.createTempSync();
+          firstFile = File(p.join(dir.path, 'runner.app.zip'))
+            ..writeAsStringSync('runner');
+          secondFile = File(p.join(dir.path, 'supplement.zip'))
+            ..writeAsStringSync('supplement');
+          artifacts = [
+            ReleaseArtifactSource(
+              path: firstFile.path,
+              name: 'runner.app',
+              arch: 'runner',
+              platform: ReleasePlatform.ios,
+              canSideload: true,
+              podfileLockHash: 'podfile-lock-hash',
+            ),
+            ReleaseArtifactSource(
+              path: secondFile.path,
+              name: 'supplement',
+              arch: 'ios_supplement',
+              platform: ReleasePlatform.ios,
+              canSideload: false,
+            ),
+          ];
+        });
+
+        Future<void> upload({String? message}) => runWithOverrides(
+          () => message == null
+              ? codePushClientWrapper.uploadReleaseArtifacts(
+                  appId: app.appId,
+                  releaseId: releaseId,
+                  sources: artifacts,
+                )
+              : codePushClientWrapper.uploadReleaseArtifacts(
+                  appId: app.appId,
+                  releaseId: releaseId,
+                  sources: artifacts,
+                  message: message,
+                ),
+        );
+
+        void stubCreateReleaseArtifact(Object? error, {String? arch}) {
+          final stub = when(
+            () => codePushClient.createReleaseArtifact(
+              artifactPath: any(named: 'artifactPath'),
+              appId: any(named: 'appId'),
+              releaseId: any(named: 'releaseId'),
+              arch: arch ?? any(named: 'arch'),
+              platform: any(named: 'platform'),
+              hash: any(named: 'hash'),
+              canSideload: any(named: 'canSideload'),
+              podfileLockHash: any(named: 'podfileLockHash'),
+            ),
+          );
+          if (error == null) {
+            stub.thenAnswer((_) async {});
+          } else {
+            stub.thenThrow(error);
+          }
+        }
+
+        setUp(() => stubCreateReleaseArtifact(null));
+
+        group('packaging', () {
+          late Directory systemTemp;
+          late Directory uploadsDirectory;
+
+          /// What each upload's file held, by arch, read as it was uploaded,
+          /// and what was in the system temp directory at that moment.
+          late Map<String, File> uploadedFiles;
+          late Map<String, List<String>> tempAtUpload;
+
           setUp(() {
+            systemTemp = createSystemTemp();
+            uploadsDirectory = createSystemTemp();
+            uploadedFiles = {};
+            tempAtUpload = {};
+            when(
+              () => ditto.archive(
+                source: any(named: 'source'),
+                destination: any(named: 'destination'),
+              ),
+            ).thenAnswer((invocation) async {
+              final destination =
+                  invocation.namedArguments[#destination] as String;
+              File(destination).createSync(recursive: true);
+            });
             when(
               () => codePushClient.createReleaseArtifact(
                 artifactPath: any(named: 'artifactPath'),
@@ -2848,350 +3452,299 @@ You can manage this release in the ${link(uri: uri, message: 'Shorebird Console'
                 canSideload: any(named: 'canSideload'),
                 podfileLockHash: any(named: 'podfileLockHash'),
               ),
-            ).thenAnswer((_) async {});
+            ).thenAnswer((invocation) async {
+              final arch = invocation.namedArguments[#arch] as String;
+              final path = invocation.namedArguments[#artifactPath] as String;
+              // Copied, since a package is deleted once it is uploaded.
+              final copy = File(p.join(uploadsDirectory.path, arch));
+              File(path).copySync(copy.path);
+              uploadedFiles[arch] = copy;
+              tempAtUpload[arch] = [
+                for (final entity in systemTemp.listSync(recursive: true))
+                  if (entity is File)
+                    p.relative(entity.path, from: systemTemp.path),
+              ];
+            });
           });
 
-          test('uploads the ARM64 archive under a distinct key', () async {
-            File(
-              p.join(releaseDirectory.path, 'data', 'app.so'),
-            ).writeAsBytesSync(desktopElfHeader(arm64: true));
-            await runWithOverrides(
-              () => codePushClientWrapper.createWindowsReleaseArtifacts(
-                appId: appId,
-                releaseId: releaseId,
-                releaseDirectory: releaseDirectory,
+          Future<void> uploadSources(List<ReleaseArtifactSource> sources) =>
+              runWithSystemTemp(
+                systemTemp,
+                () => runWithOverrides(
+                  () => codePushClientWrapper.uploadReleaseArtifacts(
+                    appId: app.appId,
+                    releaseId: releaseId,
+                    sources: sources,
+                  ),
+                ),
+              );
+
+          Directory directory(String path) =>
+              Directory(p.join(projectRoot.path, path))
+                ..createSync(recursive: true);
+
+          List<String> zipEntries(File zip) => ZipDecoder()
+              .decodeBytes(zip.readAsBytesSync())
+              .files
+              .map((f) => f.name)
+              .toList();
+
+          test('uploads a file in place, writing nothing', () async {
+            final file = File(p.join(projectRoot.path, 'app.aab'))
+              ..writeAsStringSync('aab');
+
+            await uploadSources([
+              ReleaseArtifactSource(
+                path: file.path,
+                name: 'aab',
+                arch: 'aab',
+                platform: ReleasePlatform.android,
+                canSideload: true,
               ),
-              processAbi: const TestDesktopAbi(Abi.windowsArm64),
-            );
+            ]);
+
             verify(
               () => codePushClient.createReleaseArtifact(
-                artifactPath: any(named: 'artifactPath'),
-                appId: appId,
+                artifactPath: file.path,
+                appId: app.appId,
                 releaseId: releaseId,
-                arch: 'win_archive_aarch64',
-                platform: ReleasePlatform.windows,
-                hash: any(named: 'hash'),
+                arch: 'aab',
+                platform: ReleasePlatform.android,
+                hash: '${crypto.sha256.convert(utf8.encode('aab'))}',
                 canSideload: true,
                 podfileLockHash: null,
               ),
             ).called(1);
+            expect(tempAtUpload['aab'], isEmpty);
           });
 
-          test('rejects an x64 archive on ARM64 before upload', () async {
-            await expectLater(
-              () => runWithOverrides(
-                () => codePushClientWrapper.createWindowsReleaseArtifacts(
-                  appId: appId,
-                  releaseId: releaseId,
-                  releaseDirectory: releaseDirectory,
-                ),
-                processAbi: const TestDesktopAbi(Abi.windowsArm64),
-              ),
-              throwsFormatException,
-            );
-            verifyNever(
-              () => codePushClient.createReleaseArtifact(
-                artifactPath: any(named: 'artifactPath'),
-                appId: any(named: 'appId'),
-                releaseId: any(named: 'releaseId'),
-                arch: any(named: 'arch'),
-                platform: any(named: 'platform'),
-                hash: any(named: 'hash'),
-                canSideload: any(named: 'canSideload'),
-                podfileLockHash: any(named: 'podfileLockHash'),
-              ),
-            );
-          });
+          test('zips a directory, under its zip name', () async {
+            final release = directory(p.join('build', 'Release'));
+            File(p.join(release.path, 'app.exe')).writeAsStringSync('exe');
+            final supplement = directory(p.join('build', 'supplement'));
+            File(
+              p.join(supplement.path, 'obfuscation_map.json'),
+            ).writeAsStringSync('{}');
 
-          test('completes successfully', () async {
-            await runWithOverrides(
-              () async => codePushClientWrapper.createWindowsReleaseArtifacts(
-                appId: app.appId,
-                releaseId: releaseId,
-                releaseDirectory: releaseDirectory,
-              ),
-            );
-
-            verify(() => progress.complete()).called(1);
-            verifyNever(() => progress.fail(any()));
-            verify(
-              () => codePushClient.createReleaseArtifact(
-                artifactPath: any(
-                  named: 'artifactPath',
-                  that: endsWith('.zip'),
-                ),
-                appId: appId,
-                releaseId: releaseId,
+            await uploadSources([
+              ReleaseArtifactSource(
+                path: release.path,
+                packaging: ReleaseArtifactPackaging.zip,
+                name: 'Windows release (exe)',
                 arch: primaryWindowsReleaseArtifactArch,
                 platform: ReleasePlatform.windows,
-                hash: any(named: 'hash'),
                 canSideload: true,
-                podfileLockHash: null,
               ),
-            ).called(1);
+              ReleaseArtifactSource(
+                path: supplement.path,
+                packaging: ReleaseArtifactPackaging.zip,
+                zipName: 'windows_supplement',
+                name: 'supplement',
+                arch: 'windows_supplement',
+                platform: ReleasePlatform.windows,
+                canSideload: false,
+              ),
+            ]);
+
+            expect(
+              tempAtUpload[primaryWindowsReleaseArtifactArch]!.map(p.basename),
+              equals(['Release.zip']),
+            );
+            expect(
+              zipEntries(uploadedFiles[primaryWindowsReleaseArtifactArch]!),
+              contains(endsWith('app.exe')),
+            );
+            expect(
+              tempAtUpload['windows_supplement']!.map(p.basename),
+              equals(['windows_supplement.zip']),
+            );
+            expect(
+              zipEntries(uploadedFiles['windows_supplement']!),
+              contains(endsWith('obfuscation_map.json')),
+            );
           });
 
-          test('deletes the zipped release', () async {
-            final systemTemp = createSystemTemp();
-            await runWithSystemTemp(
-              systemTemp,
-              () => runWithOverrides(
-                () => codePushClientWrapper.createWindowsReleaseArtifacts(
-                  appId: app.appId,
-                  releaseId: releaseId,
-                  releaseDirectory: releaseDirectory,
-                ),
+          test('zips an xcarchive without its .dylib files', () async {
+            final xcarchive = directory(p.join('build', 'app.xcarchive'));
+            File(
+              p.join(xcarchive.path, 'Info.plist'),
+            ).writeAsStringSync('plist');
+            final dylib = File(p.join(xcarchive.path, 'Products', 'a.dylib'))
+              ..createSync(recursive: true)
+              ..writeAsStringSync('dylib');
+
+            await uploadSources([
+              ReleaseArtifactSource(
+                path: xcarchive.path,
+                packaging: ReleaseArtifactPackaging.xcarchive,
+                name: 'xcarchive',
+                arch: 'xcarchive',
+                platform: ReleasePlatform.ios,
+                canSideload: false,
+                podfileLockHash: 'podfile-lock-hash',
               ),
-            );
+            ]);
 
-            expect(systemTemp.listSync(), isEmpty);
-          });
-        });
-      });
-
-      group('createAndroidArchiveReleaseArtifacts', () {
-        const buildNumber = '1.0';
-
-        final aarDir = p.join(
-          'build',
-          'host',
-          'outputs',
-          'repo',
-          'com',
-          'example',
-          'my_flutter_module',
-          'flutter_release',
-          buildNumber,
-        );
-        final aarPath = p.join(aarDir, 'flutter_release-$buildNumber.aar');
-        final extractedAarPath = p.join(aarDir, 'flutter_release-$buildNumber');
-
-        void setUpProjectRoot({String? flavor}) {
-          for (final arch in Arch.values) {
-            final artifactPath = p.join(
-              projectRoot.path,
-              extractedAarPath,
-              'jni',
-              arch.androidBuildPath,
-              'libapp.so',
-            );
-            File(artifactPath).createSync(recursive: true);
-          }
-          File(p.join(projectRoot.path, aarPath)).createSync(recursive: true);
-        }
-
-        setUp(() {
-          when(
-            () => codePushClient.createReleaseArtifact(
-              appId: any(named: 'appId'),
-              artifactPath: any(named: 'artifactPath'),
-              releaseId: any(named: 'releaseId'),
-              arch: any(named: 'arch'),
-              platform: any(named: 'platform'),
-              hash: any(named: 'hash'),
-              canSideload: any(named: 'canSideload'),
-              podfileLockHash: any(named: 'podfileLockHash'),
-            ),
-          ).thenAnswer((_) async {});
-        });
-
-        test('completes successfully when all artifacts are created', () async {
-          when(
-            () => codePushClient.createReleaseArtifact(
-              appId: any(named: 'appId'),
-              artifactPath: any(named: 'artifactPath'),
-              releaseId: any(named: 'releaseId'),
-              arch: any(named: 'arch'),
-              platform: any(named: 'platform'),
-              hash: any(named: 'hash'),
-              canSideload: any(named: 'canSideload'),
-              podfileLockHash: any(named: 'podfileLockHash'),
-            ),
-          ).thenAnswer((_) async {});
-          setUpProjectRoot();
-
-          await runWithOverrides(
-            () async =>
-                codePushClientWrapper.createAndroidArchiveReleaseArtifacts(
-                  appId: app.appId,
-                  releaseId: releaseId,
-                  platform: releasePlatform,
-                  aarPath: p.join(projectRoot.path, aarPath),
-                  extractedAarDir: p.join(projectRoot.path, extractedAarPath),
-                  architectures: Arch.values,
-                ),
-          );
-
-          verify(() => progress.complete()).called(1);
-          verifyNever(() => progress.fail(any()));
-          for (final arch in Arch.values) {
             verify(
               () => codePushClient.createReleaseArtifact(
-                appId: app.appId,
                 artifactPath: any(
                   named: 'artifactPath',
-                  that: endsWith(p.join(arch.androidBuildPath, 'libapp.so')),
+                  that: endsWith('app.xcarchive.zip'),
                 ),
+                appId: app.appId,
                 releaseId: releaseId,
-                arch: arch.arch,
-                platform: releasePlatform,
+                arch: 'xcarchive',
+                platform: ReleasePlatform.ios,
                 hash: any(named: 'hash'),
                 canSideload: false,
-                podfileLockHash: null,
+                podfileLockHash: 'podfile-lock-hash',
               ),
             ).called(1);
-          }
-          verify(
-            () => codePushClient.createReleaseArtifact(
-              appId: app.appId,
-              artifactPath: p.join(projectRoot.path, aarPath),
-              releaseId: releaseId,
-              arch: 'aar',
-              platform: releasePlatform,
-              hash: any(named: 'hash'),
-              canSideload: false,
-              podfileLockHash: null,
-            ),
-          ).called(1);
-        });
+            final names = zipEntries(uploadedFiles['xcarchive']!);
+            expect(names, contains(endsWith('Info.plist')));
+            expect(names, isNot(contains(endsWith('.dylib'))));
+            // The thinned copy is gone before the zip is uploaded.
+            expect(
+              tempAtUpload['xcarchive']!.map(p.basename),
+              equals(['app.xcarchive.zip']),
+            );
+            // The build's own xcarchive is left alone.
+            expect(dylib.existsSync(), isTrue);
+          });
 
-        test('completes successfully when a flavor is provided', () async {
-          const flavorName = 'myFlavor';
-          when(
-            () => codePushClient.createReleaseArtifact(
-              appId: any(named: 'appId'),
-              artifactPath: any(named: 'artifactPath'),
-              releaseId: any(named: 'releaseId'),
-              arch: any(named: 'arch'),
-              platform: any(named: 'platform'),
-              hash: any(named: 'hash'),
-              canSideload: any(named: 'canSideload'),
-              podfileLockHash: any(named: 'podfileLockHash'),
-            ),
-          ).thenAnswer((_) async {});
-          setUpProjectRoot(flavor: flavorName);
+          test('archives a macOS app with ditto', () async {
+            final app = directory(p.join('build', 'Runner.app'));
 
-          await runWithOverrides(
-            () async =>
-                codePushClientWrapper.createAndroidArchiveReleaseArtifacts(
-                  appId: app.appId,
-                  releaseId: releaseId,
-                  platform: releasePlatform,
-                  aarPath: p.join(projectRoot.path, aarPath),
-                  extractedAarDir: p.join(projectRoot.path, extractedAarPath),
-                  architectures: Arch.values,
+            await uploadSources([
+              ReleaseArtifactSource(
+                path: app.path,
+                packaging: ReleaseArtifactPackaging.ditto,
+                name: 'app',
+                arch: 'app',
+                platform: ReleasePlatform.macos,
+                canSideload: true,
+              ),
+            ]);
+
+            verify(
+              () => ditto.archive(
+                source: app.path,
+                destination: any(
+                  named: 'destination',
+                  that: endsWith('Runner.app.zip'),
                 ),
-          );
+              ),
+            ).called(1);
+            expect(
+              tempAtUpload['app']!.map(p.basename),
+              equals(['Runner.app.zip']),
+            );
+          });
 
-          verify(
-            () => codePushClient.createReleaseArtifact(
-              appId: app.appId,
-              artifactPath: any(named: 'artifactPath'),
-              releaseId: releaseId,
-              arch: any(named: 'arch'),
-              platform: releasePlatform,
-              hash: any(named: 'hash'),
-              canSideload: any(named: 'canSideload'),
-              podfileLockHash: null,
-            ),
-          ).called(Arch.values.length + 1);
-          verify(() => progress.complete()).called(1);
-          verifyNever(() => progress.fail(any()));
-        });
+          test('extracts a zip entry, from the archive as it is now', () async {
+            final archive = Archive()
+              ..addFile(
+                ArchiveFile.string('base/lib/arm64-v8a/libapp.so', 'dart'),
+              );
+            final aab = File(p.join(projectRoot.path, 'app.aab'))
+              ..writeAsBytesSync(ZipEncoder().encode(archive));
 
-        test('skips archs with no libapp.so and uploads the rest', () async {
-          setUpProjectRoot();
-          const missingArch = Arch.x86_64;
-          File(
-            p.join(
-              projectRoot.path,
-              extractedAarPath,
-              'jni',
-              missingArch.androidBuildPath,
-              'libapp.so',
-            ),
-          ).deleteSync();
+            await uploadSources([
+              ReleaseArtifactSource(
+                path: aab.path,
+                packaging: ReleaseArtifactPackaging.zipEntry,
+                entry: 'base/lib/arm64-v8a/libapp.so',
+                name: 'aarch64',
+                arch: 'aarch64',
+                platform: ReleasePlatform.android,
+                canSideload: false,
+              ),
+            ]);
 
-          await runWithOverrides(
-            () async =>
-                codePushClientWrapper.createAndroidArchiveReleaseArtifacts(
-                  appId: app.appId,
-                  releaseId: releaseId,
-                  platform: releasePlatform,
-                  aarPath: p.join(projectRoot.path, aarPath),
-                  extractedAarDir: p.join(projectRoot.path, extractedAarPath),
-                  architectures: Arch.values,
-                ),
-          );
+            expect(uploadedFiles['aarch64']!.readAsStringSync(), 'dart');
+            expect(
+              tempAtUpload['aarch64']!.map(p.basename),
+              equals(['libapp.so']),
+            );
+            expect(systemTemp.listSync(), isEmpty);
+          });
 
-          // One upload per surviving arch, plus one for the aar.
-          verify(
-            () => codePushClient.createReleaseArtifact(
-              appId: any(named: 'appId'),
-              artifactPath: any(named: 'artifactPath'),
-              releaseId: any(named: 'releaseId'),
-              arch: any(named: 'arch'),
-              platform: any(named: 'platform'),
-              hash: any(named: 'hash'),
-              canSideload: any(named: 'canSideload'),
-              podfileLockHash: any(named: 'podfileLockHash'),
-            ),
-          ).called(Arch.values.length);
-          verifyNever(
-            () => codePushClient.createReleaseArtifact(
-              appId: any(named: 'appId'),
-              artifactPath: any(named: 'artifactPath'),
-              releaseId: any(named: 'releaseId'),
-              arch: missingArch.arch,
-              platform: any(named: 'platform'),
-              hash: any(named: 'hash'),
-              canSideload: any(named: 'canSideload'),
-              podfileLockHash: any(named: 'podfileLockHash'),
-            ),
-          );
-          verify(() => progress.complete()).called(1);
-          verifyNever(() => progress.fail(any()));
-        });
-
-        test(
-          'exits with code 70 when every requested arch is missing',
-          () async {
-            File(p.join(projectRoot.path, aarPath)).createSync(recursive: true);
+          test('exits when an entry is not in the archive', () async {
+            final aab = File(p.join(projectRoot.path, 'app.aab'))
+              ..writeAsBytesSync(ZipEncoder().encode(Archive()));
 
             await expectLater(
-              () async => runWithOverrides(
-                () async =>
-                    codePushClientWrapper.createAndroidArchiveReleaseArtifacts(
-                      appId: app.appId,
-                      releaseId: releaseId,
-                      platform: releasePlatform,
-                      aarPath: p.join(projectRoot.path, aarPath),
-                      extractedAarDir: p.join(
-                        projectRoot.path,
-                        extractedAarPath,
-                      ),
-                      architectures: Arch.values,
-                    ),
-              ),
+              () => uploadSources([
+                ReleaseArtifactSource(
+                  path: aab.path,
+                  packaging: ReleaseArtifactPackaging.zipEntry,
+                  entry: 'base/lib/arm64-v8a/libapp.so',
+                  name: 'aarch64',
+                  arch: 'aarch64',
+                  platform: ReleasePlatform.android,
+                  canSideload: false,
+                ),
+              ]),
               exitsWithCode(ExitCode.software),
             );
 
             verify(
               () => progress.fail(
                 any(
-                  that: allOf(
-                    contains('No architecture artifacts found to upload'),
-                    // ABI names, not paths: the directory searched may be
-                    // a temporary one deleted before the command exits.
-                    contains('  - ${Arch.arm64.androidBuildPath}\n'),
+                  that: startsWith(
+                    'Could not prepare the aarch64 artifact from ${aab.path}',
                   ),
                 ),
               ),
             ).called(1);
-            verifyNever(
+            expect(systemTemp.listSync(), isEmpty);
+          });
+
+          test('deletes each package once it is uploaded, before packaging '
+              'the next', () async {
+            final xcarchive = directory(p.join('build', 'app.xcarchive'));
+            File(
+              p.join(xcarchive.path, 'Info.plist'),
+            ).writeAsStringSync('plist');
+            final runner = directory(p.join('build', 'Runner.app'));
+            File(p.join(runner.path, 'Runner')).writeAsStringSync('runner');
+
+            await uploadSources([
+              ReleaseArtifactSource(
+                path: xcarchive.path,
+                packaging: ReleaseArtifactPackaging.xcarchive,
+                name: 'xcarchive',
+                arch: 'xcarchive',
+                platform: ReleasePlatform.ios,
+                canSideload: false,
+              ),
+              ReleaseArtifactSource(
+                path: runner.path,
+                packaging: ReleaseArtifactPackaging.zip,
+                name: 'runner.app',
+                arch: 'runner',
+                platform: ReleasePlatform.ios,
+                canSideload: true,
+              ),
+            ]);
+
+            // Only the package being uploaded is on disk at any time.
+            expect(
+              tempAtUpload['xcarchive']!.map(p.basename),
+              equals(['app.xcarchive.zip']),
+            );
+            expect(
+              tempAtUpload['runner']!.map(p.basename),
+              equals(['Runner.app.zip']),
+            );
+            expect(systemTemp.listSync(), isEmpty);
+          });
+
+          test('deletes the package when its upload fails', () async {
+            when(
               () => codePushClient.createReleaseArtifact(
-                appId: any(named: 'appId'),
                 artifactPath: any(named: 'artifactPath'),
+                appId: any(named: 'appId'),
                 releaseId: any(named: 'releaseId'),
                 arch: any(named: 'arch'),
                 platform: any(named: 'platform'),
@@ -3199,171 +3752,64 @@ You can manage this release in the ${link(uri: uri, message: 'Shorebird Console'
                 canSideload: any(named: 'canSideload'),
                 podfileLockHash: any(named: 'podfileLockHash'),
               ),
+            ).thenThrow(Exception('oh no'));
+            final release = directory(p.join('build', 'Release'));
+
+            await expectLater(
+              () => uploadSources([
+                ReleaseArtifactSource(
+                  path: release.path,
+                  packaging: ReleaseArtifactPackaging.zip,
+                  name: 'Windows release (exe)',
+                  arch: primaryWindowsReleaseArtifactArch,
+                  platform: ReleasePlatform.windows,
+                  canSideload: true,
+                ),
+              ]),
+              exitsWithCode(ExitCode.software),
             );
-          },
-        );
-      });
-    });
 
-    group('createIosReleaseArtifacts', () {
-      const podfileLockHash = 'podfile-lock-hash';
-      final xcarchivePath = p.join('path', 'to', 'app.xcarchive');
-      final runnerPath = p.join('path', 'to', 'runner.app');
+            expect(systemTemp.listSync(), isEmpty);
+          });
+        });
 
-      void setUpProjectRoot({String? flavor}) {
-        Directory(
-          p.join(projectRoot.path, xcarchivePath),
-        ).createSync(recursive: true);
-        Directory(
-          p.join(projectRoot.path, runnerPath),
-        ).createSync(recursive: true);
-      }
+        test('uploads each artifact with what it says about itself', () async {
+          await upload();
 
-      setUp(() {
-        when(
-          () => codePushClient.createReleaseArtifact(
-            appId: any(named: 'appId'),
-            artifactPath: any(named: 'artifactPath'),
-            releaseId: any(named: 'releaseId'),
-            arch: any(named: 'arch'),
-            platform: any(named: 'platform'),
-            hash: any(named: 'hash'),
-            canSideload: any(named: 'canSideload'),
-            podfileLockHash: any(named: 'podfileLockHash'),
-          ),
-        ).thenAnswer((_) async {});
-      });
-
-      test('completes successfully when artifact is created', () async {
-        when(
-          () => codePushClient.createReleaseArtifact(
-            appId: any(named: 'appId'),
-            artifactPath: any(named: 'artifactPath'),
-            releaseId: any(named: 'releaseId'),
-            arch: any(named: 'arch'),
-            platform: any(named: 'platform'),
-            hash: any(named: 'hash'),
-            canSideload: any(named: 'canSideload'),
-            podfileLockHash: any(named: 'podfileLockHash'),
-          ),
-        ).thenAnswer((_) async {});
-        setUpProjectRoot();
-
-        await runWithOverrides(
-          () async => codePushClientWrapper.createIosReleaseArtifacts(
-            appId: app.appId,
-            releaseId: releaseId,
-            xcarchivePath: p.join(projectRoot.path, xcarchivePath),
-            runnerPath: p.join(projectRoot.path, runnerPath),
-            isCodesigned: true,
-            podfileLockHash: podfileLockHash,
-          ),
-        );
-
-        verify(() => progress.complete()).called(1);
-        verifyNever(() => progress.fail(any()));
-        verify(
-          () => codePushClient.createReleaseArtifact(
-            appId: app.appId,
-            artifactPath: any(
-              named: 'artifactPath',
-              that: endsWith('.xcarchive.zip'),
-            ),
-            releaseId: releaseId,
-            arch: 'xcarchive',
-            platform: ReleasePlatform.ios,
-            hash: any(named: 'hash'),
-            canSideload: false,
-            podfileLockHash: podfileLockHash,
-          ),
-        ).called(1);
-        verify(
-          () => codePushClient.createReleaseArtifact(
-            appId: app.appId,
-            artifactPath: any(
-              named: 'artifactPath',
-              that: endsWith('runner.app.zip'),
-            ),
-            releaseId: releaseId,
-            arch: 'runner',
-            platform: ReleasePlatform.ios,
-            hash: any(named: 'hash'),
-            canSideload: true,
-            podfileLockHash: podfileLockHash,
-          ),
-        ).called(1);
-      });
-
-      test('deletes the thinned archive and zips it creates', () async {
-        setUpProjectRoot();
-
-        final systemTemp = createSystemTemp();
-        await runWithSystemTemp(
-          systemTemp,
-          () => runWithOverrides(
-            () => codePushClientWrapper.createIosReleaseArtifacts(
-              appId: app.appId,
-              releaseId: releaseId,
-              xcarchivePath: p.join(projectRoot.path, xcarchivePath),
-              runnerPath: p.join(projectRoot.path, runnerPath),
-              isCodesigned: true,
-              podfileLockHash: podfileLockHash,
-            ),
-          ),
-        );
-
-        expect(systemTemp.listSync(), isEmpty);
-      });
-
-      test(
-        'marks the runner as not sideloadable when not codesigned',
-        () async {
-          setUpProjectRoot();
-
-          await runWithOverrides(
-            () async => codePushClientWrapper.createIosReleaseArtifacts(
-              appId: app.appId,
-              releaseId: releaseId,
-              xcarchivePath: p.join(projectRoot.path, xcarchivePath),
-              runnerPath: p.join(projectRoot.path, runnerPath),
-              isCodesigned: false,
-              podfileLockHash: podfileLockHash,
-            ),
-          );
-
+          verify(() => logger.progress('Uploading artifacts')).called(1);
           verify(
             () => codePushClient.createReleaseArtifact(
               appId: app.appId,
-              artifactPath: any(
-                named: 'artifactPath',
-                that: endsWith('runner.app.zip'),
-              ),
+              artifactPath: firstFile.path,
               releaseId: releaseId,
               arch: 'runner',
               platform: ReleasePlatform.ios,
-              hash: any(named: 'hash'),
-              canSideload: false,
-              podfileLockHash: podfileLockHash,
+              hash: '${crypto.sha256.convert(utf8.encode('runner'))}',
+              canSideload: true,
+              podfileLockHash: 'podfile-lock-hash',
             ),
           ).called(1);
-        },
-      );
-    });
+          verify(
+            () => codePushClient.createReleaseArtifact(
+              appId: app.appId,
+              artifactPath: secondFile.path,
+              releaseId: releaseId,
+              arch: 'ios_supplement',
+              platform: ReleasePlatform.ios,
+              hash: '${crypto.sha256.convert(utf8.encode('supplement'))}',
+              canSideload: false,
+              podfileLockHash: null,
+            ),
+          ).called(1);
+          verify(() => progress.complete()).called(1);
+          verifyNever(() => progress.fail(any()));
+        });
 
-    group('createLinuxReleaseArtifacts', () {
-      late Directory releaseBundle;
-
-      setUp(() {
-        releaseBundle = Directory(
-          p.join(projectRoot.path, 'path', 'to', 'bundle'),
-        )..createSync(recursive: true);
-        File(p.join(releaseBundle.path, 'lib', 'libapp.so'))
-          ..createSync(recursive: true)
-          ..writeAsBytesSync(desktopElfHeader());
-      });
-
-      group('when createReleaseArtifact succeeds', () {
-        setUp(() {
+        test('records how the build is signed on each artifact', () async {
+          const signing = ArtifactSigningRequest(
+            mode: ReleaseSigningMode.managed,
+            keyId: 7,
+          );
           when(
             () => codePushClient.createReleaseArtifact(
               artifactPath: any(named: 'artifactPath'),
@@ -3377,46 +3823,64 @@ You can manage this release in the ${link(uri: uri, message: 'Shorebird Console'
               signing: any(named: 'signing'),
             ),
           ).thenAnswer((_) async {});
-        });
 
-        test('uploads the ARM64 archive under a distinct key', () async {
-          File(
-            p.join(releaseBundle.path, 'lib', 'libapp.so'),
-          ).writeAsBytesSync(desktopElfHeader(arm64: true));
           await runWithOverrides(
-            () => codePushClientWrapper.createLinuxReleaseArtifacts(
-              appId: appId,
+            () => codePushClientWrapper.uploadReleaseArtifacts(
+              appId: app.appId,
               releaseId: releaseId,
-              bundle: releaseBundle,
+              sources: artifacts,
+              signing: signing,
             ),
-            processAbi: const TestDesktopAbi(Abi.linuxArm64),
           );
+
           verify(
             () => codePushClient.createReleaseArtifact(
               artifactPath: any(named: 'artifactPath'),
-              appId: appId,
+              appId: app.appId,
               releaseId: releaseId,
-              arch: 'bundle_aarch64',
-              platform: ReleasePlatform.linux,
+              arch: any(named: 'arch'),
+              platform: ReleasePlatform.ios,
               hash: any(named: 'hash'),
-              canSideload: true,
-              podfileLockHash: null,
+              canSideload: any(named: 'canSideload'),
+              podfileLockHash: any(named: 'podfileLockHash'),
+              signing: signing,
             ),
-          ).called(1);
+          ).called(2);
         });
 
-        test('rejects an x64 archive on ARM64 before upload', () async {
-          await expectLater(
-            () => runWithOverrides(
-              () => codePushClientWrapper.createLinuxReleaseArtifacts(
-                appId: appId,
-                releaseId: releaseId,
-                bundle: releaseBundle,
-              ),
-              processAbi: const TestDesktopAbi(Abi.linuxArm64),
-            ),
-            throwsFormatException,
+        test('uploads the artifacts in the order given', () async {
+          await upload();
+
+          Object? uploadOf(String arch) => codePushClient.createReleaseArtifact(
+            artifactPath: any(named: 'artifactPath'),
+            appId: any(named: 'appId'),
+            releaseId: any(named: 'releaseId'),
+            arch: arch,
+            platform: any(named: 'platform'),
+            hash: any(named: 'hash'),
+            canSideload: any(named: 'canSideload'),
+            podfileLockHash: any(named: 'podfileLockHash'),
           );
+          verifyInOrder([
+            () => uploadOf('runner'),
+            () => uploadOf('ios_supplement'),
+          ]);
+        });
+
+        test('shows the given message while uploading', () async {
+          await upload(message: 'Uploading supplement artifacts');
+
+          verify(
+            () => logger.progress('Uploading supplement artifacts'),
+          ).called(1);
+          verify(() => progress.complete()).called(1);
+        });
+
+        test('completes without uploading when given no artifacts', () async {
+          artifacts = [];
+
+          await upload();
+
           verifyNever(
             () => codePushClient.createReleaseArtifact(
               artifactPath: any(named: 'artifactPath'),
@@ -3429,439 +3893,405 @@ You can manage this release in the ${link(uri: uri, message: 'Shorebird Console'
               podfileLockHash: any(named: 'podfileLockHash'),
             ),
           );
-        });
-
-        test('completes successfully', () async {
-          await runWithOverrides(
-            () async => codePushClientWrapper.createLinuxReleaseArtifacts(
-              appId: app.appId,
-              releaseId: releaseId,
-              bundle: releaseBundle,
-            ),
-          );
-
           verify(() => progress.complete()).called(1);
-          verifyNever(() => progress.fail(any()));
-          verify(
-            () => codePushClient.createReleaseArtifact(
-              artifactPath: any(named: 'artifactPath', that: endsWith('.zip')),
-              appId: appId,
-              releaseId: releaseId,
-              arch: primaryLinuxReleaseArtifactArch,
-              platform: ReleasePlatform.linux,
-              hash: any(named: 'hash'),
-              canSideload: true,
-              podfileLockHash: null,
-            ),
-          ).called(1);
         });
 
-        test('records how the build is signed', () async {
-          const signing = ArtifactSigningRequest(
-            mode: ReleaseSigningMode.managed,
-            keyId: 7,
+        for (final protocol in [null, 2, 3]) {
+          test(
+            'protocol $protocol refuses an unverified upload conflict',
+            () async {
+              when(() => shorebirdEnv.getShorebirdYaml()).thenReturn(
+                ShorebirdYaml(appId: appId, selectionProtocol: protocol),
+              );
+              stubCreateReleaseArtifact(
+                const CodePushConflictException(message: 'exists'),
+                arch: 'ios_supplement',
+              );
+              when(
+                () => codePushClient.getReleaseArtifacts(
+                  appId: app.appId,
+                  releaseId: releaseId,
+                  platform: ReleasePlatform.ios,
+                  arch: 'ios_supplement',
+                ),
+              ).thenAnswer((_) async => [releaseArtifact]);
+              await expectLater(upload, throwsStateError);
+              verifyNever(() => progress.complete());
+              verifyNever(
+                () => logger.info(
+                  any(that: contains('already exists, continuing')),
+                ),
+              );
+            },
           );
-          await runWithOverrides(
-            () async => codePushClientWrapper.createLinuxReleaseArtifacts(
-              appId: app.appId,
-              releaseId: releaseId,
-              bundle: releaseBundle,
-              signing: signing,
-            ),
+
+          test(
+            'protocol $protocol continues after verifying the stored upload',
+            () async {
+              const url = 'https://storage.example/supplement?signature=secret';
+              late String attemptedPath;
+              late String attemptedHash;
+              late int attemptedSize;
+              when(() => shorebirdEnv.getShorebirdYaml()).thenReturn(
+                ShorebirdYaml(appId: appId, selectionProtocol: protocol),
+              );
+              when(
+                () => codePushClient.createReleaseArtifact(
+                  artifactPath: any(named: 'artifactPath'),
+                  appId: appId,
+                  releaseId: releaseId,
+                  arch: 'ios_supplement',
+                  platform: ReleasePlatform.ios,
+                  hash: any(named: 'hash'),
+                  canSideload: false,
+                  podfileLockHash: null,
+                ),
+              ).thenAnswer((invocation) async {
+                attemptedPath =
+                    invocation.namedArguments[#artifactPath] as String;
+                attemptedHash = invocation.namedArguments[#hash] as String;
+                attemptedSize = File(attemptedPath).lengthSync();
+                throw const CodePushConflictException(message: 'exists');
+              });
+              when(
+                () => codePushClient.getReleaseArtifacts(
+                  appId: appId,
+                  releaseId: releaseId,
+                  platform: ReleasePlatform.ios,
+                  arch: 'ios_supplement',
+                ),
+              ).thenAnswer(
+                (_) async => [
+                  ReleaseArtifact(
+                    id: 1,
+                    releaseId: releaseId,
+                    arch: 'ios_supplement',
+                    platform: ReleasePlatform.ios,
+                    hash: attemptedHash,
+                    size: attemptedSize,
+                    url: url,
+                    canSideload: false,
+                  ),
+                ],
+              );
+              when(
+                () => artifactManager.downloadPresignedArtifact(
+                  url,
+                  expectedSize: any(named: 'expectedSize'),
+                  outputPath: any(named: 'outputPath'),
+                ),
+              ).thenAnswer(
+                (invocation) => File(attemptedPath).copy(
+                  invocation.namedArguments[#outputPath] as String,
+                ),
+              );
+
+              await upload();
+
+              final path =
+                  verify(
+                        () => artifactManager.downloadPresignedArtifact(
+                          url,
+                          expectedSize: attemptedSize,
+                          outputPath: captureAny(named: 'outputPath'),
+                        ),
+                      ).captured.single
+                      as String;
+              expect(File(path).parent.existsSync(), isFalse);
+              verify(
+                () => logger.info(
+                  any(that: contains('already exists, continuing')),
+                ),
+              ).called(1);
+              verify(() => progress.complete()).called(1);
+            },
           );
+        }
+
+        test('logs and continues when an artifact already exists', () async {
+          stubCreateReleaseArtifact(
+            const CodePushConflictException(message: 'exists'),
+            arch: 'runner',
+          );
+
+          await upload();
 
           verify(
-            () => codePushClient.createReleaseArtifact(
-              artifactPath: any(named: 'artifactPath'),
-              appId: appId,
-              releaseId: releaseId,
-              arch: primaryLinuxReleaseArtifactArch,
-              platform: ReleasePlatform.linux,
-              hash: any(named: 'hash'),
-              canSideload: true,
-              podfileLockHash: null,
-              signing: signing,
-            ),
-          ).called(1);
-        });
-
-        test('deletes the zipped bundle', () async {
-          final systemTemp = createSystemTemp();
-          await runWithSystemTemp(
-            systemTemp,
-            () => runWithOverrides(
-              () => codePushClientWrapper.createLinuxReleaseArtifacts(
-                appId: app.appId,
-                releaseId: releaseId,
-                bundle: releaseBundle,
+            () => logger.info(
+              any(
+                that: contains(
+                  'runner.app artifact already exists, continuing',
+                ),
               ),
             ),
+          ).called(1);
+          verify(
+            () => codePushClient.createReleaseArtifact(
+              artifactPath: secondFile.path,
+              appId: any(named: 'appId'),
+              releaseId: any(named: 'releaseId'),
+              arch: 'ios_supplement',
+              platform: any(named: 'platform'),
+              hash: any(named: 'hash'),
+              canSideload: any(named: 'canSideload'),
+              podfileLockHash: any(named: 'podfileLockHash'),
+            ),
+          ).called(1);
+          verify(() => progress.complete()).called(1);
+          verifyNever(() => progress.fail(any()));
+        });
+
+        test('logs once per artifact that already exists', () async {
+          stubCreateReleaseArtifact(
+            const CodePushConflictException(message: 'exists'),
           );
 
-          expect(systemTemp.listSync(), isEmpty);
+          await upload();
+
+          verify(
+            () => logger.info(any(that: contains('already exists'))),
+          ).called(artifacts.length);
+          verify(() => progress.complete()).called(1);
+          verifyNever(() => progress.fail(any()));
         });
-      });
-    });
 
-    group('createMacosReleaseArtifacts', () {
-      final appPath = p.join('path', 'to', 'Runner.app');
+        test('exits with code 70 when uploading an artifact fails', () async {
+          stubCreateReleaseArtifact(Exception('oh no'), arch: 'runner');
 
-      void setUpProjectRoot({String? flavor}) {
-        Directory(
-          p.join(projectRoot.path, appPath),
-        ).createSync(recursive: true);
-      }
+          await expectLater(upload, exitsWithCode(ExitCode.software));
 
-      setUp(() {
-        when(
-          () => codePushClient.createReleaseArtifact(
-            appId: any(named: 'appId'),
-            artifactPath: any(named: 'artifactPath'),
-            releaseId: any(named: 'releaseId'),
-            arch: any(named: 'arch'),
-            platform: any(named: 'platform'),
-            hash: any(named: 'hash'),
-            canSideload: any(named: 'canSideload'),
-            podfileLockHash: any(named: 'podfileLockHash'),
-          ),
-        ).thenAnswer((_) async {});
-        when(
-          () => ditto.archive(
-            source: any(named: 'source'),
-            destination: any(named: 'destination'),
-          ),
-        ).thenAnswer((invocation) async {
-          final destination = invocation.namedArguments[#destination] as String;
-          File(destination).createSync(recursive: true);
-        });
-        setUpProjectRoot();
-      });
-
-      test('completes successfully when release artifact is created', () async {
-        await expectLater(
-          runWithOverrides(
-            () => codePushClientWrapper.createMacosReleaseArtifacts(
-              appId: app.appId,
-              releaseId: releaseId,
-              appPath: p.join(projectRoot.path, appPath),
-              podfileLockHash: 'podfile-lock-hash',
+          verify(
+            () => progress.fail(
+              'Error uploading runner.app artifact: Exception: oh no',
             ),
-          ),
-          completes,
-        );
-        verify(
-          () => codePushClient.createReleaseArtifact(
-            appId: app.appId,
-            artifactPath: any(
-              named: 'artifactPath',
-              that: endsWith('Runner.app.zip'),
-            ),
-            releaseId: releaseId,
-            arch: 'app',
-            platform: ReleasePlatform.macos,
-            hash: any(named: 'hash'),
-            canSideload: true,
-            podfileLockHash: 'podfile-lock-hash',
-          ),
-        ).called(1);
-      });
-
-      test('deletes the archived app', () async {
-        final systemTemp = createSystemTemp();
-        await runWithSystemTemp(
-          systemTemp,
-          () => runWithOverrides(
-            () => codePushClientWrapper.createMacosReleaseArtifacts(
-              appId: app.appId,
-              releaseId: releaseId,
-              appPath: p.join(projectRoot.path, appPath),
-              podfileLockHash: 'podfile-lock-hash',
-            ),
-          ),
-        );
-
-        expect(systemTemp.listSync(), isEmpty);
-      });
-    });
-
-    group('createIosFrameworkReleaseArtifacts', () {
-      final frameworkPath = p.join('path', 'to', 'App.xcframework');
-
-      void setUpProjectRoot({String? flavor}) {
-        Directory(
-          p.join(projectRoot.path, frameworkPath),
-        ).createSync(recursive: true);
-      }
-
-      setUp(() {
-        when(
-          () => codePushClient.createReleaseArtifact(
-            appId: any(named: 'appId'),
-            artifactPath: any(named: 'artifactPath'),
-            releaseId: any(named: 'releaseId'),
-            arch: any(named: 'arch'),
-            platform: any(named: 'platform'),
-            hash: any(named: 'hash'),
-            canSideload: any(named: 'canSideload'),
-            podfileLockHash: any(named: 'podfileLockHash'),
-          ),
-        ).thenAnswer((_) async {});
-        setUpProjectRoot();
-      });
-
-      test('completes successfully when release artifact is created', () async {
-        await expectLater(
-          runWithOverrides(
-            () => codePushClientWrapper.createIosFrameworkReleaseArtifacts(
-              appId: app.appId,
-              releaseId: releaseId,
-              appFrameworkPath: p.join(projectRoot.path, frameworkPath),
-            ),
-          ),
-          completes,
-        );
-        verify(
-          () => codePushClient.createReleaseArtifact(
-            appId: app.appId,
-            artifactPath: any(named: 'artifactPath', that: endsWith('.zip')),
-            releaseId: releaseId,
-            arch: 'xcframework',
-            platform: ReleasePlatform.ios,
-            hash: any(named: 'hash'),
-            canSideload: false,
-            podfileLockHash: null,
-          ),
-        ).called(1);
-      });
-
-      test('deletes the zipped framework', () async {
-        final systemTemp = createSystemTemp();
-        await runWithSystemTemp(
-          systemTemp,
-          () => runWithOverrides(
-            () => codePushClientWrapper.createIosFrameworkReleaseArtifacts(
-              appId: app.appId,
-              releaseId: releaseId,
-              appFrameworkPath: p.join(projectRoot.path, frameworkPath),
-            ),
-          ),
-        );
-
-        expect(systemTemp.listSync(), isEmpty);
-      });
-    });
-
-    group('createSupplementReleaseArtifact', () {
-      late Directory supplementDirectory;
-
-      setUp(() {
-        supplementDirectory = Directory(
-          p.join(projectRoot.path, 'path', 'to', 'supplement'),
-        )..createSync(recursive: true);
-      });
-
-      Future<void> createSupplement() => runWithOverrides(
-        () => codePushClientWrapper.createSupplementReleaseArtifact(
-          appId: app.appId,
-          releaseId: releaseId,
-          platform: ReleasePlatform.ios,
-          supplementDirectoryPath: supplementDirectory.path,
-          arch: 'ios_supplement',
-        ),
-      );
-
-      void stubCreateReleaseArtifact(Object? error) {
-        final stub = when(
-          () => codePushClient.createReleaseArtifact(
-            artifactPath: any(named: 'artifactPath'),
-            appId: any(named: 'appId'),
-            releaseId: any(named: 'releaseId'),
-            arch: any(named: 'arch'),
-            platform: any(named: 'platform'),
-            hash: any(named: 'hash'),
-            canSideload: any(named: 'canSideload'),
-            podfileLockHash: any(named: 'podfileLockHash'),
-          ),
-        );
-        if (error == null) {
-          stub.thenAnswer((_) async {});
-        } else {
-          stub.thenThrow(error);
-        }
-      }
-
-      // Every release artifact upload goes through the same helper, so these
-      // tests cover the failure and conflict handling for every platform.
-      test('exits with code 70 when creating the artifact fails', () async {
-        stubCreateReleaseArtifact(Exception('oh no'));
-
-        await expectLater(createSupplement, exitsWithCode(ExitCode.software));
-        verify(
-          () => progress.fail(
-            'Error uploading supplement artifact: Exception: oh no',
-          ),
-        ).called(1);
-        verifyNever(() => progress.complete());
-      });
-
-      test('logs and continues when the artifact already exists', () async {
-        stubCreateReleaseArtifact(
-          const CodePushConflictException(message: 'exists'),
-        );
-
-        await createSupplement();
-
-        verify(
-          () => logger.info(
-            any(
-              that: contains('supplement artifact already exists, continuing'),
-            ),
-          ),
-        ).called(1);
-        verify(() => progress.complete()).called(1);
-        verifyNever(() => progress.fail(any()));
-      });
-
-      test('protocol 2 refuses an unverified upload conflict', () async {
-        when(() => shorebirdEnv.getShorebirdYaml()).thenReturn(
-          const ShorebirdYaml(appId: appId, selectionProtocol: 2),
-        );
-        stubCreateReleaseArtifact(
-          const CodePushConflictException(message: 'exists'),
-        );
-        when(
-          () => codePushClient.getReleaseArtifacts(
-            appId: app.appId,
-            releaseId: releaseId,
-            platform: ReleasePlatform.ios,
-            arch: 'ios_supplement',
-          ),
-        ).thenAnswer((_) async => [releaseArtifact]);
-        await expectLater(createSupplement, throwsStateError);
-        verifyNever(() => progress.complete());
-        verifyNever(
-          () => logger.info(any(that: contains('already exists, continuing'))),
-        );
-      });
-
-      test('protocol 2 continues after verifying the stored upload', () async {
-        const url = 'https://storage.example/supplement?signature=secret';
-        late String attemptedPath;
-        late String attemptedHash;
-        late int attemptedSize;
-        when(() => shorebirdEnv.getShorebirdYaml()).thenReturn(
-          const ShorebirdYaml(appId: appId, selectionProtocol: 2),
-        );
-        when(
-          () => codePushClient.createReleaseArtifact(
-            artifactPath: any(named: 'artifactPath'),
-            appId: appId,
-            releaseId: releaseId,
-            arch: 'ios_supplement',
-            platform: ReleasePlatform.ios,
-            hash: any(named: 'hash'),
-            canSideload: false,
-            podfileLockHash: null,
-          ),
-        ).thenAnswer((invocation) async {
-          attemptedPath = invocation.namedArguments[#artifactPath] as String;
-          attemptedHash = invocation.namedArguments[#hash] as String;
-          attemptedSize = File(attemptedPath).lengthSync();
-          throw const CodePushConflictException(message: 'exists');
-        });
-        when(
-          () => codePushClient.getReleaseArtifacts(
-            appId: appId,
-            releaseId: releaseId,
-            platform: ReleasePlatform.ios,
-            arch: 'ios_supplement',
-          ),
-        ).thenAnswer(
-          (_) async => [
-            ReleaseArtifact(
-              id: 1,
-              releaseId: releaseId,
+          ).called(1);
+          verifyNever(() => progress.complete());
+          // The remaining artifacts are not uploaded.
+          verifyNever(
+            () => codePushClient.createReleaseArtifact(
+              artifactPath: any(named: 'artifactPath'),
+              appId: any(named: 'appId'),
+              releaseId: any(named: 'releaseId'),
               arch: 'ios_supplement',
-              platform: ReleasePlatform.ios,
-              hash: attemptedHash,
-              size: attemptedSize,
-              url: url,
-              canSideload: false,
+              platform: any(named: 'platform'),
+              hash: any(named: 'hash'),
+              canSideload: any(named: 'canSideload'),
+              podfileLockHash: any(named: 'podfileLockHash'),
             ),
-          ],
-        );
-        when(
-          () => artifactManager.downloadPresignedArtifact(
-            url,
-            expectedSize: any(named: 'expectedSize'),
-            outputPath: any(named: 'outputPath'),
-          ),
-        ).thenAnswer(
-          (invocation) => File(attemptedPath).copy(
-            invocation.namedArguments[#outputPath] as String,
-          ),
+          );
+        });
+
+        test(
+          'exits when the release is signed differently on its platform',
+          () async {
+            stubCreateReleaseArtifact(
+              const CodePushConflictException(
+                message: 'signed differently',
+                response: ErrorResponse(
+                  code: CodePushClientWrapper.conflictingSigningErrorCode,
+                  message: 'signed differently',
+                ),
+              ),
+            );
+
+            await expectLater(upload, exitsWithCode(ExitCode.software));
+
+            verify(() => progress.fail('signed differently')).called(1);
+            verifyNever(
+              () => logger.info(any(that: contains('already exists'))),
+            );
+          },
         );
 
-        await createSupplement();
+        test(
+          'exits with code 70 when storage rejects an upload with a 409',
+          () async {
+            stubCreateReleaseArtifact(
+              const CodePushUploadException(
+                message: 'Failed to upload artifact (Conflict 409)',
+                statusCode: HttpStatus.conflict,
+              ),
+            );
 
-        final path =
+            await expectLater(upload, exitsWithCode(ExitCode.software));
+
+            verifyNever(
+              () => logger.info(any(that: contains('already exists'))),
+            );
             verify(
-                  () => artifactManager.downloadPresignedArtifact(
-                    url,
-                    expectedSize: attemptedSize,
-                    outputPath: captureAny(named: 'outputPath'),
-                  ),
-                ).captured.single
-                as String;
-        expect(File(path).parent.existsSync(), isFalse);
-        verify(
-          () => logger.info(any(that: contains('already exists, continuing'))),
-        ).called(1);
-        verify(() => progress.complete()).called(1);
-      });
-
-      test('completes successfully when the artifact is created', () async {
-        stubCreateReleaseArtifact(null);
-
-        await createSupplement();
-
-        verify(() => progress.complete()).called(1);
-        verifyNever(() => progress.fail(any()));
-        verify(
-          () => codePushClient.createReleaseArtifact(
-            appId: app.appId,
-            artifactPath: any(
-              named: 'artifactPath',
-              that: endsWith('ios_supplement.zip'),
-            ),
-            releaseId: releaseId,
-            arch: 'ios_supplement',
-            platform: ReleasePlatform.ios,
-            hash: any(named: 'hash'),
-            canSideload: false,
-            podfileLockHash: null,
-          ),
-        ).called(1);
-      });
-
-      test('deletes the zipped supplement after uploading it', () async {
-        stubCreateReleaseArtifact(null);
-
-        final systemTemp = createSystemTemp();
-        await runWithSystemTemp(systemTemp, createSupplement);
-
-        expect(systemTemp.listSync(), isEmpty);
-      });
-
-      test('deletes the zipped supplement when the upload fails', () async {
-        stubCreateReleaseArtifact(Exception('oh no'));
-
-        final systemTemp = createSystemTemp();
-        await expectLater(
-          () => runWithSystemTemp(systemTemp, createSupplement),
-          exitsWithCode(ExitCode.software),
+              () => progress.fail(
+                any(that: startsWith('Error uploading runner.app artifact')),
+              ),
+            ).called(1);
+          },
         );
-        expect(systemTemp.listSync(), isEmpty);
+
+        test('tells the user to upgrade when the server requires it', () async {
+          stubCreateReleaseArtifact(
+            const CodePushUpgradeRequiredException(message: 'upgrade'),
+          );
+
+          await expectLater(upload, exitsWithCode(ExitCode.software));
+
+          verify(() => progress.fail()).called(1);
+          verify(
+            () => logger.err('Your version of shorebird is out of date.'),
+          ).called(1);
+          verifyNever(() => progress.complete());
+        });
+      });
+    });
+
+    group('symbols', () {
+      const patchId = 9;
+      const arch = 'aarch64';
+
+      late File symbols;
+      late String? uploadedPath;
+      late List<int>? uploadedBytes;
+
+      /// Records what reached the upload, which runs before the compressed
+      /// copy is deleted.
+      Future<void> record(Invocation invocation) async {
+        uploadedPath = invocation.namedArguments[#symbolsPath] as String;
+        uploadedBytes = File(uploadedPath!).readAsBytesSync();
+      }
+
+      setUp(() {
+        uploadedPath = null;
+        uploadedBytes = null;
+        symbols = File(p.join(projectRoot.path, 'app.sbsymbols'))
+          ..createSync(recursive: true)
+          ..writeAsBytesSync(List<int>.filled(64, 3));
+      });
+
+      group('createReleaseSymbols', () {
+        void stubCreateReleaseSymbols({Object? error}) {
+          final stub = when(
+            () => codePushClient.createReleaseSymbols(
+              appId: any(named: 'appId'),
+              releaseId: any(named: 'releaseId'),
+              platform: any(named: 'platform'),
+              arch: any(named: 'arch'),
+              format: any(named: 'format'),
+              compression: any(named: 'compression'),
+              symbolsPath: any(named: 'symbolsPath'),
+            ),
+          );
+          if (error == null) {
+            stub.thenAnswer(record);
+          } else {
+            stub.thenThrow(error);
+          }
+        }
+
+        Future<void> createSymbols() => runWithOverrides(
+          () => codePushClientWrapper.createReleaseSymbols(
+            appId: app.appId,
+            releaseId: releaseId,
+            platform: ReleasePlatform.android,
+            arch: arch,
+            format: SymbolsFormat.sbsymbols,
+            symbols: symbols,
+          ),
+        );
+
+        test('uploads the symbols gzipped', () async {
+          stubCreateReleaseSymbols();
+
+          await createSymbols();
+
+          verify(
+            () => codePushClient.createReleaseSymbols(
+              appId: app.appId,
+              releaseId: releaseId,
+              platform: ReleasePlatform.android,
+              arch: arch,
+              format: SymbolsFormat.sbsymbols,
+              compression: SymbolsCompression.gzip,
+              symbolsPath: any(named: 'symbolsPath'),
+            ),
+          ).called(1);
+          expect(
+            gzip.decode(uploadedBytes!),
+            equals(symbols.readAsBytesSync()),
+          );
+          verify(() => progress.complete()).called(1);
+        });
+
+        test('deletes the compressed copy it made', () async {
+          stubCreateReleaseSymbols();
+
+          await createSymbols();
+
+          expect(File(uploadedPath!).existsSync(), isFalse);
+        });
+
+        group('when the upload fails', () {
+          setUp(() {
+            stubCreateReleaseSymbols(
+              error: Exception('no crash reporting on this plan'),
+            );
+          });
+
+          test('says it was skipped and carries on', () async {
+            await expectLater(createSymbols(), completes);
+
+            verify(
+              () => progress.complete(
+                'Skipped $arch sbsymbols for release $releaseId',
+              ),
+            ).called(1);
+            verify(
+              () => logger.detail(
+                any(that: contains('no crash reporting on this plan')),
+              ),
+            ).called(1);
+          });
+        });
+      });
+
+      group('createPatchSymbols', () {
+        test('uploads the symbols gzipped', () async {
+          when(
+            () => codePushClient.createPatchSymbols(
+              appId: any(named: 'appId'),
+              patchId: any(named: 'patchId'),
+              platform: any(named: 'platform'),
+              arch: any(named: 'arch'),
+              format: any(named: 'format'),
+              compression: any(named: 'compression'),
+              symbolsPath: any(named: 'symbolsPath'),
+            ),
+          ).thenAnswer(record);
+
+          await runWithOverrides(
+            () => codePushClientWrapper.createPatchSymbols(
+              appId: app.appId,
+              patchId: patchId,
+              platform: ReleasePlatform.ios,
+              arch: arch,
+              format: SymbolsFormat.sbsymbols,
+              symbols: symbols,
+            ),
+          );
+
+          verify(
+            () => codePushClient.createPatchSymbols(
+              appId: app.appId,
+              patchId: patchId,
+              platform: ReleasePlatform.ios,
+              arch: arch,
+              format: SymbolsFormat.sbsymbols,
+              compression: SymbolsCompression.gzip,
+              symbolsPath: any(named: 'symbolsPath'),
+            ),
+          ).called(1);
+          expect(
+            gzip.decode(uploadedBytes!),
+            equals(symbols.readAsBytesSync()),
+          );
+        });
       });
     });
 
@@ -4012,6 +4442,8 @@ You can manage this release in the ${link(uri: uri, message: 'Shorebird Console'
               appId: any(named: 'appId'),
               patchId: any(named: 'patchId'),
               channelId: any(named: 'channelId'),
+              rolloutPercentage: any(named: 'rolloutPercentage'),
+              platforms: any(named: 'platforms'),
             ),
           ).thenThrow(error);
 
@@ -4034,6 +4466,8 @@ You can manage this release in the ${link(uri: uri, message: 'Shorebird Console'
               appId: any(named: 'appId'),
               patchId: any(named: 'patchId'),
               channelId: any(named: 'channelId'),
+              rolloutPercentage: any(named: 'rolloutPercentage'),
+              platforms: any(named: 'platforms'),
             ),
           ).thenAnswer((_) async => patch);
 
@@ -4046,6 +4480,289 @@ You can manage this release in the ${link(uri: uri, message: 'Shorebird Console'
           );
 
           verify(() => progress.complete()).called(1);
+        });
+
+        test('promotes at the rollout percentage given', () async {
+          when(
+            () => codePushClient.promotePatch(
+              appId: any(named: 'appId'),
+              patchId: any(named: 'patchId'),
+              channelId: any(named: 'channelId'),
+              rolloutPercentage: any(named: 'rolloutPercentage'),
+              platforms: any(named: 'platforms'),
+            ),
+          ).thenAnswer((_) async {});
+
+          await runWithOverrides(
+            () => codePushClientWrapper.promotePatch(
+              appId: appId,
+              patchId: patchId,
+              channel: channel,
+              rolloutPercentage: 12.5,
+            ),
+          );
+
+          verify(
+            () => logger.progress('Promoting patch to ${channel.name} (12.5%)'),
+          ).called(1);
+          verify(
+            () => codePushClient.promotePatch(
+              appId: appId,
+              patchId: patchId,
+              channelId: channel.id,
+              rolloutPercentage: 12.5,
+            ),
+          ).called(1);
+        });
+        test('promotes on the rollout schedule given', () async {
+          when(
+            () => codePushClient.promotePatch(
+              appId: any(named: 'appId'),
+              patchId: any(named: 'patchId'),
+              channelId: any(named: 'channelId'),
+              rolloutPercentage: any(named: 'rolloutPercentage'),
+              rolloutSteps: any(named: 'rolloutSteps'),
+              rolloutPauseWeekends: any(named: 'rolloutPauseWeekends'),
+              rolloutTimezone: any(named: 'rolloutTimezone'),
+            ),
+          ).thenAnswer((_) async {});
+
+          await runWithOverrides(
+            () => codePushClientWrapper.promotePatch(
+              appId: appId,
+              patchId: patchId,
+              channel: channel,
+              rolloutSchedule: const RolloutSchedule(
+                steps: [
+                  RolloutStep(percentage: 1, durationMinutes: 240),
+                  RolloutStep(percentage: 100),
+                ],
+                pauseWeekends: true,
+                timezone: 'America/New_York',
+              ),
+            ),
+          );
+
+          verify(
+            () => logger.progress(
+              'Promoting patch to ${channel.name} (1%, rising on a schedule)',
+            ),
+          ).called(1);
+          verify(
+            () => codePushClient.promotePatch(
+              appId: appId,
+              patchId: patchId,
+              channelId: channel.id,
+              rolloutSteps: const [
+                RolloutStep(percentage: 1, durationMinutes: 240),
+                RolloutStep(percentage: 100),
+              ],
+              rolloutPauseWeekends: true,
+              rolloutTimezone: 'America/New_York',
+            ),
+          ).called(1);
+        });
+      });
+
+      group('setPatchRollout', () {
+        const releaseId = 7;
+        const patchNumber = 1;
+
+        Future<void> setPatchRollout() => runWithOverrides(
+          () => codePushClientWrapper.setPatchRollout(
+            appId: appId,
+            releaseId: releaseId,
+            patchId: patchId,
+            patchNumber: patchNumber,
+            rolloutPercentage: 50,
+          ),
+        );
+
+        test('exits with code 70 when the request fails', () async {
+          const error = CodePushConflictException(
+            message: 'The rollout percentage can only go up.',
+          );
+          when(
+            () => codePushClient.setPatchRollout(
+              appId: any(named: 'appId'),
+              releaseId: any(named: 'releaseId'),
+              patchId: any(named: 'patchId'),
+              request: any(named: 'request'),
+            ),
+          ).thenThrow(error);
+
+          await expectLater(setPatchRollout, throwsA(isA<ApiErrorExit>()));
+          verify(() => progress.fail('$error')).called(1);
+        });
+
+        test('completes progress when the rollout is set', () async {
+          when(
+            () => codePushClient.setPatchRollout(
+              appId: any(named: 'appId'),
+              releaseId: any(named: 'releaseId'),
+              patchId: any(named: 'patchId'),
+              request: any(named: 'request'),
+            ),
+          ).thenAnswer((_) async {});
+
+          await setPatchRollout();
+
+          verify(
+            () => logger.progress('Rolling out patch $patchNumber to 50%'),
+          ).called(1);
+          verify(() => progress.complete()).called(1);
+          verify(
+            () => codePushClient.setPatchRollout(
+              appId: appId,
+              releaseId: releaseId,
+              patchId: patchId,
+              request: const SetPatchRolloutPercentageRequest(
+                rolloutPercentage: 50,
+              ),
+            ),
+          ).called(1);
+        });
+
+        test('sends the platforms with a percentage or a schedule', () async {
+          when(
+            () => codePushClient.setPatchRollout(
+              appId: any(named: 'appId'),
+              releaseId: any(named: 'releaseId'),
+              patchId: any(named: 'patchId'),
+              request: any(named: 'request'),
+            ),
+          ).thenAnswer((_) async {});
+          const steps = [
+            RolloutStep(percentage: 10, durationMinutes: 60),
+            RolloutStep(percentage: 100),
+          ];
+
+          await runWithOverrides(
+            () => codePushClientWrapper.setPatchRollout(
+              appId: appId,
+              releaseId: releaseId,
+              patchId: patchId,
+              patchNumber: patchNumber,
+              rolloutPercentage: 50,
+              platforms: [ReleasePlatform.ios],
+            ),
+          );
+          await runWithOverrides(
+            () => codePushClientWrapper.setPatchRollout(
+              appId: appId,
+              releaseId: releaseId,
+              patchId: patchId,
+              patchNumber: patchNumber,
+              rolloutSchedule: const RolloutSchedule(steps: steps),
+              platforms: [ReleasePlatform.ios],
+            ),
+          );
+
+          verify(
+            () => codePushClient.setPatchRollout(
+              appId: appId,
+              releaseId: releaseId,
+              patchId: patchId,
+              request: const SetPatchRolloutPercentageRequest(
+                rolloutPercentage: 50,
+                platforms: [ReleasePlatform.ios],
+              ),
+            ),
+          ).called(1);
+          verify(
+            () => codePushClient.setPatchRollout(
+              appId: appId,
+              releaseId: releaseId,
+              patchId: patchId,
+              request: const SetPatchRolloutScheduleRequest(
+                rolloutSteps: steps,
+                rolloutPauseWeekends: false,
+                platforms: [ReleasePlatform.ios],
+              ),
+            ),
+          ).called(1);
+        });
+
+        test('throws without a percentage or a schedule', () {
+          expect(
+            () => runWithOverrides(
+              () => codePushClientWrapper.setPatchRollout(
+                appId: appId,
+                releaseId: releaseId,
+                patchId: patchId,
+                patchNumber: patchNumber,
+              ),
+            ),
+            throwsArgumentError,
+          );
+        });
+
+        test('throws given both a percentage and a schedule', () {
+          expect(
+            () => runWithOverrides(
+              () => codePushClientWrapper.setPatchRollout(
+                appId: appId,
+                releaseId: releaseId,
+                patchId: patchId,
+                patchNumber: patchNumber,
+                rolloutPercentage: 50,
+                rolloutSchedule: const RolloutSchedule(
+                  steps: [
+                    RolloutStep(percentage: 10, durationMinutes: 720),
+                    RolloutStep(percentage: 100),
+                  ],
+                ),
+              ),
+            ),
+            throwsArgumentError,
+          );
+        });
+
+        test('sets the rollout schedule given', () async {
+          when(
+            () => codePushClient.setPatchRollout(
+              appId: any(named: 'appId'),
+              releaseId: any(named: 'releaseId'),
+              patchId: any(named: 'patchId'),
+              request: any(named: 'request'),
+            ),
+          ).thenAnswer((_) async {});
+
+          await runWithOverrides(
+            () => codePushClientWrapper.setPatchRollout(
+              appId: appId,
+              releaseId: releaseId,
+              patchId: patchId,
+              patchNumber: patchNumber,
+              rolloutSchedule: const RolloutSchedule(
+                steps: [
+                  RolloutStep(percentage: 10, durationMinutes: 720),
+                  RolloutStep(percentage: 100),
+                ],
+              ),
+            ),
+          );
+
+          verify(
+            () => logger.progress(
+              'Rolling out patch $patchNumber on a schedule from 10%',
+            ),
+          ).called(1);
+          verify(() => progress.complete()).called(1);
+          verify(
+            () => codePushClient.setPatchRollout(
+              appId: appId,
+              releaseId: releaseId,
+              patchId: patchId,
+              request: const SetPatchRolloutScheduleRequest(
+                rolloutSteps: [
+                  RolloutStep(percentage: 10, durationMinutes: 720),
+                  RolloutStep(percentage: 100),
+                ],
+                rolloutPauseWeekends: false,
+              ),
+            ),
+          ).called(1);
         });
       });
 
@@ -4076,6 +4793,43 @@ You can manage this release in the ${link(uri: uri, message: 'Shorebird Console'
           );
           verify(() => progress.fail(error)).called(1);
         });
+
+        test(
+          'leaves patch_platforms_differ for the command to report',
+          () async {
+            const error = CodePushConflictException(
+              message: 'Upgrade the Shorebird CLI or use the console.',
+              response: ErrorResponse(
+                code: patchPlatformsDifferCode,
+                message: 'Upgrade the Shorebird CLI or use the console.',
+              ),
+            );
+            when(
+              () => codePushClient.rollbackPatch(
+                appId: any(named: 'appId'),
+                releaseId: any(named: 'releaseId'),
+                patchId: any(named: 'patchId'),
+              ),
+            ).thenThrow(error);
+
+            await expectLater(
+              () async => runWithOverrides(
+                () => codePushClientWrapper.rollbackPatch(
+                  appId: appId,
+                  releaseId: releaseId,
+                  patchId: patchId,
+                  patchNumber: patchNumber,
+                ),
+              ),
+              throwsA(
+                isA<ApiErrorExit>().having((e) => e.error, 'error', error),
+              ),
+            );
+            verify(() => progress.fail()).called(1);
+            verifyNever(() => progress.fail(any()));
+            verifyNever(() => logger.info(any(that: contains('Error code'))));
+          },
+        );
 
         test('completes progress when patch is rolled back', () async {
           when(
@@ -4249,6 +5003,61 @@ You can manage this release in the ${link(uri: uri, message: 'Shorebird Console'
         );
       });
 
+      group('addPatchArtifacts', () {
+        test('uploads the artifacts to the patch without promoting', () async {
+          when(
+            () => codePushClient.createPatchArtifact(
+              appId: any(named: 'appId'),
+              patchId: any(named: 'patchId'),
+              artifactPath: any(named: 'artifactPath'),
+              arch: any(named: 'arch'),
+              platform: any(named: 'platform'),
+              hash: any(named: 'hash'),
+            ),
+          ).thenAnswer((_) async {});
+
+          final result = await runWithOverrides(
+            () => codePushClientWrapper.addPatchArtifacts(
+              appId: appId,
+              patch: patch,
+              platform: releasePlatform,
+              patchArtifactBundles: patchArtifactBundles,
+            ),
+          );
+
+          expect(result, equals(patch));
+          verify(
+            () => codePushClient.createPatchArtifact(
+              appId: appId,
+              artifactPath: patchArtifactBundle.path,
+              patchId: patchId,
+              arch: arch.arch,
+              platform: releasePlatform,
+              hash: patchArtifactBundle.hash,
+            ),
+          ).called(1);
+          verifyNever(
+            () => codePushClient.createPatch(
+              appId: any(named: 'appId'),
+              releaseId: any(named: 'releaseId'),
+              metadata: any(named: 'metadata'),
+            ),
+          );
+          verifyNever(
+            () => codePushClient.promotePatch(
+              appId: any(named: 'appId'),
+              patchId: any(named: 'patchId'),
+              channelId: any(named: 'channelId'),
+            ),
+          );
+          verify(
+            () => logger.success(
+              '\n✅ Added ${arch.name} to Patch ${patch.number}!',
+            ),
+          ).called(1);
+        });
+      });
+
       group('createPatchArtifacts', () {
         test('exits with code 70 when creating patch artifact fails', () async {
           const error = 'something went wrong';
@@ -4320,6 +5129,10 @@ You can manage this release in the ${link(uri: uri, message: 'Shorebird Console'
               appId: any(named: 'appId'),
               releaseId: any(named: 'releaseId'),
               metadata: any(named: 'metadata'),
+              platform: any(named: 'platform'),
+              linkKey: any(named: 'linkKey'),
+              gitSha: any(named: 'gitSha'),
+              gitDirty: any(named: 'gitDirty'),
             ),
           ).thenAnswer((_) async => patch);
           when(
@@ -4340,6 +5153,8 @@ You can manage this release in the ${link(uri: uri, message: 'Shorebird Console'
               appId: any(named: 'appId'),
               patchId: any(named: 'patchId'),
               channelId: any(named: 'channelId'),
+              rolloutPercentage: any(named: 'rolloutPercentage'),
+              platforms: any(named: 'platforms'),
             ),
           ).thenAnswer((_) async => patch);
         });
@@ -4361,6 +5176,7 @@ You can manage this release in the ${link(uri: uri, message: 'Shorebird Console'
               appId: appId,
               releaseId: releaseId,
               metadata: {'foo': 'bar'},
+              platform: releasePlatform,
             ),
           ).called(1);
           verify(
@@ -4385,6 +5201,7 @@ You can manage this release in the ${link(uri: uri, message: 'Shorebird Console'
               appId: appId,
               patchId: patchId,
               channelId: channel.id,
+              platforms: [releasePlatform],
             ),
           ).called(1);
         });
@@ -4417,6 +5234,7 @@ You can manage this release in the ${link(uri: uri, message: 'Shorebird Console'
               appId: appId,
               releaseId: releaseId,
               metadata: {'foo': 'bar'},
+              platform: releasePlatform,
             ),
           ).called(1);
           verify(
@@ -4441,11 +5259,64 @@ You can manage this release in the ${link(uri: uri, message: 'Shorebird Console'
               appId: appId,
               patchId: patchId,
               channelId: channel.id,
+              platforms: [releasePlatform],
             ),
           ).called(1);
         });
 
-        test('prints patch number on success', () async {
+        test('promotes at the rollout percentage given', () async {
+          await runWithOverrides(
+            () => codePushClientWrapper.publishPatch(
+              appId: appId,
+              releaseId: releaseId,
+              platform: releasePlatform,
+              track: track,
+              patchArtifactBundles: patchArtifactBundles,
+              metadata: {'foo': 'bar'},
+              rolloutPercentage: 10,
+            ),
+          );
+
+          verify(
+            () => codePushClient.promotePatch(
+              appId: appId,
+              patchId: patchId,
+              channelId: channel.id,
+              rolloutPercentage: 10,
+              platforms: [releasePlatform],
+            ),
+          ).called(1);
+        });
+
+        test('sends the link fields', () async {
+          await runWithOverrides(
+            () => codePushClientWrapper.publishPatch(
+              appId: appId,
+              releaseId: releaseId,
+              platform: releasePlatform,
+              track: track,
+              patchArtifactBundles: patchArtifactBundles,
+              metadata: {'foo': 'bar'},
+              linkKey: 'key',
+              gitSha: 'abc',
+              gitDirty: true,
+            ),
+          );
+
+          verify(
+            () => codePushClient.createPatch(
+              appId: appId,
+              releaseId: releaseId,
+              metadata: {'foo': 'bar'},
+              platform: releasePlatform,
+              linkKey: 'key',
+              gitSha: 'abc',
+              gitDirty: true,
+            ),
+          ).called(1);
+        });
+
+        test('does not print a success message', () async {
           await runWithOverrides(
             () => codePushClientWrapper.publishPatch(
               appId: appId,
@@ -4457,10 +5328,316 @@ You can manage this release in the ${link(uri: uri, message: 'Shorebird Console'
             ),
           );
 
-          verify(
-            () => logger.success(any(that: contains('Published Patch 2!'))),
-          ).called(1);
+          verifyNever(() => logger.success(any()));
         });
+
+        test(
+          'uploads and commits assets before promotePatch with signing',
+          () async {
+            final assetBytes = Uint8List.fromList(utf8.encode('hello-asset'));
+            final assetPlan = const AssetPatchPlanner().plan(
+              releaseAssets: const {},
+              patchAssets: {'assets/logo.txt': assetBytes},
+            );
+            final blob = assetPlan.blobs.single;
+            final upload = PatchAssetBlobUpload(
+              hash: blob.sha256,
+              url: 'https://storage.googleapis.com/upload/session-1',
+              uploadMethod: ArtifactUploadMethod.resumable,
+            );
+            const unknownUpload = PatchAssetBlobUpload(
+              hash: 'unknown-hash',
+              url: 'https://storage.googleapis.com/upload/session-unknown',
+              uploadMethod: ArtifactUploadMethod.resumable,
+            );
+            when(
+              () => codePushClient.createPatchAssetUploads(
+                appId: any(named: 'appId'),
+                patchId: any(named: 'patchId'),
+                blobs: any(named: 'blobs'),
+              ),
+            ).thenAnswer(
+              (_) async => CreatePatchAssetUploadsResponse(
+                uploads: [upload, unknownUpload],
+              ),
+            );
+            when(
+              () => codePushClient.uploadPatchAssetBlob(
+                upload: any(named: 'upload'),
+                path: any(named: 'path'),
+              ),
+            ).thenAnswer((_) async {});
+            when(
+              () => codePushClient.commitPatchAssets(
+                appId: any(named: 'appId'),
+                patchId: any(named: 'patchId'),
+                assets: any(named: 'assets'),
+                hashSignature: any(named: 'hashSignature'),
+              ),
+            ).thenAnswer(
+              (_) async => CommitPatchAssetManifestResponse(
+                hash: 'manifest-hash',
+                assetBytes: blob.size,
+              ),
+            );
+
+            final expectedCanonicalHash = crypto.sha256
+                .convert(
+                  utf8.encode(
+                    jsonEncode({
+                      'version': 1,
+                      'assets': {
+                        'assets/logo.txt': {
+                          'hash': blob.sha256,
+                          'size': blob.size,
+                          'encoding': 'whole',
+                        },
+                      },
+                    }),
+                  ),
+                )
+                .toString();
+
+            String? signedHash;
+            await runWithOverrides(
+              () => codePushClientWrapper.publishPatch(
+                appId: appId,
+                releaseId: releaseId,
+                platform: releasePlatform,
+                track: track,
+                patchArtifactBundles: patchArtifactBundles,
+                metadata: {'foo': 'bar'},
+                assetPlan: assetPlan,
+                signAssetManifestHash: (hash) async {
+                  signedHash = hash;
+                  return 'sig-$hash';
+                },
+              ),
+            );
+
+            expect(signedHash, equals(expectedCanonicalHash));
+            verifyInOrder([
+              () => codePushClient.createPatch(
+                appId: appId,
+                releaseId: releaseId,
+                metadata: {'foo': 'bar'},
+                platform: releasePlatform,
+              ),
+              () => codePushClient.createPatchArtifact(
+                appId: appId,
+                artifactPath: patchArtifactBundle.path,
+                patchId: patchId,
+                arch: arch.arch,
+                platform: releasePlatform,
+                hash: patchArtifactBundle.hash,
+              ),
+              () => codePushClient.createPatchAssetUploads(
+                appId: appId,
+                patchId: patchId,
+                blobs: [
+                  PatchAssetBlobUploadRequest(
+                    hash: blob.sha256,
+                    size: blob.size,
+                  ),
+                ],
+              ),
+              () => codePushClient.uploadPatchAssetBlob(
+                upload: upload,
+                path: any(named: 'path'),
+              ),
+              () => codePushClient.commitPatchAssets(
+                appId: appId,
+                patchId: patchId,
+                assets: {
+                  'assets/logo.txt': PatchAssetManifestEntry(
+                    hash: blob.sha256,
+                    size: blob.size,
+                    encoding: 'whole',
+                  ),
+                },
+                hashSignature: 'sig-$expectedCanonicalHash',
+              ),
+              () => codePushClient.getChannels(appId: appId),
+              () => codePushClient.promotePatch(
+                appId: appId,
+                patchId: patchId,
+                channelId: channel.id,
+                platforms: [releasePlatform],
+              ),
+            ]);
+          },
+        );
+
+        test(
+          'shows the asset limit and directs users to the server administrator '
+          'on 413 and does not promote',
+          () async {
+            final assetPlan = const AssetPatchPlanner().plan(
+              releaseAssets: const {},
+              patchAssets: {'assets/big.bin': Uint8List(64)},
+              maxBytes: 32,
+            );
+            when(
+              () => codePushClient.createPatchAssetUploads(
+                appId: any(named: 'appId'),
+                patchId: any(named: 'patchId'),
+                blobs: any(named: 'blobs'),
+              ),
+            ).thenThrow(
+              const CodePushException(
+                message: 'Asset limit exceeded',
+                statusCode: HttpStatus.requestEntityTooLarge,
+                response: ErrorResponse(
+                  code: patchAssetLimitExceededCode,
+                  message: 'Asset limit exceeded',
+                ),
+              ),
+            );
+
+            await expectLater(
+              () => runWithOverrides(
+                () => codePushClientWrapper.publishPatch(
+                  appId: appId,
+                  releaseId: releaseId,
+                  platform: releasePlatform,
+                  track: track,
+                  patchArtifactBundles: patchArtifactBundles,
+                  metadata: {'foo': 'bar'},
+                  assetPlan: assetPlan,
+                ),
+              ),
+              exitsWithCode(ExitCode.software),
+            );
+
+            verify(
+              () => progress.fail(
+                any(
+                  that: allOf(
+                    contains('64 bytes'),
+                    contains('32 bytes'),
+                  ),
+                ),
+              ),
+            ).called(1);
+            verify(
+              () => logger.info(
+                any(
+                  that: allOf(
+                    contains('your server administrator'),
+                    isNot(contains('--no-assets')),
+                  ),
+                ),
+              ),
+            ).called(1);
+            verify(
+              () => logger.info('Error code: $patchAssetLimitExceededCode'),
+            ).called(1);
+            verifyNever(
+              () => codePushClient.promotePatch(
+                appId: any(named: 'appId'),
+                patchId: any(named: 'patchId'),
+                channelId: any(named: 'channelId'),
+                platforms: any(named: 'platforms'),
+              ),
+            );
+          },
+        );
+
+        test(
+          'does not treat bare HTTP 413 without patch_asset_limit_exceeded '
+          'as an asset limit error',
+          () async {
+            final assetPlan = const AssetPatchPlanner().plan(
+              releaseAssets: const {},
+              patchAssets: {'assets/a.bin': Uint8List(4)},
+            );
+            when(
+              () => codePushClient.createPatchAssetUploads(
+                appId: any(named: 'appId'),
+                patchId: any(named: 'patchId'),
+                blobs: any(named: 'blobs'),
+              ),
+            ).thenThrow(
+              const CodePushException(
+                message: '413 Request Entity Too Large',
+                statusCode: HttpStatus.requestEntityTooLarge,
+              ),
+            );
+
+            await expectLater(
+              () => runWithOverrides(
+                () => codePushClientWrapper.publishPatch(
+                  appId: appId,
+                  releaseId: releaseId,
+                  platform: releasePlatform,
+                  track: track,
+                  patchArtifactBundles: patchArtifactBundles,
+                  metadata: {'foo': 'bar'},
+                  assetPlan: assetPlan,
+                ),
+              ),
+              exitsWithCode(ExitCode.software),
+            );
+
+            verify(
+              () => progress.fail('413 Request Entity Too Large'),
+            ).called(1);
+            verifyNever(() => logger.info(assetLimitExceededHint));
+          },
+        );
+
+        test(
+          'handles non-413 CodePushException and generic errors during asset '
+          'upload',
+          () async {
+            final assetPlan = const AssetPatchPlanner().plan(
+              releaseAssets: const {},
+              patchAssets: {'assets/a.bin': Uint8List(4)},
+            );
+            when(
+              () => codePushClient.createPatchAssetUploads(
+                appId: any(named: 'appId'),
+                patchId: any(named: 'patchId'),
+                blobs: any(named: 'blobs'),
+              ),
+            ).thenThrow(
+              const CodePushException(
+                message: 'Server error',
+                statusCode: HttpStatus.internalServerError,
+              ),
+            );
+
+            await expectLater(
+              () => runWithOverrides(
+                () => codePushClientWrapper.uploadAndCommitPatchAssets(
+                  appId: appId,
+                  patchId: patchId,
+                  assetPlan: assetPlan,
+                ),
+              ),
+              exitsWithCode(ExitCode.software),
+            );
+
+            when(
+              () => codePushClient.createPatchAssetUploads(
+                appId: any(named: 'appId'),
+                patchId: any(named: 'patchId'),
+                blobs: any(named: 'blobs'),
+              ),
+            ).thenThrow(Exception('network down'));
+
+            await expectLater(
+              () => runWithOverrides(
+                () => codePushClientWrapper.uploadAndCommitPatchAssets(
+                  appId: appId,
+                  patchId: patchId,
+                  assetPlan: assetPlan,
+                ),
+              ),
+              exitsWithCode(ExitCode.software),
+            );
+          },
+        );
       });
     });
 
@@ -4507,3 +5684,5 @@ You can manage this release in the ${link(uri: uri, message: 'Shorebird Console'
     });
   });
 }
+
+class _MockServerNotices extends Mock implements ServerNotices {}

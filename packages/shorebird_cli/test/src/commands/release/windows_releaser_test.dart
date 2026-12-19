@@ -1,3 +1,4 @@
+import 'dart:ffi' show Abi;
 import 'dart:io';
 
 import 'package:args/args.dart';
@@ -18,6 +19,7 @@ import 'package:shorebird_cli/src/doctor.dart';
 import 'package:shorebird_cli/src/executables/executables.dart';
 import 'package:shorebird_cli/src/logging/logging.dart';
 import 'package:shorebird_cli/src/platform/platform.dart';
+import 'package:shorebird_cli/src/release_artifact_source.dart';
 import 'package:shorebird_cli/src/release_type.dart';
 import 'package:shorebird_cli/src/shorebird_env.dart';
 import 'package:shorebird_cli/src/shorebird_flutter.dart';
@@ -34,6 +36,7 @@ import '../../mocks.dart';
 void main() {
   useTempWorkingDirectory();
   group(WindowsReleaser, () {
+    late LocalAbi abi;
     late ArgResults argResults;
     late ArtifactBuilder artifactBuilder;
     late ArtifactManager artifactManager;
@@ -57,7 +60,7 @@ void main() {
       return runScoped(
         body,
         values: {
-          abiRef.overrideWith(() => const TestDesktopAbi()),
+          abiRef.overrideWith(() => abi),
           artifactBuilderRef.overrideWith(() => artifactBuilder),
           artifactManagerRef.overrideWith(() => artifactManager),
           codePushClientWrapperRef.overrideWith(() => codePushClientWrapper),
@@ -81,6 +84,8 @@ void main() {
     });
 
     setUp(() {
+      abi = MockAbi();
+      when(() => abi.current).thenReturn(Abi.windowsX64);
       argResults = MockArgResults();
       // Managed signing, the default, is covered in releaser_test.dart.
       when(() => argResults['patch-signing']).thenReturn(false);
@@ -101,6 +106,9 @@ void main() {
       logger = MockShorebirdLogger();
       shorebirdProcess = MockShorebirdProcess();
       shorebirdEnv = MockShorebirdEnv();
+      when(
+        () => shorebirdEnv.flutterDirectory,
+      ).thenReturn(Directory.systemTemp.createTempSync());
       shorebirdFlutter = MockShorebirdFlutter();
       shorebirdValidator = MockShorebirdValidator();
       windows = MockWindows();
@@ -145,7 +153,78 @@ void main() {
 
     group('minimumFlutterVersion', () {
       test('is 3.32.6', () {
-        expect(releaser.minimumFlutterVersion, Version(3, 32, 6));
+        expect(
+          runWithOverrides(() => releaser.minimumFlutterVersion),
+          Version(3, 32, 6),
+        );
+      });
+
+      test('is 3.47.9 on an arm64 machine', () {
+        when(() => abi.current).thenReturn(Abi.windowsArm64);
+        expect(
+          runWithOverrides(() => releaser.minimumFlutterVersion),
+          Version(3, 47, 9),
+        );
+      });
+    });
+
+    group('manifestNameSuffix', () {
+      test('is x64 on an x64 machine', () {
+        expect(runWithOverrides(() => releaser.manifestNameSuffix), 'x64');
+      });
+
+      test('is arm64 on an arm64 machine', () {
+        when(() => abi.current).thenReturn(Abi.windowsArm64);
+        expect(runWithOverrides(() => releaser.manifestNameSuffix), 'arm64');
+      });
+    });
+
+    group('addsToActiveRelease', () {
+      final release = Release(
+        id: 3,
+        appId: 'app-id',
+        version: '1.0.0+1',
+        flutterRevision: 'rev',
+        flutterVersion: '3.47.9',
+        platforms: const {},
+        createdAt: DateTime(2026),
+        updatedAt: DateTime(2026),
+      );
+
+      setUp(() {
+        when(() => abi.current).thenReturn(Abi.windowsArm64);
+      });
+
+      test('is true when the release has no build for this arch', () async {
+        when(
+          () => codePushClientWrapper.maybeGetReleaseArtifact(
+            appId: 'app-id',
+            releaseId: 3,
+            arch: 'win_archive_aarch64',
+            platform: ReleasePlatform.windows,
+          ),
+        ).thenAnswer((_) async => null);
+
+        expect(
+          await runWithOverrides(() => releaser.addsToActiveRelease(release)),
+          isTrue,
+        );
+      });
+
+      test('is false when the release has this arch already', () async {
+        when(
+          () => codePushClientWrapper.maybeGetReleaseArtifact(
+            appId: 'app-id',
+            releaseId: 3,
+            arch: 'win_archive_aarch64',
+            platform: ReleasePlatform.windows,
+          ),
+        ).thenAnswer((_) async => MockReleaseArtifact());
+
+        expect(
+          await runWithOverrides(() => releaser.addsToActiveRelease(release)),
+          isFalse,
+        );
       });
     });
 
@@ -161,6 +240,14 @@ void main() {
         expect(
           runWithOverrides(() => releaser.supplementArtifactArch),
           equals('windows_supplement'),
+        );
+      });
+
+      test('uploads under the arm64 name on an arm64 machine', () {
+        when(() => abi.current).thenReturn(Abi.windowsArm64);
+        expect(
+          runWithOverrides(() => releaser.supplementArtifactArch),
+          equals('windows_supplement_aarch64'),
         );
       });
     });
@@ -179,20 +266,18 @@ void main() {
           when(() => argResults.wasParsed('release-version')).thenReturn(true);
         });
 
-        test('logs error and exits with usage err', () async {
+        test('exits with an error saying the flag is unsupported', () async {
           await expectLater(
             () => runWithOverrides(releaser.assertArgsAreValid),
-            exitsWithCode(ExitCode.usage),
-          );
-
-          verify(
-            () => logger.err(
-              '''
-The "--release-version" flag is only supported for aar and ios-framework releases.
-
-To change the version of this release, change your app's version in your pubspec.yaml.''',
+            exitsWithError(
+              message:
+                  '--release-version is only supported for aar and '
+                  'ios-framework releases.',
+              hint:
+                  'Remove --release-version. This release takes its version '
+                  'from your pubspec.yaml.',
             ),
-          ).called(1);
+          );
         });
       });
 
@@ -299,7 +384,6 @@ To change the version of this release, change your app's version in your pubspec
               target: any(named: 'target'),
               args: any(named: 'args'),
               base64PublicKey: any(named: 'base64PublicKey'),
-              ddMaxBytes: any(named: 'ddMaxBytes'),
             ),
           ).thenAnswer((_) async => projectRoot);
           when(
@@ -343,7 +427,6 @@ To change the version of this release, change your app's version in your pubspec
               target: any(named: 'target'),
               args: any(named: 'args'),
               base64PublicKey: any(named: 'base64PublicKey'),
-              ddMaxBytes: any(named: 'ddMaxBytes'),
             ),
           ).thenAnswer((_) async {
             final mapPath = p.join(
@@ -367,7 +450,6 @@ To change the version of this release, change your app's version in your pubspec
               target: any(named: 'target'),
               args: captureAny(named: 'args'),
               base64PublicKey: any(named: 'base64PublicKey'),
-              ddMaxBytes: any(named: 'ddMaxBytes'),
             ),
           ).captured;
 
@@ -461,16 +543,7 @@ To change the version of this release, change your app's version in your pubspec
       });
     });
 
-    group('uploadReleaseArtifacts', () {
-      const appId = 'my-app';
-      const releaseId = 123;
-      late Release release;
-
-      setUp(() {
-        release = MockRelease();
-        when(() => release.id).thenReturn(releaseId);
-      });
-
+    group('releaseArtifactSources', () {
       group('when release directory does not exist', () {
         setUp(() {
           releaseDirectory.deleteSync();
@@ -479,44 +552,61 @@ To change the version of this release, change your app's version in your pubspec
         test('fails progress, exits', () async {
           await expectLater(
             () => runWithOverrides(
-              () => releaser.uploadReleaseArtifacts(
-                release: release,
-                appId: appId,
-              ),
+              () => releaser.releaseArtifactSources(),
             ),
-            exitsWithCode(ExitCode.software),
+            exitsWithError(
+              message: startsWith('No release directory found at'),
+              hint: 'Re-run with --verbose to see the build output.',
+              exitCode: ExitCode.software,
+            ),
           );
-          verify(
-            () => logger.err(
-              any(that: startsWith('No release directory found at')),
-            ),
-          ).called(1);
         });
       });
 
       group('when release directory exists', () {
-        setUp(() {
-          when(
-            () => codePushClientWrapper.createWindowsReleaseArtifacts(
-              appId: any(named: 'appId'),
-              releaseId: any(named: 'releaseId'),
-              releaseDirectory: any(named: 'releaseDirectory'),
-            ),
-          ).thenAnswer((_) async {});
+        void writeApp({bool arm64 = false}) {
+          File(p.join(releaseDirectory.path, 'data', 'app.so'))
+            ..createSync(recursive: true)
+            ..writeAsBytesSync(desktopElfHeader(arm64: arm64));
+        }
+
+        setUp(() => writeApp());
+
+        test('rejects a non-native app snapshot', () async {
+          writeApp(arm64: true);
+          await expectLater(
+            runWithOverrides(releaser.releaseArtifactSources),
+            throwsFormatException,
+          );
         });
 
-        test('zips and uploads release directory', () async {
-          await runWithOverrides(
-            () =>
-                releaser.uploadReleaseArtifacts(release: release, appId: appId),
+        test('returns the release directory, to be zipped', () async {
+          final result = await runWithOverrides(
+            () => releaser.releaseArtifactSources(),
           );
-          verify(
-            () => codePushClientWrapper.createWindowsReleaseArtifacts(
-              appId: appId,
-              releaseId: releaseId,
-              releaseDirectory: any(named: 'releaseDirectory'),
-            ),
-          ).called(1);
+
+          expect(
+            result,
+            equals([
+              ReleaseArtifactSource(
+                path: releaseDirectory.absolute.path,
+                packaging: ReleaseArtifactPackaging.zip,
+                name: 'Windows release (exe)',
+                arch: 'win_archive',
+                platform: ReleasePlatform.windows,
+                canSideload: true,
+              ),
+            ]),
+          );
+        });
+
+        test('uses the arm64 name on an arm64 machine', () async {
+          when(() => abi.current).thenReturn(Abi.windowsArm64);
+          writeApp(arm64: true);
+          final result = await runWithOverrides(
+            () => releaser.releaseArtifactSources(),
+          );
+          expect(result.single.arch, equals('win_archive_aarch64'));
         });
       });
     });

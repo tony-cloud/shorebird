@@ -1,6 +1,7 @@
 // cspell:words endtemplate pubspec sideloadable bryanoltman archs sideload
 // cspell:words xcarchive codesigned xcframework
 
+import 'dart:convert';
 import 'dart:io';
 
 import 'package:collection/collection.dart';
@@ -14,21 +15,49 @@ import 'package:scoped_deps/scoped_deps.dart';
 import 'package:shorebird_cli/src/api_error_exit.dart';
 import 'package:shorebird_cli/src/archive/directory_archive.dart';
 import 'package:shorebird_cli/src/artifact_manager.dart';
+import 'package:shorebird_cli/src/asset_patching/asset_patch_planner.dart';
 import 'package:shorebird_cli/src/auth/auth.dart';
+import 'package:shorebird_cli/src/command_error.dart';
 import 'package:shorebird_cli/src/deployment_track.dart';
 import 'package:shorebird_cli/src/executables/executables.dart';
 import 'package:shorebird_cli/src/extensions/directory.dart';
+import 'package:shorebird_cli/src/formatters/formatters.dart';
 import 'package:shorebird_cli/src/http_client/publication_http_client.dart';
 import 'package:shorebird_cli/src/logging/logging.dart';
-import 'package:shorebird_cli/src/platform/desktop_architecture.dart';
 import 'package:shorebird_cli/src/platform/platform.dart';
+import 'package:shorebird_cli/src/release_artifact_source.dart';
+import 'package:shorebird_cli/src/rollout_percentage.dart';
+import 'package:shorebird_cli/src/rollout_schedule.dart';
+import 'package:shorebird_cli/src/server_notices.dart';
 import 'package:shorebird_cli/src/shorebird_documentation.dart';
 import 'package:shorebird_cli/src/shorebird_env.dart';
 import 'package:shorebird_cli/src/shorebird_flutter.dart';
 import 'package:shorebird_cli/src/shorebird_web_console.dart';
+import 'package:shorebird_cli/src/symbols/symbol_extractor.dart';
 import 'package:shorebird_cli/src/third_party/flutter_tools/lib/flutter_tools.dart';
 import 'package:shorebird_cli/src/version.dart';
 import 'package:shorebird_code_push_client/shorebird_code_push_client.dart';
+
+/// The server's error code when a request without `platforms` would act on
+/// platforms under one patch number that are in different states.
+const patchPlatformsDifferCode = 'patch_platforms_differ';
+
+/// The server's error code when a patch's changed asset bytes exceed the limit.
+const patchAssetLimitExceededCode = 'patch_asset_limit_exceeded';
+
+/// Hint shown when changed Flutter assets exceed the per-patch byte cap.
+const assetLimitExceededHint =
+    'Reduce the size of the changed assets, publish a new release, or ask '
+    'your server administrator to raise the limit.';
+
+/// Formats the error message when changed assets exceed the per-patch byte cap.
+String formatAssetLimitExceededMessage({
+  required int totalBytes,
+  required int maxBytes,
+}) =>
+    'Changed Flutter assets are $totalBytes bytes '
+    '(${formatBytes(totalBytes)}), which exceeds the $maxBytes bytes '
+    '(${formatBytes(maxBytes)}) per-patch limit.';
 
 /// {@template patch_artifact_bundle}
 /// Metadata about a patch artifact that we are about to upload.
@@ -99,16 +128,27 @@ class PatchArtifactBundle extends Equatable {
 }
 
 /// A reference to a [CodePushClientWrapper] instance.
-ScopedRef<CodePushClientWrapper> codePushClientWrapperRef = create(() {
+ScopedRef<CodePushClientWrapper> codePushClientWrapperRef = create(
+  buildCodePushClientWrapper,
+);
+
+/// Builds the [CodePushClientWrapper] for the current environment, its client
+/// handing the server's notices to [serverNotices].
+///
+/// [codePushClientWrapperRef] holds the one instance; tests that need a fresh
+/// one call this.
+@visibleForTesting
+CodePushClientWrapper buildCodePushClientWrapper() {
   return CodePushClientWrapper(
     codePushClient: CodePushClient(
       httpClient: auth.client,
       storageHttpClientFactory: publicationHttpClient,
       hostedUri: shorebirdEnv.hostedUri,
       customHeaders: {'x-cli-version': packageVersion},
+      onNotice: serverNotices.add,
     ),
   );
-});
+}
 
 /// The [CodePushClientWrapper] instance available in the current zone.
 CodePushClientWrapper get codePushClientWrapper =>
@@ -154,8 +194,14 @@ class CodePushClientWrapper {
       codePushClient.getCurrentUser,
     );
     if (user == null) {
-      logger.err('Could not find current user.');
-      throw ProcessExit(ExitCode.software.code);
+      throw CommandError(
+        message: 'No Shorebird account found for these credentials.',
+        hint:
+            'Check your account at ${ShorebirdWebConsole.baseUri}. '
+            'Run `shorebird logout` and `shorebird login`, or set '
+            'SHOREBIRD_TOKEN to one of your API keys.',
+        exitCode: ExitCode.software,
+      );
     }
     return user;
   }
@@ -164,6 +210,46 @@ class CodePushClientWrapper {
   /// `business` or `enterprise`. Null when the server does not report one.
   Future<String?> getPlanLevel() {
     return _withProgress('Fetching plan', codePushClient.getPlanLevel);
+  }
+
+  /// Fetches the plan the current user's own account is on, with its
+  /// overage settings.
+  Future<Plan> getPlan() {
+    return _withProgress('Fetching plan', codePushClient.getPlan);
+  }
+
+  /// Changes the overage settings on the billing account the current user
+  /// owns. A null argument leaves that setting unchanged.
+  Future<void> updateOverageSettings({
+    bool? patchOverageEnabled,
+    bool? appOverageEnabled,
+    int? overageSpendCapCents,
+    bool removeOverageSpendCap = false,
+  }) {
+    return _withProgress(
+      'Updating billing settings',
+      () => codePushClient.updateOverageSettings(
+        patchOverageEnabled: patchOverageEnabled,
+        appOverageEnabled: appOverageEnabled,
+        overageSpendCapCents: overageSpendCapCents,
+        removeOverageSpendCap: removeOverageSpendCap,
+      ),
+    );
+  }
+
+  /// Creates a Stripe billing portal session for the current user and returns
+  /// its URL.
+  Future<Uri> createBillingPortalSession({
+    required Uri returnUrl,
+    bool paymentMethodUpdate = false,
+  }) {
+    return _withProgress(
+      'Creating billing portal session',
+      () => codePushClient.createBillingPortalSession(
+        returnUrl: returnUrl,
+        paymentMethodUpdate: paymentMethodUpdate,
+      ),
+    );
   }
 
   /// Sets the current user's display name to [displayName].
@@ -220,6 +306,75 @@ class CodePushClientWrapper {
     );
   }
 
+  /// Fetches the enterprises the user belongs to, with their role in each.
+  Future<List<EnterpriseMembership>> getEnterprises() {
+    return _withProgress('Fetching enterprises', codePushClient.getEnterprises);
+  }
+
+  /// Fetches enterprise [enterpriseId].
+  Future<Enterprise> getEnterprise({required int enterpriseId}) {
+    return _withProgress(
+      'Fetching enterprise',
+      () => codePushClient.getEnterprise(enterpriseId: enterpriseId),
+    );
+  }
+
+  /// Fetches every organization in enterprise [enterpriseId].
+  Future<List<EnterpriseTeam>> getEnterpriseOrganizations({
+    required int enterpriseId,
+  }) {
+    return _withProgress(
+      'Fetching organizations',
+      () => codePushClient.getEnterpriseOrganizations(
+        enterpriseId: enterpriseId,
+      ),
+    );
+  }
+
+  /// Fetches every app in enterprise [enterpriseId].
+  Future<List<EnterpriseApp>> getEnterpriseApps({required int enterpriseId}) {
+    return _withProgress(
+      'Fetching apps',
+      () => codePushClient.getEnterpriseApps(enterpriseId: enterpriseId),
+    );
+  }
+
+  /// Fetches enterprise [enterpriseId]'s directory.
+  Future<List<EnterpriseMember>> getEnterpriseMembers({
+    required int enterpriseId,
+  }) {
+    return _withProgress(
+      'Fetching members',
+      () => codePushClient.getEnterpriseMembers(enterpriseId: enterpriseId),
+    );
+  }
+
+  /// Fetches enterprise [enterpriseId]'s guests.
+  Future<List<EnterpriseGuest>> getEnterpriseGuests({
+    required int enterpriseId,
+  }) {
+    return _withProgress(
+      'Fetching guests',
+      () => codePushClient.getEnterpriseGuests(enterpriseId: enterpriseId),
+    );
+  }
+
+  /// Sets member [userId]'s role in enterprise [enterpriseId] to [role].
+  Future<void> setEnterpriseMemberRole({
+    required int enterpriseId,
+    required int userId,
+    required EnterpriseRole role,
+  }) {
+    return _withProgress(
+      'Changing role',
+      () => codePushClient.setEnterpriseMemberRole(
+        enterpriseId: enterpriseId,
+        userId: userId,
+        role: role,
+      ),
+    );
+  }
+
   /// Fetches the members of organization [organizationId].
   Future<List<OrganizationUser>> getOrganizationUsers({
     required int organizationId,
@@ -231,7 +386,7 @@ class CodePushClientWrapper {
   }
 
   /// Fetches the pending invitations to organization [organizationId], or
-  /// null if the user's role can't see them (the `auditor` role can't).
+  /// null if the user's role can't see them.
   Future<List<InvitationSummary>?> maybeGetOrganizationInvitations({
     required int organizationId,
   }) async {
@@ -336,6 +491,67 @@ class CodePushClientWrapper {
         appId: appId,
         actorId: actorId,
         operation: operation,
+      ),
+    );
+  }
+
+  /// Fetches the service accounts of every organization in enterprise
+  /// [enterpriseId].
+  Future<List<EnterpriseServiceAccount>> getEnterpriseServiceAccounts({
+    required int enterpriseId,
+  }) {
+    return _withProgress(
+      'Fetching service accounts',
+      () => codePushClient.getEnterpriseServiceAccounts(
+        enterpriseId: enterpriseId,
+      ),
+    );
+  }
+
+  /// [CodePushClient.getEnterpriseAuditLogs] for the arguments.
+  Future<GetOrganizationAuditLogsResponse> getEnterpriseAuditLogs({
+    required int enterpriseId,
+    int? perPage,
+    String? cursor,
+    AuditLogOrder? order,
+    DateTime? startDate,
+    DateTime? endDate,
+    String? appId,
+    int? actorId,
+    String? operation,
+  }) {
+    return _withProgress(
+      'Fetching audit log',
+      () => codePushClient.getEnterpriseAuditLogs(
+        enterpriseId: enterpriseId,
+        perPage: perPage,
+        cursor: cursor,
+        order: order,
+        startDate: startDate,
+        endDate: endDate,
+        appId: appId,
+        actorId: actorId,
+        operation: operation,
+      ),
+    );
+  }
+
+  /// Fetches enterprise [enterpriseId]'s plan and its installs this period.
+  Future<EnterpriseBilling> getEnterpriseBilling({required int enterpriseId}) {
+    return _withProgress(
+      'Fetching usage',
+      () => codePushClient.getEnterpriseBilling(enterpriseId: enterpriseId),
+    );
+  }
+
+  /// Fetches each organization on enterprise [enterpriseId]'s plan with its
+  /// installs this period.
+  Future<List<EnterpriseBillingOrganization>>
+  getEnterpriseBillingOrganizations({required int enterpriseId}) {
+    return _withProgress(
+      'Fetching usage by organization',
+      () => codePushClient.getEnterpriseBillingOrganizations(
+        enterpriseId: enterpriseId,
       ),
     );
   }
@@ -453,6 +669,52 @@ class CodePushClientWrapper {
     );
   }
 
+  /// Fetches the trust rules of service account [serviceAccountId].
+  Future<List<ServiceAccountTrustRule>> getServiceAccountTrustRules({
+    required int organizationId,
+    required int serviceAccountId,
+  }) {
+    return _withProgress(
+      'Fetching trust rules',
+      () => codePushClient.getServiceAccountTrustRules(
+        organizationId: organizationId,
+        serviceAccountId: serviceAccountId,
+      ),
+    );
+  }
+
+  /// Adds trust rule [rule] to service account [serviceAccountId].
+  Future<ServiceAccountTrustRule> createServiceAccountTrustRule({
+    required int organizationId,
+    required int serviceAccountId,
+    required CreateServiceAccountTrustRuleRequest rule,
+  }) {
+    return _withProgress(
+      'Adding trust rule',
+      () => codePushClient.createServiceAccountTrustRule(
+        organizationId: organizationId,
+        serviceAccountId: serviceAccountId,
+        rule: rule,
+      ),
+    );
+  }
+
+  /// Deletes trust rule [ruleId] of service account [serviceAccountId].
+  Future<void> deleteServiceAccountTrustRule({
+    required int organizationId,
+    required int serviceAccountId,
+    required int ruleId,
+  }) {
+    return _withProgress(
+      'Removing trust rule',
+      () => codePushClient.deleteServiceAccountTrustRule(
+        organizationId: organizationId,
+        serviceAccountId: serviceAccountId,
+        ruleId: ruleId,
+      ),
+    );
+  }
+
   /// Finds which of [memberships]' organizations app [appId] is in, or null
   /// if none of them lists it.
   ///
@@ -514,20 +776,29 @@ class CodePushClientWrapper {
     );
   }
 
-  /// Fetches the apps for the current user.
-  Future<List<AppMetadata>> getApps() {
-    return _withProgress('Fetching apps', codePushClient.getApps);
+  /// Fetches the apps for the current user, including archived ones when
+  /// [includeArchived] is set.
+  Future<List<AppMetadata>> getApps({bool includeArchived = false}) {
+    return _withProgress(
+      'Fetching apps',
+      () => codePushClient.getApps(includeArchived: includeArchived),
+    );
   }
 
   /// Returns [AppMetadata] for the provided [appId].
   Future<AppMetadata> getApp({required String appId}) async {
     final app = await maybeGetApp(appId: appId);
     if (app == null) {
-      logger.err('''
-Could not find app with id: "$appId".
-This app may not exist or you may not have permission to view it.''');
-
-      throw ProcessExit(ExitCode.software.code);
+      throw CommandError(
+        message:
+            'Could not find app with id: "$appId". This app may not exist or '
+            'you may not have permission to view it.',
+        hint:
+            "Check the app ID: app_id in shorebird.yaml (or the flavor's "
+            'entry under flavors:), or the one passed with --app-id. Run '
+            '`shorebird apps list` to see the apps you can access.',
+        exitCode: ExitCode.software,
+      );
     }
 
     return app;
@@ -611,6 +882,22 @@ This app may not exist or you may not have permission to view it.''');
     );
   }
 
+  /// Archives the app with the provided [appId].
+  Future<void> archiveApp({required String appId}) {
+    return _withProgress(
+      'Archiving app',
+      () => codePushClient.archiveApp(appId: appId),
+    );
+  }
+
+  /// Unarchives the app with the provided [appId].
+  Future<void> unarchiveApp({required String appId}) {
+    return _withProgress(
+      'Unarchiving app',
+      () => codePushClient.unarchiveApp(appId: appId),
+    );
+  }
+
   /// Deletes the release with the provided [releaseId], along with every
   /// platform's artifacts and every patch belonging to it.
   Future<void> deleteRelease({required String appId, required int releaseId}) {
@@ -633,6 +920,40 @@ This app may not exist or you may not have permission to view it.''');
         appId: appId,
         releaseId: releaseId,
         platform: platform,
+      ),
+    );
+  }
+
+  /// Gets whether the release with [releaseId] is production on each of its
+  /// iOS and Android platforms, and why.
+  Future<ReleaseProduction> getReleaseProduction({
+    required String appId,
+    required int releaseId,
+  }) {
+    return _withProgress(
+      'Fetching release production',
+      () => codePushClient.getReleaseProduction(
+        appId: appId,
+        releaseId: releaseId,
+      ),
+    );
+  }
+
+  /// Sets the production [setting] of the [platform] of the release with
+  /// [releaseId] and returns the platform's production answer.
+  Future<ReleasePlatformProduction> setReleasePlatformProduction({
+    required String appId,
+    required int releaseId,
+    required ReleasePlatform platform,
+    required ReleaseProductionSetting setting,
+  }) {
+    return _withProgress(
+      'Setting the ${platform.value} production setting to ${setting.value}',
+      () => codePushClient.setReleasePlatformProduction(
+        appId: appId,
+        releaseId: releaseId,
+        platform: platform,
+        setting: setting,
       ),
     );
   }
@@ -681,13 +1002,13 @@ You can manage this release in the ${link(uri: uri, message: 'Shorebird Console'
     );
 
     if (release == null) {
-      logger.err('''
-Release not found: "$releaseVersion"
-
-Patches can only be published for existing releases.
-Please create a release using "shorebird release" and try again.
-''');
-      throw ProcessExit(ExitCode.software.code);
+      throw CommandError(
+        message: 'Release not found: "$releaseVersion".',
+        hint:
+            'Run `shorebird releases list --app-id $appId` to see its '
+            'releases.',
+        exitCode: ExitCode.software,
+      );
     }
 
     return release;
@@ -729,16 +1050,21 @@ Please create a release using "shorebird release" and try again.
   }
 
   /// Creates a release for the given [appId], [version], [flutterRevision], and
-  /// [platform].
+  /// [platform]. [flutterVersion] is looked up from [flutterRevision] if not
+  /// given.
   Future<Release> createRelease({
     required String appId,
     required String version,
     required String flutterRevision,
     required ReleasePlatform platform,
     int? selectionProtocol,
+    String? flutterVersion,
   }) async {
     final createReleaseProgress = logger.progress('Creating release');
-    final flutterVersion = await shorebirdFlutter.getVersionForRevision(
+    // Looking the version up needs [flutterRevision] in the local Flutter
+    // checkout, which a machine publishing a release built elsewhere may not
+    // have; such callers pass the version they recorded instead.
+    flutterVersion ??= await shorebirdFlutter.getVersionForRevision(
       flutterRevision: flutterRevision,
     );
     try {
@@ -888,45 +1214,104 @@ Please create a release using "shorebird release" and try again.
     }
   }
 
-  /// Uploads android release artifacts for a specific app/release combination.
-  Future<void> createAndroidReleaseArtifacts({
-    required String appId,
-    required int releaseId,
+  // New releases use protocol 3 even if the YAML omits selection_protocol.
+  bool get _requiresVerifiedArtifacts =>
+      (shorebirdEnv.getShorebirdYaml()?.selectionProtocol ?? 3) >= 2;
+
+  /// Returns the artifacts of an Android app bundle release: the libapp.so of
+  /// each of [architectures] the .aab at [aabPath] packages, extracted from
+  /// it as it is uploaded, and the .aab itself.
+  ///
+  /// Verify the checksum of each libapp.so before uploading. Only legacy
+  /// releases may fall back to the stripped libraries in the build directory.
+  Future<List<ReleaseArtifactSource>> androidReleaseArtifactSources({
     required ReleasePlatform platform,
     required String projectRoot,
     required String aabPath,
     required Iterable<Arch> architectures,
     String? flavor,
-    ArtifactSigningRequest? signing,
   }) async {
-    final createArtifactProgress = logger.progress('Uploading artifacts');
+    final progress = logger.progress('Preparing artifacts');
+    final aab = File(aabPath).absolute;
 
     // When the built .aab never packaged libapp.so, surface that directly
     // instead of the generic "cannot find artifacts" or abiFilters messages,
     // which send users down the wrong trail
     // (https://github.com/tony-cloud/shorebird/issues/3813).
     final missingLibappMessage =
-        await ArtifactManager.describeMissingLibappInAab(File(aabPath));
+        await ArtifactManager.describeMissingLibappInAab(aab);
     if (missingLibappMessage != null) {
       _handleErrorAndExit(
         Exception('No architecture artifacts found to upload.'),
-        progress: createArtifactProgress,
+        progress: progress,
         message: missingLibappMessage,
       );
     }
 
-    await ArtifactManager.withAndroidArchsDirectoryFromAab(
-      projectRoot: Directory(projectRoot),
-      flavor: flavor,
-      aab: File(aabPath),
-      requireAab: shorebirdEnv.getShorebirdYaml()?.selectionProtocol == 2,
-      action: (archsDir) async {
-        if (archsDir == null) {
-          _handleErrorAndExit(
-            Exception('Cannot find patch build artifacts.'),
-            progress: createArtifactProgress,
-            message:
-                '''
+    final libappEntry = RegExp(r'^base/lib/[^/]+/libapp\.so$');
+    Set<String> entries;
+    try {
+      entries = aab.existsSync()
+          ? await ArtifactManager.zipFileEntryNames(
+              aab,
+              verify: libappEntry.hasMatch,
+            )
+          : const {};
+    } on Exception catch (error) {
+      if (_requiresVerifiedArtifacts) {
+        _handleErrorAndExit(
+          error,
+          progress: progress,
+          message: 'Could not verify the libraries in ${aab.path}: $error',
+        );
+      }
+      logger.detail(
+        'Failed to read ${aab.path} ($error); falling back to the stripped '
+        'native libs.',
+      );
+      entries = const {};
+    }
+    String aabEntry(Arch arch) => 'base/lib/${arch.androidBuildPath}/libapp.so';
+
+    final List<ReleaseArtifactSource> archArtifacts;
+    // An .aab that packages any libapp.so is the one source, as before: if it
+    // has none of the requested architectures, that is an error, not a
+    // reason to read the strip output, which may be stale (#3388).
+    if (entries.any(libappEntry.hasMatch)) {
+      archArtifacts = _androidArchArtifacts(
+        architectures: architectures,
+        progress: progress,
+        missingWhere: (arch) => '${aab.path}: ${aabEntry(arch)}',
+        source: (arch) => entries.contains(aabEntry(arch))
+            ? ReleaseArtifactSource(
+                path: aab.path,
+                packaging: ReleaseArtifactPackaging.zipEntry,
+                entry: aabEntry(arch),
+                name: arch.arch,
+                arch: arch.arch,
+                platform: platform,
+                canSideload: false,
+              )
+            : null,
+      );
+    } else {
+      if (_requiresVerifiedArtifacts) {
+        _handleErrorAndExit(
+          Exception('No verified libapp.so in ${aab.path}.'),
+          progress: progress,
+          message: 'Cannot find release build artifacts in ${aab.path}.',
+        );
+      }
+      final archsDir = ArtifactManager.androidArchsDirectory(
+        projectRoot: Directory(projectRoot),
+        flavor: flavor,
+      );
+      if (archsDir == null) {
+        _handleErrorAndExit(
+          Exception('Cannot find patch build artifacts.'),
+          progress: progress,
+          message:
+              '''
 Cannot find release build artifacts.
 
 Please run `shorebird cache clean` and try again. If the issue persists, please
@@ -936,160 +1321,130 @@ Looked in:
   - the libapp.so entries inside the built .aab
   - build/app/intermediates/stripped_native_libs/{variant}/strip{Variant}ReleaseDebugSymbols/out/lib
   - build/app/intermediates/stripped_native_libs/{variant}/out/lib''',
-          );
-        }
-
-        await _uploadAndroidArchArtifacts(
-          signing: signing,
-          appId: appId,
-          releaseId: releaseId,
-          platform: platform,
-          archsDir: archsDir.path,
-          architectures: architectures,
-          progress: createArtifactProgress,
         );
-      },
-    );
-
-    await _uploadReleaseArtifact(
-      signing: signing,
-      appId: appId,
-      releaseId: releaseId,
-      file: File(aabPath),
-      name: 'aab',
-      arch: 'aab',
-      platform: platform,
-      canSideload: true,
-      progress: createArtifactProgress,
-    );
-
-    createArtifactProgress.complete();
-  }
-
-  /// Zips and uploads a Windows release directory.
-  Future<void> createWindowsReleaseArtifacts({
-    required String appId,
-    required int releaseId,
-    required Directory releaseDirectory,
-    ArtifactSigningRequest? signing,
-  }) async {
-    final createArtifactProgress = logger.progress('Uploading artifacts');
-    DesktopArchitecture.validateBinary(
-      File(p.join(releaseDirectory.path, 'data', 'app.so')),
-      DesktopArchitecture.native('windows'),
-    );
-    final zippedRelease = await releaseDirectory.zipToTempFile();
-    try {
-      await _uploadReleaseArtifact(
-        signing: signing,
-        appId: appId,
-        releaseId: releaseId,
-        file: zippedRelease,
-        name: 'Windows release (exe)',
-        arch: DesktopArchitecture.artifact(
-          primaryWindowsReleaseArtifactArch,
-          DesktopArchitecture.native('windows'),
-        ),
-        platform: ReleasePlatform.windows,
-        canSideload: true,
-        progress: createArtifactProgress,
+      }
+      String libapp(Arch arch) =>
+          p.join(archsDir.absolute.path, arch.androidBuildPath, 'libapp.so');
+      archArtifacts = _androidArchArtifacts(
+        architectures: architectures,
+        progress: progress,
+        missingWhere: libapp,
+        source: (arch) => File(libapp(arch)).existsSync()
+            ? ReleaseArtifactSource(
+                path: libapp(arch),
+                name: arch.arch,
+                arch: arch.arch,
+                platform: platform,
+                canSideload: false,
+              )
+            : null,
       );
-    } finally {
-      zippedRelease.parent.deleteTemporarySync();
     }
-    createArtifactProgress.complete();
+
+    progress.complete();
+    return [
+      ...archArtifacts,
+      ReleaseArtifactSource(
+        path: aab.path,
+        name: 'aab',
+        arch: 'aab',
+        platform: platform,
+        canSideload: true,
+      ),
+    ];
   }
 
-  /// Uploads android archive release artifacts for a specific app/release combination.
-  Future<void> createAndroidArchiveReleaseArtifacts({
-    required String appId,
-    required int releaseId,
+  /// Returns the artifacts of an Android archive release: the libapp.so of
+  /// each of [architectures] the .aar at [aarPath] packages, extracted from
+  /// it as it is uploaded, and the .aar itself.
+  ///
+  /// Every entry of the .aar is checked now (decompressed, its checksum
+  /// compared), so a damaged .aar fails before anything is uploaded.
+  Future<List<ReleaseArtifactSource>> androidArchiveReleaseArtifactSources({
     required ReleasePlatform platform,
     required String aarPath,
-    required String extractedAarDir,
     required Iterable<Arch> architectures,
-    ArtifactSigningRequest? signing,
   }) async {
-    final createArtifactProgress = logger.progress('Uploading artifacts');
-
-    await _uploadAndroidArchArtifacts(
-      signing: signing,
-      appId: appId,
-      releaseId: releaseId,
-      platform: platform,
-      archsDir: p.join(extractedAarDir, 'jni'),
-      architectures: architectures,
-      progress: createArtifactProgress,
-    );
-
-    await _uploadReleaseArtifact(
-      signing: signing,
-      appId: appId,
-      releaseId: releaseId,
-      file: File(aarPath),
-      name: 'aar',
-      arch: 'aar',
-      platform: platform,
-      canSideload: false,
-      progress: createArtifactProgress,
-    );
-
-    createArtifactProgress.complete();
+    final progress = logger.progress('Preparing artifacts');
+    final aar = File(aarPath).absolute;
+    final Set<String> entries;
+    try {
+      entries = await ArtifactManager.zipFileEntryNames(
+        aar,
+        verify: (_) => true,
+      );
+    } on Exception catch (error) {
+      _handleErrorAndExit(
+        error,
+        progress: progress,
+        message: 'Could not read ${aar.path}: $error',
+      );
+    }
+    String aarEntry(Arch arch) => 'jni/${arch.androidBuildPath}/libapp.so';
+    final artifacts = [
+      ..._androidArchArtifacts(
+        architectures: architectures,
+        progress: progress,
+        missingWhere: (arch) => '${aar.path}: ${aarEntry(arch)}',
+        source: (arch) => entries.contains(aarEntry(arch))
+            ? ReleaseArtifactSource(
+                path: aar.path,
+                packaging: ReleaseArtifactPackaging.zipEntry,
+                entry: aarEntry(arch),
+                name: arch.arch,
+                arch: arch.arch,
+                platform: platform,
+                canSideload: false,
+              )
+            : null,
+      ),
+      ReleaseArtifactSource(
+        path: aar.path,
+        name: 'aar',
+        arch: 'aar',
+        platform: platform,
+        canSideload: false,
+      ),
+    ];
+    progress.complete();
+    return artifacts;
   }
 
-  /// Uploads the libapp.so under [archsDir] for each of [architectures].
+  /// The libapp.so artifact [source] gives for each of [architectures].
   ///
-  /// Architectures with no libapp.so are skipped, and the release fails only
-  /// if none were uploaded. Shared by the app bundle and archive releases so
-  /// both handle ABI filtering the same way.
-  Future<void> _uploadAndroidArchArtifacts({
-    required String appId,
-    required int releaseId,
-    required ReleasePlatform platform,
-    required String archsDir,
+  /// Architectures with no libapp.so ([source] returns null) are skipped,
+  /// and the release fails only if none were found. Shared by the app bundle
+  /// and archive releases so both handle ABI filtering the same way.
+  /// [missingWhere] says where an architecture's libapp.so was looked for.
+  List<ReleaseArtifactSource> _androidArchArtifacts({
     required Iterable<Arch> architectures,
+    required ReleaseArtifactSource? Function(Arch arch) source,
+    required String Function(Arch arch) missingWhere,
     required Progress progress,
-    ArtifactSigningRequest? signing,
-  }) async {
-    // Track which arch paths AGP didn't produce, so we can surface them at
-    // the end if zero archs uploaded. AGP omits an arch directory whenever
-    // the project filters it out via `ndk.abiFilters`, `splits.abi`, or
-    // `jniLibs.excludes`. Iterating only over present files lets a filtered
-    // release succeed instead of crashing on the first missing arch
+  }) {
+    // Track which archs AGP didn't produce, so we can surface them at the end
+    // if zero archs were found. AGP omits an arch whenever the project
+    // filters it out via `ndk.abiFilters`, `splits.abi`, or
+    // `jniLibs.excludes`. Skipping missing archs lets a filtered release
+    // succeed instead of crashing on the first missing arch
     // (https://github.com/tony-cloud/shorebird/issues/3388).
     final missingArchs = <Arch>[];
-    var uploadedArchCount = 0;
+    final artifacts = <ReleaseArtifactSource>[];
     for (final arch in architectures) {
-      final artifactPath = p.join(
-        archsDir,
-        arch.androidBuildPath,
-        'libapp.so',
-      );
-      final artifact = File(artifactPath);
-      if (!artifact.existsSync()) {
+      final artifact = source(arch);
+      if (artifact == null) {
         logger.detail(
-          'Skipping ${arch.arch}: no libapp.so at $artifactPath. '
+          'Skipping ${arch.arch}: no libapp.so at ${missingWhere(arch)}. '
           'This is expected if the project filters this ABI via '
           'ndk.abiFilters, splits.abi, or jniLibs.excludes.',
         );
         missingArchs.add(arch);
         continue;
       }
-      await _uploadReleaseArtifact(
-        signing: signing,
-        appId: appId,
-        releaseId: releaseId,
-        file: artifact,
-        name: arch.arch,
-        arch: arch.arch,
-        platform: platform,
-        canSideload: false,
-        progress: progress,
-      );
-      uploadedArchCount++;
+      artifacts.add(artifact);
     }
 
-    if (uploadedArchCount == 0) {
+    if (artifacts.isEmpty) {
       _handleErrorAndExit(
         Exception('No architecture artifacts found to upload.'),
         progress: progress,
@@ -1106,48 +1461,146 @@ relax those filters or pass `--target-platform=<archs>` to restrict Shorebird
 to the architectures your project actually builds.''',
       );
     }
+    return artifacts;
   }
 
-  /// Uploads [file] as the [arch] release artifact for [platform], naming it
-  /// [name] in log and error messages.
+  /// Uploads each of [sources] to the release [releaseId], showing [message]
+  /// while it does.
   ///
-  /// The server reuses the artifacts of a release that is not yet active, so a
-  /// retried release uploads over them rather than conflicting. A conflict
-  /// therefore only means the artifact was just created, and the release can
-  /// continue. Every platform handles it the same way. Any other failure fails
-  /// [progress] and exits.
+  /// Each source is packaged as it is uploaded (see
+  /// [ReleaseArtifactPackaging]), one at a time: what packaging makes (a zip
+  /// of a directory) goes in a temporary directory deleted once that
+  /// artifact is uploaded, so at most one artifact's package is on disk at
+  /// once. A [ReleaseArtifactPackaging.file] source is uploaded in place.
+  Future<void> uploadReleaseArtifacts({
+    required String appId,
+    required int releaseId,
+    required List<ReleaseArtifactSource> sources,
+    ArtifactSigningRequest? signing,
+    String message = 'Uploading artifacts',
+  }) async {
+    final progress = logger.progress(message);
+    for (final source in sources) {
+      if (source.packaging == ReleaseArtifactPackaging.file) {
+        await _uploadReleaseArtifact(
+          signing: signing,
+          appId: appId,
+          releaseId: releaseId,
+          source: source,
+          file: File(source.path),
+          progress: progress,
+        );
+        continue;
+      }
+      final stagingDirectory = Directory.systemTemp.createTempSync();
+      try {
+        final File file;
+        try {
+          file = await _packageReleaseArtifact(
+            source,
+            stagingDirectory: stagingDirectory,
+          );
+        } on Exception catch (error) {
+          _handleErrorAndExit(
+            error,
+            progress: progress,
+            message:
+                'Could not prepare the ${source.name} artifact from '
+                '${source.path}: $error',
+          );
+        }
+        await _uploadReleaseArtifact(
+          signing: signing,
+          appId: appId,
+          releaseId: releaseId,
+          source: source,
+          file: file,
+          progress: progress,
+        );
+      } finally {
+        stagingDirectory.deleteTemporarySync();
+      }
+    }
+    progress.complete();
+  }
+
+  /// Packages [source], which isn't uploaded as is, into
+  /// [stagingDirectory], and returns the file to upload.
+  Future<File> _packageReleaseArtifact(
+    ReleaseArtifactSource source, {
+    required Directory stagingDirectory,
+  }) async {
+    switch (source.packaging) {
+      case ReleaseArtifactPackaging.file:
+        return File(source.path);
+      case ReleaseArtifactPackaging.zip:
+        return Directory(
+          source.path,
+        ).zipInto(stagingDirectory, name: source.zipName);
+      case ReleaseArtifactPackaging.xcarchive:
+        final thinned = await _thinXcarchive(xcarchivePath: source.path);
+        try {
+          return await thinned.zipInto(stagingDirectory);
+        } finally {
+          thinned.parent.deleteTemporarySync();
+        }
+      case ReleaseArtifactPackaging.ditto:
+        final file = File(
+          p.join(stagingDirectory.path, '${p.basename(source.path)}.zip'),
+        );
+        await ditto.archive(source: source.path, destination: file.path);
+        return file;
+      case ReleaseArtifactPackaging.zipEntry:
+        final entry = source.entry;
+        if (entry == null) {
+          throw ArgumentError('${source.name} names no entry to extract');
+        }
+        final file = File(p.join(stagingDirectory.path, p.basename(entry)));
+        await ArtifactManager.extractZipEntry(
+          File(source.path),
+          entry: entry,
+          into: file,
+        );
+        return file;
+    }
+  }
+
+  /// Uploads [file], the package of [source], to the release [releaseId].
+  ///
+  /// A signing conflict always stops publication. Protocols 2 and 3 also
+  /// require the stored bytes to match the local package before reusing it.
   Future<void> _uploadReleaseArtifact({
     required String appId,
     required int releaseId,
+    required ReleaseArtifactSource source,
     required File file,
-    required String name,
-    required String arch,
-    required ReleasePlatform platform,
-    required bool canSideload,
     required Progress progress,
-    String? podfileLockHash,
     ArtifactSigningRequest? signing,
   }) async {
+    final name = source.name;
     logger.detail('Uploading $name artifact from ${file.path}');
     try {
       await codePushClient.createReleaseArtifact(
         appId: appId,
         releaseId: releaseId,
         artifactPath: file.path,
-        arch: arch,
-        platform: platform,
+        arch: source.arch,
+        platform: source.platform,
         hash: sha256.convert(await file.readAsBytes()).toString(),
-        canSideload: canSideload,
-        podfileLockHash: podfileLockHash,
+        canSideload: source.canSideload,
+        podfileLockHash: source.podfileLockHash,
         signing: signing,
       );
-    } on CodePushConflictException catch (_) {
-      if (shorebirdEnv.getShorebirdYaml()?.selectionProtocol == 2) {
+    } on CodePushConflictException catch (error) {
+      if (error.code == conflictingSigningErrorCode) {
+        _handleErrorAndExit(error, progress: progress, message: error.message);
+      }
+      if (_requiresVerifiedArtifacts) {
         final artifacts = await codePushClient.getReleaseArtifacts(
           appId: appId,
           releaseId: releaseId,
-          platform: platform,
-          arch: arch,
+          platform: source.platform,
+          arch: source.arch,
         );
         final expectedHash = sha256
             .convert(await file.readAsBytes())
@@ -1190,8 +1643,17 @@ $name artifact already exists, continuing...''');
     }
   }
 
-  /// Removes all .dylib files from the given .xcarchive to reduce the size of
-  /// the uploaded artifact.
+  /// The server's error code for an artifact whose signing differs from what
+  /// the release, already active on its platform, was signed with (such as
+  /// a second Windows architecture built with another key). Unlike other
+  /// conflicts nothing was stored, so the upload fails.
+  @visibleForTesting
+  static const conflictingSigningErrorCode =
+      CodePushClient.conflictingSigningErrorCode;
+
+  /// Copies the .xcarchive at [xcarchivePath] into a temporary directory with
+  /// all its .dylib files removed, to reduce the size of the uploaded
+  /// artifact. The caller deletes the returned directory's parent.
   Future<Directory> _thinXcarchive({required String xcarchivePath}) async {
     final xcarchiveDirectoryName = p.basename(xcarchivePath);
     final tempDir = Directory.systemTemp.createTempSync();
@@ -1207,229 +1669,105 @@ $name artifact already exists, continuing...''');
     return thinnedArchiveDirectory;
   }
 
-  /// Zips and uploads a Linux release bundle.
-  Future<void> createLinuxReleaseArtifacts({
-    required String appId,
-    required int releaseId,
-    required Directory bundle,
-    ArtifactSigningRequest? signing,
-  }) async {
-    final createArtifactProgress = logger.progress('Uploading artifacts');
-    DesktopArchitecture.validateBinary(
-      File(p.join(bundle.path, 'lib', 'libapp.so')),
-      DesktopArchitecture.native('linux'),
-    );
-    final zippedBundle = await Directory(bundle.path).zipToTempFile();
-    try {
-      await _uploadReleaseArtifact(
-        signing: signing,
-        appId: appId,
-        releaseId: releaseId,
-        file: zippedBundle,
-        name: 'bundle',
-        arch: DesktopArchitecture.artifact(
-          primaryLinuxReleaseArtifactArch,
-          DesktopArchitecture.native('linux'),
-        ),
-        platform: ReleasePlatform.linux,
-        canSideload: true,
-        progress: createArtifactProgress,
-      );
-    } finally {
-      zippedBundle.parent.deleteTemporarySync();
-    }
-
-    createArtifactProgress.complete();
-  }
-
-  /// Registers and uploads macOS release artifacts to the Shorebird server.
-  Future<void> createMacosReleaseArtifacts({
-    required String appId,
-    required int releaseId,
-    required String appPath,
-    required String? podfileLockHash,
-    ArtifactSigningRequest? signing,
-  }) async {
-    final createArtifactProgress = logger.progress('Uploading artifacts');
-    final tempDir = await Directory.systemTemp.createTemp();
-    try {
-      final zippedApp = File(
-        p.join(tempDir.path, '${p.basename(appPath)}.zip'),
-      );
-      await ditto.archive(source: appPath, destination: zippedApp.path);
-
-      await _uploadReleaseArtifact(
-        signing: signing,
-        appId: appId,
-        releaseId: releaseId,
-        file: zippedApp,
-        name: 'app',
-        arch: 'app',
-        platform: ReleasePlatform.macos,
-        canSideload: true,
-        podfileLockHash: podfileLockHash,
-        progress: createArtifactProgress,
-      );
-    } finally {
-      tempDir.deleteTemporarySync();
-    }
-
-    createArtifactProgress.complete();
-  }
-
-  Future<File> _archiveApplePackage(String source) async {
-    final directory = Directory.systemTemp.createTempSync();
-    final zip = File(p.join(directory.path, '${p.basename(source)}.zip'));
-    try {
-      await ditto.archive(source: source, destination: zip.path);
-      return zip;
-    } catch (_) {
-      directory.deleteTemporarySync();
-      rethrow;
-    }
-  }
-
-  /// Uploads a release .xcarchive, .app, and supplementary files to the
-  /// Shorebird server.
-  Future<void> createIosReleaseArtifacts({
-    required String appId,
-    required int releaseId,
-    required String xcarchivePath,
-    required String runnerPath,
-    required bool isCodesigned,
-    required String? podfileLockHash,
-    ArtifactSigningRequest? signing,
-    bool preservePackage = false,
-  }) async {
-    final createArtifactProgress = logger.progress('Uploading artifacts');
-    final File zippedArchive;
-    if (preservePackage) {
-      zippedArchive = await _archiveApplePackage(xcarchivePath);
-    } else {
-      final thinnedArchiveDirectory = await _thinXcarchive(
-        xcarchivePath: xcarchivePath,
-      );
-      try {
-        zippedArchive = await thinnedArchiveDirectory.zipToTempFile();
-      } finally {
-        thinnedArchiveDirectory.parent.deleteTemporarySync();
-      }
-    }
-    try {
-      await _uploadReleaseArtifact(
-        signing: signing,
-        appId: appId,
-        releaseId: releaseId,
-        file: zippedArchive,
-        name: 'xcarchive',
-        arch: 'xcarchive',
-        platform: ReleasePlatform.ios,
-        canSideload: false,
-        podfileLockHash: podfileLockHash,
-        progress: createArtifactProgress,
-      );
-    } finally {
-      zippedArchive.parent.deleteTemporarySync();
-    }
-
-    final zippedRunner = await Directory(runnerPath).zipToTempFile();
-    logger.detail('[archive] zipped runner.app');
-    try {
-      await _uploadReleaseArtifact(
-        signing: signing,
-        appId: appId,
-        releaseId: releaseId,
-        file: zippedRunner,
-        name: 'runner.app',
-        arch: 'runner',
-        platform: ReleasePlatform.ios,
-        canSideload: isCodesigned,
-        podfileLockHash: podfileLockHash,
-        progress: createArtifactProgress,
-      );
-    } finally {
-      zippedRunner.parent.deleteTemporarySync();
-    }
-
-    createArtifactProgress.complete();
-  }
-
-  /// Zips and uploads a release xcframework and supplementary files to the
-  /// Shorebird server.
-  Future<void> createIosFrameworkReleaseArtifacts({
-    required String appId,
-    required int releaseId,
-    required String appFrameworkPath,
-    ArtifactSigningRequest? signing,
-    bool preservePackage = false,
-  }) async {
-    final createArtifactProgress = logger.progress('Uploading artifacts');
-    final zippedAppFrameworkFile = preservePackage
-        ? await _archiveApplePackage(appFrameworkPath)
-        : await Directory(appFrameworkPath).zipToTempFile();
-    try {
-      await _uploadReleaseArtifact(
-        signing: signing,
-        appId: appId,
-        releaseId: releaseId,
-        file: zippedAppFrameworkFile,
-        name: 'xcframework',
-        arch: 'xcframework',
-        platform: ReleasePlatform.ios,
-        canSideload: false,
-        progress: createArtifactProgress,
-      );
-    } finally {
-      zippedAppFrameworkFile.parent.deleteTemporarySync();
-    }
-
-    createArtifactProgress.complete();
-  }
-
-  /// Zips and uploads a supplement directory as a release artifact.
-  Future<void> createSupplementReleaseArtifact({
+  /// Uploads one architecture's [format] symbol file for [releaseId].
+  Future<void> createReleaseSymbols({
     required String appId,
     required int releaseId,
     required ReleasePlatform platform,
-    required String supplementDirectoryPath,
     required String arch,
-    ArtifactSigningRequest? signing,
+    required SymbolsFormat format,
+    required File symbols,
+  }) => _uploadSymbols(
+    description: 'release $releaseId',
+    arch: arch,
+    format: format,
+    symbols: symbols,
+    upload: (compressed) => codePushClient.createReleaseSymbols(
+      appId: appId,
+      releaseId: releaseId,
+      platform: platform,
+      arch: arch,
+      format: format,
+      compression: SymbolsCompression.gzip,
+      symbolsPath: compressed.path,
+    ),
+  );
+
+  /// Uploads one architecture's [format] symbol file for [patchId].
+  Future<void> createPatchSymbols({
+    required String appId,
+    required int patchId,
+    required ReleasePlatform platform,
+    required String arch,
+    required SymbolsFormat format,
+    required File symbols,
+  }) => _uploadSymbols(
+    description: 'patch $patchId',
+    arch: arch,
+    format: format,
+    symbols: symbols,
+    upload: (compressed) => codePushClient.createPatchSymbols(
+      appId: appId,
+      patchId: patchId,
+      platform: platform,
+      arch: arch,
+      format: format,
+      compression: SymbolsCompression.gzip,
+      symbolsPath: compressed.path,
+    ),
+  );
+
+  /// Gzips [symbols] and hands the compressed copy to [upload].
+  ///
+  /// A failure is logged and swallowed. Symbols only put names on a crash
+  /// report that arrives days later, and the server checks both the plan and
+  /// the app's crash reporting opt-in when opening the upload session, so
+  /// neither a refusal nor a lost connection should fail a release or a patch
+  /// whose own artifacts are already up. Symbolication reads a build with no
+  /// symbols as offsets.
+  Future<void> _uploadSymbols({
+    required String description,
+    required String arch,
+    required SymbolsFormat format,
+    required File symbols,
+    required Future<void> Function(File compressed) upload,
   }) async {
-    final createSupplementProgress = logger.progress(
-      'Uploading supplement artifacts',
+    final progress = logger.progress(
+      'Uploading $arch ${format.value} for $description',
     );
-    final zippedSupplement = await Directory(
-      supplementDirectoryPath,
-    ).zipToTempFile(name: arch);
+    final workingDirectory = Directory.systemTemp.createTempSync();
     try {
-      await _uploadReleaseArtifact(
-        signing: signing,
-        appId: appId,
-        releaseId: releaseId,
-        file: zippedSupplement,
-        name: 'supplement',
-        arch: arch,
-        platform: platform,
-        // Supplements are auxiliary snapshot metadata used during patching and
-        // can't produce a working app on their own, so sideloading isn't
-        // applicable. They contain only Dart snapshot metadata (e.g. class
-        // tables, dispatch tables) and have no dependency on native pods, so
-        // no podfile lock hash is passed either.
-        canSideload: false,
-        progress: createSupplementProgress,
+      await upload(
+        symbolExtractor.compress(
+          source: symbols,
+          destination: File(
+            p.join(workingDirectory.path, p.basename(symbols.path)),
+          ),
+        ),
       );
+      progress.complete();
+    } on Exception catch (error) {
+      // A completed progress, not a failed one: nothing the developer asked
+      // for has failed.
+      progress.complete('Skipped $arch ${format.value} for $description');
+      logger.detail('Failed to upload ${symbols.path}: $error');
     } finally {
-      zippedSupplement.parent.deleteTemporarySync();
+      workingDirectory.deleteTemporarySync();
     }
-    createSupplementProgress.complete();
   }
 
-  /// Creates a patch for the given [appId], [releaseId], and [metadata].
+  /// Creates [platform]'s patch for the given [appId], [releaseId], and
+  /// [metadata], linked by [linkKey] and recording the commit [gitSha] when
+  /// given.
   @visibleForTesting
   Future<CreatePatchResponse> createPatch({
     required String appId,
     required int releaseId,
     required Json metadata,
+    ReleasePlatform? platform,
+    String? linkKey,
+    String? gitSha,
+    bool? gitDirty,
   }) {
     return _withProgress(
       'Creating patch',
@@ -1437,6 +1775,10 @@ $name artifact already exists, continuing...''');
         appId: appId,
         releaseId: releaseId,
         metadata: metadata,
+        platform: platform,
+        linkKey: linkKey,
+        gitSha: gitSha,
+        gitDirty: gitDirty,
       ),
     );
   }
@@ -1470,18 +1812,91 @@ $name artifact already exists, continuing...''');
     createArtifactProgress.complete();
   }
 
-  /// Promotes a patch to a specific [channel].
+  /// Promotes a patch to a specific [channel], starting a rollout there at
+  /// [rolloutPercentage], on the timed schedule [rolloutSchedule], or to
+  /// every device on it when both are null.
+  ///
+  /// [platforms] limits the promotion to those platforms' patches under the
+  /// patch's number; without it the server promotes every platform's.
   Future<void> promotePatch({
     required String appId,
     required int patchId,
     required Channel channel,
+    double? rolloutPercentage,
+    RolloutSchedule? rolloutSchedule,
+    List<ReleasePlatform>? platforms,
   }) {
+    final share = switch ((rolloutPercentage, rolloutSchedule)) {
+      (final double percentage, _) =>
+        ' (${formatRolloutPercentage(percentage)})',
+      (_, final RolloutSchedule schedule) =>
+        ' (${formatRolloutPercentage(schedule.initialPercentage)}, '
+            'rising on a schedule)',
+      _ => '',
+    };
     return _withProgress(
-      'Promoting patch to ${channel.name}',
+      'Promoting patch to ${channel.name}$share',
       () => codePushClient.promotePatch(
         appId: appId,
         patchId: patchId,
         channelId: channel.id,
+        rolloutPercentage: rolloutPercentage,
+        rolloutSteps: rolloutSchedule?.steps,
+        rolloutPauseWeekends: rolloutSchedule?.pauseWeekends,
+        rolloutTimezone: rolloutSchedule?.timezone,
+        platforms: platforms,
+      ),
+    );
+  }
+
+  /// Raises the rollout of the patch identified by [patchId] under
+  /// [releaseId] to [rolloutPercentage] of the devices on its track, or puts
+  /// it on the timed schedule [rolloutSchedule]. Exactly one of the two says
+  /// what the rollout becomes.
+  ///
+  /// [patchNumber] is used purely for the human-readable progress message.
+  ///
+  /// [platforms] limits the change to those platforms' patches under the
+  /// patch's number; without it the server changes every platform's. The
+  /// server updates them together or not at all.
+  Future<void> setPatchRollout({
+    required String appId,
+    required int releaseId,
+    required int patchId,
+    required int patchNumber,
+    double? rolloutPercentage,
+    RolloutSchedule? rolloutSchedule,
+    List<ReleasePlatform>? platforms,
+  }) {
+    final (target, request) = switch ((rolloutPercentage, rolloutSchedule)) {
+      (final double percentage, null) => (
+        'to ${formatRolloutPercentage(percentage)}',
+        SetPatchRolloutPercentageRequest(
+          rolloutPercentage: percentage,
+          platforms: platforms,
+        ),
+      ),
+      (null, final RolloutSchedule schedule) => (
+        'on a schedule from '
+            '${formatRolloutPercentage(schedule.initialPercentage)}',
+        SetPatchRolloutScheduleRequest(
+          rolloutSteps: schedule.steps,
+          rolloutPauseWeekends: schedule.pauseWeekends,
+          rolloutTimezone: schedule.timezone,
+          platforms: platforms,
+        ),
+      ),
+      _ => throw ArgumentError(
+        'Pass exactly one of rolloutPercentage and rolloutSchedule.',
+      ),
+    };
+    return _withProgress(
+      'Rolling out patch $patchNumber $target',
+      () => codePushClient.setPatchRollout(
+        appId: appId,
+        releaseId: releaseId,
+        patchId: patchId,
+        request: request,
       ),
     );
   }
@@ -1492,11 +1907,15 @@ $name artifact already exists, continuing...''');
   ///
   /// [patchNumber] is used purely for the human-readable progress message;
   /// pass it through when the caller already has it on hand.
+  ///
+  /// [platforms] limits the change to those platforms' patches under the
+  /// patch's number; without it the server changes every platform's.
   Future<bool> rollbackPatch({
     required String appId,
     required int releaseId,
     required int patchId,
     int? patchNumber,
+    List<ReleasePlatform>? platforms,
   }) async {
     final label = patchNumber != null ? 'patch $patchNumber' : 'patch';
     final progress = logger.progress('Rolling back $label');
@@ -1505,6 +1924,7 @@ $name artifact already exists, continuing...''');
         appId: appId,
         releaseId: releaseId,
         patchId: patchId,
+        platforms: platforms,
       );
       // A completed spinner would claim the rollback happened, so say so when
       // the server reported there was nothing to change.
@@ -1525,11 +1945,15 @@ $name artifact already exists, continuing...''');
   ///
   /// [patchNumber] is used purely for the human-readable progress message;
   /// pass it through when the caller already has it on hand.
+  ///
+  /// [platforms] limits the change to those platforms' patches under the
+  /// patch's number; without it the server changes every platform's.
   Future<bool> rollforwardPatch({
     required String appId,
     required int releaseId,
     required int patchId,
     int? patchNumber,
+    List<ReleasePlatform>? platforms,
   }) async {
     final label = patchNumber != null ? 'patch $patchNumber' : 'patch';
     final progress = logger.progress('Rolling forward $label');
@@ -1538,6 +1962,7 @@ $name artifact already exists, continuing...''');
         appId: appId,
         releaseId: releaseId,
         patchId: patchId,
+        platforms: platforms,
       );
       // A completed spinner would claim the rollforward happened, so say so
       // when the server reported there was nothing to change.
@@ -1550,9 +1975,108 @@ $name artifact already exists, continuing...''');
     }
   }
 
+  /// Uploads changed asset blobs for [patchId] and commits the asset manifest.
+  ///
+  /// Must run before [promotePatch] so devices on the target track never see
+  /// code without its assets and protected tracks do not reject the commit.
+  @visibleForTesting
+  Future<void> uploadAndCommitPatchAssets({
+    required String appId,
+    required int patchId,
+    required AssetPatchPlan assetPlan,
+    Future<String?> Function(String hash)? signManifestHash,
+  }) async {
+    final progress = logger.progress('Uploading patch assets');
+    final tempDir = Directory.systemTemp.createTempSync();
+    try {
+      final uploads = await codePushClient.createPatchAssetUploads(
+        appId: appId,
+        patchId: patchId,
+        blobs: [
+          for (final blob in assetPlan.blobs)
+            PatchAssetBlobUploadRequest(hash: blob.sha256, size: blob.size),
+        ],
+      );
+      final blobsByHash = {
+        for (final blob in assetPlan.blobs) blob.sha256: blob,
+      };
+      for (final upload in uploads.uploads) {
+        final blob = blobsByHash[upload.hash];
+        if (blob == null) continue;
+        final file = File(p.join(tempDir.path, blob.sha256))
+          ..writeAsBytesSync(blob.bytes);
+        await codePushClient.uploadPatchAssetBlob(
+          upload: upload,
+          path: file.path,
+        );
+      }
+      final assets = {
+        for (final MapEntry(:key, :value) in assetPlan.entries.entries)
+          key: PatchAssetManifestEntry(
+            hash: value.sha256,
+            size: value.size,
+            encoding: 'whole',
+          ),
+      };
+      final hashSignature = signManifestHash == null
+          ? null
+          : await signManifestHash(_canonicalAssetManifestHash(assets));
+      await codePushClient.commitPatchAssets(
+        appId: appId,
+        patchId: patchId,
+        assets: assets,
+        hashSignature: hashSignature,
+      );
+      progress.complete();
+    } on CodePushException catch (error) {
+      if (error.code == patchAssetLimitExceededCode) {
+        progress.fail(
+          formatAssetLimitExceededMessage(
+            totalBytes: assetPlan.totalBytes,
+            maxBytes: assetPlan.maxBytes,
+          ),
+        );
+        logger
+          ..info(assetLimitExceededHint)
+          ..info('Error code: ${error.code}');
+        throw ApiErrorExit(error, ExitCode.software.code);
+      }
+      _handleErrorAndExit(error, progress: progress);
+    } catch (error) {
+      _handleErrorAndExit(error, progress: progress);
+    } finally {
+      tempDir.deleteTemporarySync();
+    }
+  }
+
+  static String _canonicalAssetManifestHash(
+    Map<String, PatchAssetManifestEntry> assets,
+  ) {
+    final keys = assets.keys.toList()..sort();
+    final encoded = jsonEncode(<String, Object>{
+      'version': 1,
+      'assets': <String, Object>{
+        for (final k in keys)
+          k: {
+            'hash': assets[k]!.hash,
+            'size': assets[k]!.size,
+            'encoding': assets[k]!.encoding,
+          },
+      },
+    });
+    return sha256.convert(utf8.encode(encoded)).toString();
+  }
+
   /// Publishes a patch to the Shorebird server. This consists of creating a
-  /// patch, uploading patch artifacts, and promoting the patch to a specific
-  /// channel based on the provided [track].
+  /// patch, uploading patch artifacts, uploading and committing any changed
+  /// patch assets, and promoting the patch to a specific channel based on the
+  /// provided [track], at [rolloutPercentage] of its devices or on the timed
+  /// schedule [rolloutSchedule] when given.
+  ///
+  /// [linkKey] links the patch to patches for other platforms created with
+  /// the same key; [gitSha] and [gitDirty] record the commit it was built
+  /// from. Only [platform]'s patch is promoted, even when the patch shares
+  /// its number with other platforms.
   Future<CreatePatchResponse> publishPatch({
     required String appId,
     required int releaseId,
@@ -1560,11 +2084,22 @@ $name artifact already exists, continuing...''');
     required ReleasePlatform platform,
     required DeploymentTrack track,
     required Map<Arch, PatchArtifactBundle> patchArtifactBundles,
+    AssetPatchPlan? assetPlan,
+    Future<String?> Function(String hash)? signAssetManifestHash,
+    double? rolloutPercentage,
+    RolloutSchedule? rolloutSchedule,
+    String? linkKey,
+    String? gitSha,
+    bool? gitDirty,
   }) async {
     final patch = await createPatch(
       appId: appId,
       releaseId: releaseId,
       metadata: metadata,
+      platform: platform,
+      linkKey: linkKey,
+      gitSha: gitSha,
+      gitDirty: gitDirty,
     );
 
     await createPatchArtifacts(
@@ -1574,13 +2109,48 @@ $name artifact already exists, continuing...''');
       patchArtifactBundles: patchArtifactBundles,
     );
 
+    if (assetPlan != null && assetPlan.entries.isNotEmpty) {
+      await uploadAndCommitPatchAssets(
+        appId: appId,
+        patchId: patch.id,
+        assetPlan: assetPlan,
+        signManifestHash: signAssetManifestHash,
+      );
+    }
+
     final channel =
         await maybeGetChannel(appId: appId, name: track.channel) ??
         await createChannel(appId: appId, name: track.channel);
 
-    await promotePatch(appId: appId, patchId: patch.id, channel: channel);
+    await promotePatch(
+      appId: appId,
+      patchId: patch.id,
+      channel: channel,
+      rolloutPercentage: rolloutPercentage,
+      rolloutSchedule: rolloutSchedule,
+      platforms: [platform],
+    );
 
-    logger.success('\n✅ Published Patch ${patch.number}!');
+    return patch;
+  }
+
+  /// Adds [patchArtifactBundles] to [patch], which already exists and is on
+  /// its track: devices of the added architectures get it on their next
+  /// patch check, at the patch's rollout.
+  Future<CreatePatchResponse> addPatchArtifacts({
+    required String appId,
+    required CreatePatchResponse patch,
+    required ReleasePlatform platform,
+    required Map<Arch, PatchArtifactBundle> patchArtifactBundles,
+  }) async {
+    await createPatchArtifacts(
+      appId: appId,
+      patch: patch,
+      platform: platform,
+      patchArtifactBundles: patchArtifactBundles,
+    );
+    final arches = patchArtifactBundles.keys.map((arch) => arch.name);
+    logger.success('\n✅ Added ${arches.join(', ')} to Patch ${patch.number}!');
     return patch;
   }
 
@@ -1636,6 +2206,12 @@ $name artifact already exists, continuing...''');
           '''Run ${lightCyan.wrap('shorebird upgrade')} to get the latest version.''',
         );
       }
+    } else if (error is CodePushException &&
+        error.code == patchPlatformsDifferCode) {
+      // The command reports each platform's state itself; the server's
+      // message is written for clients that cannot.
+      progress?.fail();
+      throw ApiErrorExit(error, ExitCode.software.code);
     } else if (progress != null) {
       progress.fail(message ?? '$error');
     }

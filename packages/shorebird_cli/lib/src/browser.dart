@@ -42,6 +42,7 @@ class Browser {
       _ when platform.isMacOS => ('open', [url.toString()]),
       // `start` is a cmd builtin that treats `&` as a command separator, so
       // hand the URL to the shell's protocol handler directly instead.
+      // CreateProcess finds rundll32.exe in System32 without cmd.
       _ when platform.isWindows => (
         'rundll32',
         ['url.dll,FileProtocolHandler', url.toString()],
@@ -49,12 +50,18 @@ class Browser {
       _ => ('xdg-open', [url.toString()]),
     };
     try {
+      // Keep sign-in parameters out of the process log. On Windows,
+      // invoking cmd would also split the URL at its first ampersand.
       final confidential = url.queryParameters.keys.any(
         const {'state', 'code_challenge', 'code', 'token'}.contains,
       );
       final exitCode = confidential
           ? (await Process.run(executable, arguments)).exitCode
-          : (await process.run(executable, arguments)).exitCode;
+          : (await process.run(
+              executable,
+              arguments,
+              runInShell: false,
+            )).exitCode;
       if (exitCode != 0) {
         logger.detail('$executable exited with code $exitCode');
         return false;

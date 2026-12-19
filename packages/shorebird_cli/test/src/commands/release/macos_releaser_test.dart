@@ -1,5 +1,6 @@
 import 'dart:convert';
 import 'dart:io';
+import 'dart:typed_data';
 
 import 'package:args/args.dart';
 import 'package:crypto/crypto.dart';
@@ -12,6 +13,7 @@ import 'package:shorebird_cli/src/artifact_builder/artifact_builder.dart';
 import 'package:shorebird_cli/src/artifact_manager.dart';
 import 'package:shorebird_cli/src/code_push_client_wrapper.dart';
 import 'package:shorebird_cli/src/code_signer.dart';
+import 'package:shorebird_cli/src/command_error.dart';
 import 'package:shorebird_cli/src/commands/release/release.dart';
 import 'package:shorebird_cli/src/common_arguments.dart';
 import 'package:shorebird_cli/src/config/config.dart';
@@ -19,7 +21,10 @@ import 'package:shorebird_cli/src/doctor.dart';
 import 'package:shorebird_cli/src/executables/xcodebuild.dart';
 import 'package:shorebird_cli/src/logging/shorebird_logger.dart';
 import 'package:shorebird_cli/src/metadata/metadata.dart';
+import 'package:shorebird_cli/src/platform/platform.dart';
+import 'package:shorebird_cli/src/release_artifact_source.dart';
 import 'package:shorebird_cli/src/release_type.dart';
+import 'package:shorebird_cli/src/shorebird_artifacts.dart';
 import 'package:shorebird_cli/src/shorebird_env.dart';
 import 'package:shorebird_cli/src/shorebird_flutter.dart';
 import 'package:shorebird_cli/src/shorebird_validator.dart';
@@ -45,6 +50,7 @@ void main() {
     late FlavorValidator flavorValidator;
     late Progress progress;
     late ShorebirdLogger logger;
+    late ShorebirdArtifacts shorebirdArtifacts;
     late ShorebirdEnv shorebirdEnv;
     late ShorebirdFlutter shorebirdFlutter;
     late ShorebirdValidator shorebirdValidator;
@@ -62,6 +68,7 @@ void main() {
           codeSignerRef.overrideWith(() => codeSigner),
           doctorRef.overrideWith(() => doctor),
           loggerRef.overrideWith(() => logger),
+          shorebirdArtifactsRef.overrideWith(() => shorebirdArtifacts),
           shorebirdEnvRef.overrideWith(() => shorebirdEnv),
           shorebirdFlutterRef.overrideWith(() => shorebirdFlutter),
           shorebirdValidatorRef.overrideWith(() => shorebirdValidator),
@@ -71,6 +78,7 @@ void main() {
     }
 
     setUpAll(() {
+      registerFallbackValue(Directory(''));
       registerFallbackValue(ReleasePlatform.macos);
     });
 
@@ -92,6 +100,7 @@ void main() {
       projectRoot = Directory.systemTemp.createTempSync();
       progress = MockProgress();
       logger = MockShorebirdLogger();
+      shorebirdArtifacts = MockShorebirdArtifacts();
       shorebirdEnv = MockShorebirdEnv();
       shorebirdFlutter = MockShorebirdFlutter();
       shorebirdValidator = MockShorebirdValidator();
@@ -128,6 +137,18 @@ void main() {
       });
     });
 
+    group('debugInfoFileNames', () {
+      test('names one file per architecture the macOS build writes', () {
+        expect(
+          releaser.debugInfoFileNames,
+          equals({
+            Arch.arm64: 'app.darwin-arm64.symbols',
+            Arch.x86_64: 'app.darwin-x86_64.symbols',
+          }),
+        );
+      });
+    });
+
     group('supplement', () {
       test('uploads under the platform supplement names', () {
         expect(releaser.supplementPlatformSubdir, equals('macos'));
@@ -144,6 +165,42 @@ void main() {
           () => shorebirdFlutter.resolveFlutterVersion(any()),
         ).thenAnswer((_) async => flutterVersion);
         when(flavorValidator.validate).thenAnswer((_) async => []);
+      });
+
+      test('leaves the executable memory entitlement to the build', () async {
+        when(() => doctor.macosCommandValidators).thenReturn([
+          MacosEntitlementsValidator(),
+          flavorValidator,
+        ]);
+        when(
+          () => shorebirdValidator.validatePreconditions(
+            checkUserIsAuthenticated: any(named: 'checkUserIsAuthenticated'),
+            checkShorebirdInitialized: any(named: 'checkShorebirdInitialized'),
+            validators: any(named: 'validators'),
+            supportedOperatingSystems: any(named: 'supportedOperatingSystems'),
+          ),
+        ).thenAnswer((_) async {});
+        await runWithOverrides(releaser.assertPreconditions);
+        final validators =
+            verify(
+                  () => shorebirdValidator.validatePreconditions(
+                    checkUserIsAuthenticated: true,
+                    checkShorebirdInitialized: true,
+                    validators: captureAny(named: 'validators'),
+                    supportedOperatingSystems: {NativePlatform.macOS},
+                  ),
+                ).captured.single
+                as List<Validator>;
+        expect(validators, hasLength(2));
+        expect(
+          validators.first,
+          isA<MacosEntitlementsValidator>().having(
+            (v) => v.checkExecutableMemory,
+            'checkExecutableMemory',
+            isFalse,
+          ),
+        );
+        expect(validators.last, flavorValidator);
       });
 
       group('when validation fails', () {
@@ -187,20 +244,46 @@ void main() {
           when(() => argResults.wasParsed('release-version')).thenReturn(true);
         });
 
-        test('logs error and exits with usage err', () async {
+        test('exits with an error saying the flag is unsupported', () async {
           await expectLater(
             () => runWithOverrides(releaser.assertArgsAreValid),
-            exitsWithCode(ExitCode.usage),
-          );
-
-          verify(
-            () => logger.err(
-              '''
-The "--release-version" flag is only supported for aar and ios-framework releases.
-
-To change the version of this release, change your app's version in your pubspec.yaml.''',
+            exitsWithError(
+              message:
+                  '--release-version is only supported for aar and '
+                  'ios-framework releases.',
+              hint:
+                  'Remove --release-version. This release takes its version '
+                  'from your pubspec.yaml.',
             ),
-          ).called(1);
+          );
+        });
+      });
+
+      group('when --no-codesign is passed', () {
+        setUp(() {
+          when(() => argResults.wasParsed('codesign')).thenReturn(true);
+          when(() => argResults['codesign']).thenReturn(false);
+        });
+
+        test('accepts external signing', () async {
+          await expectLater(
+            runWithOverrides(releaser.assertArgsAreValid),
+            completes,
+          );
+        });
+      });
+
+      group('when --codesign is passed', () {
+        setUp(() {
+          when(() => argResults.wasParsed('codesign')).thenReturn(true);
+          when(() => argResults['codesign']).thenReturn(true);
+        });
+
+        test('completes', () async {
+          await expectLater(
+            runWithOverrides(releaser.assertArgsAreValid),
+            completes,
+          );
         });
       });
 
@@ -224,12 +307,10 @@ To change the version of this release, change your app's version in your pubspec
 
         when(
           () => artifactBuilder.buildMacos(
-            codesign: any(named: 'codesign'),
             flavor: any(named: 'flavor'),
             target: any(named: 'target'),
             args: any(named: 'args'),
             base64PublicKey: any(named: 'base64PublicKey'),
-            ddMaxBytes: any(named: 'ddMaxBytes'),
           ),
         ).thenAnswer(
           (_) async => AppleBuildResult(kernelFile: File('/path/to/app.dill')),
@@ -246,6 +327,205 @@ To change the version of this release, change your app's version in your pubspec
         when(
           () => shorebirdFlutter.getVersionAndRevision(),
         ).thenAnswer((_) async => flutterVersionAndRevision);
+      });
+
+      test('forwards --no-codesign to the macOS build', () async {
+        when(() => argResults['codesign']).thenReturn(false);
+        final stop = Exception('stop at Flutter build');
+        when(
+          () => artifactBuilder.buildMacos(
+            codesign: false,
+            flavor: any(named: 'flavor'),
+            target: any(named: 'target'),
+            args: any(named: 'args'),
+            base64PublicKey: any(named: 'base64PublicKey'),
+          ),
+        ).thenThrow(stop);
+        await expectLater(
+          () => runWithOverrides(releaser.buildReleaseArtifacts),
+          throwsA(same(stop)),
+        );
+      });
+
+      group('when the executable memory entitlement is missing', () {
+        setUp(() {
+          when(
+            () => shorebirdEnv.getFlutterProjectRoot(),
+          ).thenReturn(projectRoot);
+          when(() => shorebirdEnv.flutterRevision).thenReturn('deadbeef');
+          when(() => shorebirdEnv.getPubspecYaml()).thenReturn(null);
+          when(() => shorebirdFlutter.getConfig()).thenReturn({
+            'enable-macos-arm64-only': 'true',
+          });
+          File(
+              p.join(
+                projectRoot.path,
+                'macos',
+                'Runner',
+                'Release.entitlements',
+              ),
+            )
+            ..createSync(recursive: true)
+            ..writeAsStringSync('''
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>com.apple.security.network.client</key>
+	<true/>
+</dict>
+</plist>
+''');
+        });
+
+        test('fails before building with the target Flutter '
+            'before 3.50.1', () async {
+          when(
+            () => shorebirdFlutter.getVersion(),
+          ).thenAnswer((_) async => Version(3, 50, 0));
+          await expectLater(
+            () => runWithOverrides(releaser.buildReleaseArtifacts),
+            throwsA(
+              isA<CommandError>().having(
+                (e) => e.message,
+                'message',
+                contains(
+                  MacosEntitlementsValidator.allowUnsignedExecutableMemoryKey,
+                ),
+              ),
+            ),
+          );
+          verifyNever(
+            () => artifactBuilder.buildMacos(
+              flavor: any(named: 'flavor'),
+              target: any(named: 'target'),
+              args: any(named: 'args'),
+              base64PublicKey: any(named: 'base64PublicKey'),
+            ),
+          );
+        });
+
+        test('fails before building a universal app with the target '
+            'Flutter 3.50.2', () async {
+          when(
+            () => shorebirdFlutter.getVersion(),
+          ).thenAnswer((_) async => Version(3, 50, 2));
+          when(() => shorebirdFlutter.getConfig()).thenReturn({});
+          await expectLater(
+            () => runWithOverrides(releaser.buildReleaseArtifacts),
+            throwsA(isA<CommandError>()),
+          );
+          verifyNever(
+            () => artifactBuilder.buildMacos(
+              flavor: any(named: 'flavor'),
+              target: any(named: 'target'),
+              args: any(named: 'args'),
+              base64PublicKey: any(named: 'base64PublicKey'),
+            ),
+          );
+        });
+
+        group('with the target Flutter 3.50.2, arm64 only', () {
+          late Directory supplementDirectory;
+
+          void writeAppBinary({required int cpuType}) {
+            final header = Uint8List(32);
+            ByteData.sublistView(header)
+              ..setUint32(0, 0xfeedfacf, Endian.little)
+              ..setUint32(4, cpuType, Endian.little);
+            File(
+                p.join(
+                  appDirectory.path,
+                  'Contents',
+                  'Frameworks',
+                  'App.framework',
+                  'App',
+                ),
+              )
+              ..createSync(recursive: true)
+              ..writeAsBytesSync(header);
+          }
+
+          setUp(() {
+            when(
+              () => shorebirdFlutter.getVersion(),
+            ).thenAnswer((_) async => Version(3, 50, 2));
+            supplementDirectory = Directory.systemTemp.createTempSync();
+            when(
+              () => shorebirdEnv.macosSupplementDirectory,
+            ).thenReturn(supplementDirectory);
+          });
+
+          test('builds an app that runs arm64 patches through the '
+              'interpreter', () async {
+            writeAppBinary(cpuType: 0x0100000c);
+            File(
+              p.join(supplementDirectory.path, 'App.ref.link'),
+            ).createSync();
+            await runWithOverrides(releaser.buildReleaseArtifacts);
+            expect(releaser.builtArchitectures, equals({Arch.arm64}));
+          });
+
+          test('fails after the build when the app has an x86_64 '
+              'slice', () async {
+            writeAppBinary(cpuType: 0x01000007);
+            File(
+              p.join(supplementDirectory.path, 'App.ref.link'),
+            ).createSync();
+            await expectLater(
+              () => runWithOverrides(releaser.buildReleaseArtifacts),
+              throwsA(
+                isA<CommandError>().having(
+                  (e) => e.message,
+                  'message',
+                  contains('the app includes x86_64'),
+                ),
+              ),
+            );
+          });
+
+          test('fails after the build when the arm64 snapshot was not '
+              'linked for the interpreter', () async {
+            writeAppBinary(cpuType: 0x0100000c);
+            await expectLater(
+              () => runWithOverrides(releaser.buildReleaseArtifacts),
+              throwsA(
+                isA<CommandError>().having(
+                  (e) => e.message,
+                  'message',
+                  contains('loads arm64 patches as machine code'),
+                ),
+              ),
+            );
+          });
+
+          test('with an unknown Flutter version, builds and fails after the '
+              'build when the arm64 snapshot was not linked for the '
+              'interpreter', () async {
+            when(
+              () => shorebirdFlutter.getVersion(),
+            ).thenAnswer((_) async => null);
+            writeAppBinary(cpuType: 0x0100000c);
+            await expectLater(
+              () => runWithOverrides(releaser.buildReleaseArtifacts),
+              throwsA(
+                isA<CommandError>().having(
+                  (e) => e.message,
+                  'message',
+                  contains('loads arm64 patches as machine code'),
+                ),
+              ),
+            );
+            verify(
+              () => artifactBuilder.buildMacos(
+                flavor: any(named: 'flavor'),
+                target: any(named: 'target'),
+                args: any(named: 'args'),
+                base64PublicKey: any(named: 'base64PublicKey'),
+              ),
+            ).called(1);
+          });
+        });
       });
 
       group('when flavor is provided', () {
@@ -274,27 +554,6 @@ To change the version of this release, change your app's version in your pubspec
           ).called(1);
           verify(
             () => artifactManager.getMacOSAppDirectory(flavor: flavor),
-          ).called(1);
-        });
-      });
-
-      group('when not codesigning', () {
-        setUp(() {
-          when(() => argResults['codesign']).thenReturn(false);
-        });
-
-        test('logs warning about patching', () async {
-          await runWithOverrides(releaser.buildReleaseArtifacts);
-
-          verify(
-            () => logger.info(
-              '''Building for device with codesigning disabled. You will have to manually codesign before deploying to device.''',
-            ),
-          ).called(1);
-          verify(
-            () => logger.warn(
-              '''shorebird preview will not work for releases created with "--no-codesign". However, you can still preview your app by signing the generated .xcarchive in Xcode.''',
-            ),
           ).called(1);
         });
       });
@@ -361,33 +620,46 @@ To change the version of this release, change your app's version in your pubspec
         verify(() => artifactManager.getMacOSAppDirectory()).called(1);
       });
 
+      test(
+        'records the slices in App.framework/App as builtArchitectures',
+        () async {
+          final binary = File(
+            p.join(
+              appDirectory.path,
+              'Contents',
+              'Frameworks',
+              'App.framework',
+              'App',
+            ),
+          )..createSync(recursive: true);
+          final header = Uint8List(32);
+          ByteData.sublistView(header)
+            ..setUint32(0, 0xfeedfacf, Endian.little)
+            ..setUint32(4, 0x0100000c, Endian.little);
+          binary.writeAsBytesSync(header);
+
+          await runWithOverrides(releaser.buildReleaseArtifacts);
+
+          expect(releaser.builtArchitectures, equals({Arch.arm64}));
+        },
+      );
+
       group('when app not found after build', () {
         setUp(() {
           when(() => artifactManager.getMacOSAppDirectory()).thenReturn(null);
         });
 
-        test('logs message and exits with code 70', () async {
+        test('exits with an error saying the .app was not found', () async {
           await expectLater(
             () => runWithOverrides(releaser.buildReleaseArtifacts),
-            exitsWithCode(ExitCode.software),
+            exitsWithError(
+              message:
+                  'Unable to find the .app directory in the macOS build '
+                  'output.',
+              hint: 'Re-run with --verbose to see the build output.',
+              exitCode: ExitCode.software,
+            ),
           );
-
-          verify(() => logger.err('Unable to find .app directory')).called(1);
-        });
-      });
-
-      group('when app not found after build', () {
-        setUp(() {
-          when(() => artifactManager.getMacOSAppDirectory()).thenReturn(null);
-        });
-
-        test('logs message and exits with code 70', () async {
-          await expectLater(
-            () => runWithOverrides(releaser.buildReleaseArtifacts),
-            exitsWithCode(ExitCode.software),
-          );
-
-          verify(() => logger.err('Unable to find .app directory')).called(1);
         });
       });
 
@@ -406,12 +678,10 @@ To change the version of this release, change your app's version in your pubspec
           // By default, simulate the build creating the obfuscation map.
           when(
             () => artifactBuilder.buildMacos(
-              codesign: any(named: 'codesign'),
               flavor: any(named: 'flavor'),
               target: any(named: 'target'),
               args: any(named: 'args'),
               base64PublicKey: any(named: 'base64PublicKey'),
-              ddMaxBytes: any(named: 'ddMaxBytes'),
             ),
           ).thenAnswer((_) async {
             final mapPath = p.join(
@@ -434,12 +704,10 @@ To change the version of this release, change your app's version in your pubspec
 
           final captured = verify(
             () => artifactBuilder.buildMacos(
-              codesign: any(named: 'codesign'),
               flavor: any(named: 'flavor'),
               target: any(named: 'target'),
               args: captureAny(named: 'args'),
               base64PublicKey: any(named: 'base64PublicKey'),
-              ddMaxBytes: any(named: 'ddMaxBytes'),
             ),
           ).captured;
 
@@ -459,12 +727,10 @@ To change the version of this release, change your app's version in your pubspec
 
           final captured = verify(
             () => artifactBuilder.buildMacos(
-              codesign: any(named: 'codesign'),
               flavor: any(named: 'flavor'),
               target: any(named: 'target'),
               args: captureAny(named: 'args'),
               base64PublicKey: any(named: 'base64PublicKey'),
-              ddMaxBytes: any(named: 'ddMaxBytes'),
             ),
           ).captured;
 
@@ -502,20 +768,19 @@ To change the version of this release, change your app's version in your pubspec
       });
 
       group('when plist does not exist', () {
-        test('logs error and exits', () async {
+        test('exits with an error naming the missing file', () async {
           await expectLater(
             () => runWithOverrides(
               () =>
                   releaser.getReleaseVersion(releaseArtifactRoot: appDirectory),
             ),
-            exitsWithCode(ExitCode.software),
-          );
-
-          verify(
-            () => logger.err(
-              '''No Info.plist file found at ${p.join(appDirectory.path, 'Contents', 'Info.plist')}''',
+            exitsWithError(
+              message:
+                  'No Info.plist file found at '
+                  '${p.join(appDirectory.path, 'Contents', 'Info.plist')}',
+              exitCode: ExitCode.software,
             ),
-          ).called(1);
+          );
         });
       });
 
@@ -565,30 +830,12 @@ To change the version of this release, change your app's version in your pubspec
       });
     });
 
-    group('uploadReleaseArtifacts', () {
-      const appId = 'appId';
-      const releaseVersion = '1.0.0';
-      const flutterRevision = 'deadbeef';
-      const flutterVersion = '3.22.0';
-      const codesign = true;
+    group('releaseArtifactSources', () {
       const podfileLockContent = 'podfile-lock';
-
-      final release = Release(
-        id: 42,
-        appId: appId,
-        version: releaseVersion,
-        flutterRevision: flutterRevision,
-        flutterVersion: flutterVersion,
-        displayName: '1.2.3+1',
-        platforms: const {},
-        createdAt: DateTime(2023),
-        updatedAt: DateTime(2023),
-      );
 
       late Directory appDirectory;
 
       setUp(() {
-        when(() => argResults['codesign']).thenReturn(codesign);
         when(
           () => shorebirdEnv.getShorebirdProjectRoot(),
         ).thenReturn(projectRoot);
@@ -598,14 +845,6 @@ To change the version of this release, change your app's version in your pubspec
         when(
           () => artifactManager.getMacOSAppDirectory(),
         ).thenReturn(appDirectory);
-        when(
-          () => codePushClientWrapper.createMacosReleaseArtifacts(
-            appId: any(named: 'appId'),
-            releaseId: any(named: 'releaseId'),
-            appPath: any(named: 'appPath'),
-            podfileLockHash: any(named: 'podfileLockHash'),
-          ),
-        ).thenAnswer((_) async => {});
 
         when(
           () => shorebirdEnv.macosPodfileLockHash,
@@ -617,70 +856,42 @@ To change the version of this release, change your app's version in your pubspec
           when(() => artifactManager.getMacOSAppDirectory()).thenReturn(null);
         });
 
-        test('logs error and exits with code 70', () async {
+        test('exits with an error saying the .app was not found', () async {
           await expectLater(
             () => runWithOverrides(
-              () => releaser.uploadReleaseArtifacts(
-                release: release,
-                appId: appId,
-              ),
+              () => releaser.releaseArtifactSources(),
             ),
-            exitsWithCode(ExitCode.software),
+            exitsWithError(
+              message:
+                  'Unable to find the .app directory in the macOS build '
+                  'output.',
+              hint: 'Re-run with --verbose to see the build output.',
+              exitCode: ExitCode.software,
+            ),
           );
-
-          verify(() => logger.err('Unable to find .app directory')).called(1);
         });
       });
 
-      test('forwards call to codePushClientWrapper', () async {
-        await runWithOverrides(
-          () => releaser.uploadReleaseArtifacts(release: release, appId: appId),
+      test('returns the app, to be archived with ditto', () async {
+        final result = await runWithOverrides(
+          () => releaser.releaseArtifactSources(),
         );
 
-        verify(
-          () => codePushClientWrapper.createMacosReleaseArtifacts(
-            appId: appId,
-            releaseId: release.id,
-            appPath: appDirectory.path,
-            podfileLockHash:
-                '${sha256.convert(utf8.encode(podfileLockContent))}',
-          ),
-        ).called(1);
-      });
-
-      group('when obfuscation map exists', () {
-        setUp(() {
-          // Create the obfuscation map file at the expected path.
-          File(
-              p.join(
-                projectRoot.path,
-                'build',
-                'shorebird',
-                'obfuscation_map.json',
-              ),
-            )
-            ..createSync(recursive: true)
-            ..writeAsStringSync('{"key": "value"}');
-        });
-
-        test('passes obfuscation map path to wrapper', () async {
-          await runWithOverrides(
-            () => releaser.uploadReleaseArtifacts(
-              release: release,
-              appId: appId,
-            ),
-          );
-
-          verify(
-            () => codePushClientWrapper.createMacosReleaseArtifacts(
-              appId: appId,
-              releaseId: release.id,
-              appPath: appDirectory.path,
+        expect(
+          result,
+          equals([
+            ReleaseArtifactSource(
+              path: appDirectory.absolute.path,
+              packaging: ReleaseArtifactPackaging.ditto,
+              name: 'app',
+              arch: 'app',
+              platform: ReleasePlatform.macos,
+              canSideload: true,
               podfileLockHash:
                   '${sha256.convert(utf8.encode(podfileLockContent))}',
             ),
-          ).called(1);
-        });
+          ]),
+        );
       });
     });
 
@@ -732,13 +943,24 @@ To change the version of this release, change your app's version in your pubspec
     });
 
     group('postReleaseInstructions', () {
+      const analyzeSnapshotArtifacts = [
+        ShorebirdArtifact.analyzeSnapshotMacosArm64,
+        ShorebirdArtifact.analyzeSnapshotMacosX64,
+      ];
       late Directory appDirectory;
+      late Directory artifactsDirectory;
 
       setUp(() {
         appDirectory = Directory.systemTemp.createTempSync();
+        artifactsDirectory = Directory.systemTemp.createTempSync();
         when(
           () => artifactManager.getMacOSAppDirectory(),
         ).thenReturn(appDirectory);
+        for (final artifact in analyzeSnapshotArtifacts) {
+          when(
+            () => shorebirdArtifacts.getArtifactPath(artifact: artifact),
+          ).thenReturn(p.join(artifactsDirectory.path, artifact.name));
+        }
       });
 
       test('prints xcarchive upload steps', () {
@@ -748,13 +970,47 @@ To change the version of this release, change your app's version in your pubspec
         );
       });
 
-      test('includes .pkg distribution warning', () {
+      test('links to the notarization docs', () {
         expect(
           runWithOverrides(() => releaser.postReleaseInstructions),
           contains(
-            'github.com/tony-cloud/shorebird/blob/main/docs/code-push/troubleshooting',
+            'https://docs.shorebird.dev/code-push/release/#notarize-a-macos-app',
           ),
         );
+      });
+
+      group(
+        'when the engine publishes the macOS analyze_snapshot artifacts',
+        () {
+          setUp(() {
+            for (final artifact in analyzeSnapshotArtifacts) {
+              File(p.join(artifactsDirectory.path, artifact.name)).createSync();
+            }
+          });
+
+          test('does not print the re-signing note', () {
+            expect(
+              runWithOverrides(() => releaser.postReleaseInstructions),
+              isNot(contains('re-signed')),
+            );
+          });
+        },
+      );
+
+      group('when the engine does not publish the macOS analyze_snapshot '
+          'artifacts', () {
+        test('prints the re-signing note', () {
+          expect(
+            runWithOverrides(() => releaser.postReleaseInstructions),
+            allOf(
+              contains('may fail to install after the app is re-signed'),
+              contains('Flutter 3.47.7 or newer'),
+              contains(
+                'https://github.com/shorebirdtech/shorebird/issues/3223',
+              ),
+            ),
+          );
+        });
       });
     });
   }, testOn: 'mac-os');

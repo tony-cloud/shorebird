@@ -21,7 +21,8 @@ import 'package:shorebird_cli/src/executables/xcodebuild.dart';
 import 'package:shorebird_cli/src/logging/logging.dart';
 import 'package:shorebird_cli/src/metadata/metadata.dart';
 import 'package:shorebird_cli/src/os/operating_system_interface.dart';
-import 'package:shorebird_cli/src/platform/apple/apple.dart';
+import 'package:shorebird_cli/src/platform/platform.dart';
+import 'package:shorebird_cli/src/release_artifact_source.dart';
 import 'package:shorebird_cli/src/release_type.dart';
 import 'package:shorebird_cli/src/shorebird_env.dart';
 import 'package:shorebird_cli/src/shorebird_flutter.dart';
@@ -142,6 +143,15 @@ void main() {
       });
     });
 
+    group('debugInfoFileNames', () {
+      test('names the arm64 file the iOS build writes', () {
+        expect(
+          iosReleaser.debugInfoFileNames,
+          equals({Arch.arm64: 'app.ios-arm64.symbols'}),
+        );
+      });
+    });
+
     group('supplement', () {
       test('uploads under the platform supplement names', () {
         expect(iosReleaser.supplementPlatformSubdir, equals('ios'));
@@ -201,20 +211,18 @@ void main() {
           when(() => argResults.wasParsed('release-version')).thenReturn(true);
         });
 
-        test('logs error and exits with usage err', () async {
+        test('exits with an error saying the flag is unsupported', () async {
           await expectLater(
             () => runWithOverrides(iosReleaser.assertArgsAreValid),
-            exitsWithCode(ExitCode.usage),
-          );
-
-          verify(
-            () => logger.err(
-              '''
-The "--release-version" flag is only supported for aar and ios-framework releases.
-
-To change the version of this release, change your app's version in your pubspec.yaml.''',
+            exitsWithError(
+              message:
+                  '--release-version is only supported for aar and '
+                  'ios-framework releases.',
+              hint:
+                  'Remove --release-version. This release takes its version '
+                  'from your pubspec.yaml.',
             ),
-          ).called(1);
+          );
         });
       });
 
@@ -294,6 +302,7 @@ $body
             flavor: any(named: 'flavor'),
             target: any(named: 'target'),
             args: any(named: 'args'),
+            applyLegacyDdDefault: any(named: 'applyLegacyDdDefault'),
           ),
         ).thenAnswer(
           (_) async => AppleBuildResult(kernelFile: File('/path/to/app.dill')),
@@ -346,6 +355,7 @@ $body
               args: any(named: 'args'),
               base64PublicKey: any(named: 'base64PublicKey'),
               ddMaxBytes: any(named: 'ddMaxBytes'),
+              applyLegacyDdDefault: any(named: 'applyLegacyDdDefault'),
             ),
           ).thenAnswer(
             (_) async =>
@@ -365,6 +375,29 @@ $body
                 target: any(named: 'target'),
                 args: any(named: 'args'),
                 base64PublicKey: base64PublicKey,
+                applyLegacyDdDefault: any(named: 'applyLegacyDdDefault'),
+              ),
+            ).called(1);
+          },
+        );
+
+        test(
+          'forwards --dd-max-bytes and asks for the release DD default',
+          () async {
+            when(
+              () => argResults[CommonArguments.ddMaxBytesArg.name],
+            ).thenReturn('0');
+            await runWithOverrides(() => iosReleaser.buildReleaseArtifacts());
+
+            verify(
+              () => artifactBuilder.buildIpa(
+                codesign: any(named: 'codesign'),
+                flavor: any(named: 'flavor'),
+                target: any(named: 'target'),
+                args: any(named: 'args'),
+                base64PublicKey: any(named: 'base64PublicKey'),
+                ddMaxBytes: 0,
+                applyLegacyDdDefault: true,
               ),
             ).called(1);
           },
@@ -402,6 +435,133 @@ $body
         });
       });
 
+      group('when --split-debug-info is passed', () {
+        void buildWritesSymbols(String fixtureName) {
+          when(
+            () => artifactBuilder.buildIpa(
+              codesign: any(named: 'codesign'),
+              flavor: any(named: 'flavor'),
+              target: any(named: 'target'),
+              args: any(named: 'args'),
+              applyLegacyDdDefault: any(named: 'applyLegacyDdDefault'),
+            ),
+          ).thenAnswer((_) async {
+            File(
+              p.join(fixturesDirectory, 'dsym', fixtureName),
+            ).copySync(
+              (File(
+                p.join(projectRoot.path, 'symbols', 'app.ios-arm64.symbols'),
+              )..createSync(recursive: true)).path,
+            );
+            return AppleBuildResult(kernelFile: File('/path/to/app.dill'));
+          });
+        }
+
+        setUp(() {
+          when(
+            () => argResults.rest,
+          ).thenReturn(['--split-debug-info', 'symbols']);
+        });
+
+        test('warns when the dSYM has no __debug_info', () async {
+          buildWritesSymbols('no_debug_info.dwarf');
+
+          await runWithOverrides(iosReleaser.buildReleaseArtifacts);
+
+          verify(
+            () => logger.warn(
+              any(
+                that: allOf(
+                  startsWith(
+                    '${p.join('symbols', 'app.ios-arm64.symbols')} has no '
+                    'Dart debug info',
+                  ),
+                  contains('Xcode 27'),
+                ),
+              ),
+            ),
+          ).called(1);
+        });
+
+        test('does not warn when the dSYM has __debug_info', () async {
+          buildWritesSymbols('with_debug_info.dwarf');
+
+          await runWithOverrides(iosReleaser.buildReleaseArtifacts);
+
+          verifyNever(
+            () => logger.warn(any(that: contains('no Dart debug info'))),
+          );
+        });
+
+        test('checks the --obfuscate default directory', () async {
+          when(() => argResults.rest).thenReturn([]);
+          when(() => argResults['obfuscate']).thenReturn(true);
+          when(() => argResults.wasParsed('obfuscate')).thenReturn(true);
+          when(() => shorebirdEnv.flutterRevision).thenReturn('deadbeef');
+          when(
+            () => shorebirdFlutter.shouldPreStripLibappInGenSnapshot(
+              platform: any(named: 'platform'),
+              flutterRevision: any(named: 'flutterRevision'),
+            ),
+          ).thenAnswer((_) async => true);
+          when(
+            () => artifactBuilder.buildIpa(
+              codesign: any(named: 'codesign'),
+              flavor: any(named: 'flavor'),
+              target: any(named: 'target'),
+              args: any(named: 'args'),
+              applyLegacyDdDefault: any(named: 'applyLegacyDdDefault'),
+            ),
+          ).thenAnswer((_) async {
+            File(
+                p.join(
+                  projectRoot.path,
+                  'build',
+                  'shorebird',
+                  'obfuscation_map.json',
+                ),
+              )
+              ..createSync(recursive: true)
+              ..writeAsStringSync('{}');
+            File(
+              p.join(fixturesDirectory, 'dsym', 'no_debug_info.dwarf'),
+            ).copySync(
+              (File(
+                p.join(
+                  projectRoot.path,
+                  'build',
+                  'shorebird',
+                  'symbols',
+                  'app.ios-arm64.symbols',
+                ),
+              )..createSync(recursive: true)).path,
+            );
+            return AppleBuildResult(kernelFile: File('/path/to/app.dill'));
+          });
+
+          await runWithOverrides(iosReleaser.buildReleaseArtifacts);
+
+          verify(
+            () => logger.warn(
+              any(
+                that: startsWith(
+                  '${p.join('build', 'shorebird', 'symbols')}'
+                  '${p.separator}app.ios-arm64.symbols has no Dart debug info',
+                ),
+              ),
+            ),
+          ).called(1);
+        });
+
+        test('does not warn when the build wrote no symbols file', () async {
+          await runWithOverrides(iosReleaser.buildReleaseArtifacts);
+
+          verifyNever(
+            () => logger.warn(any(that: contains('no Dart debug info'))),
+          );
+        });
+      });
+
       group('when platform was specified via arg results rest', () {
         setUp(() {
           when(() => argResults.rest).thenReturn(['ios', '--verbose']);
@@ -419,7 +579,12 @@ $body
               xcarchiveDirectory: xcarchiveDirectory,
             ),
           ).called(1);
-          verify(() => artifactBuilder.buildIpa(args: ['--verbose'])).called(1);
+          verify(
+            () => artifactBuilder.buildIpa(
+              args: ['--verbose'],
+              applyLegacyDdDefault: true,
+            ),
+          ).called(1);
         });
       });
 
@@ -442,16 +607,21 @@ $body
           when(() => artifactManager.getXcarchiveDirectory()).thenReturn(null);
         });
 
-        test('logs message and exits with code 70', () async {
-          await expectLater(
-            () => runWithOverrides(iosReleaser.buildReleaseArtifacts),
-            exitsWithCode(ExitCode.software),
-          );
-
-          verify(
-            () => logger.err('Unable to find .xcarchive directory'),
-          ).called(1);
-        });
+        test(
+          'exits with an error saying the .xcarchive was not found',
+          () async {
+            await expectLater(
+              () => runWithOverrides(iosReleaser.buildReleaseArtifacts),
+              exitsWithError(
+                message:
+                    'Unable to find the .xcarchive directory in the iOS build '
+                    'output.',
+                hint: 'Re-run with --verbose to see the build output.',
+                exitCode: ExitCode.software,
+              ),
+            );
+          },
+        );
       });
 
       group('when app not found after build', () {
@@ -463,13 +633,15 @@ $body
           ).thenReturn(null);
         });
 
-        test('logs message and exits with code 70', () async {
+        test('exits with an error saying the .app was not found', () async {
           await expectLater(
             () => runWithOverrides(iosReleaser.buildReleaseArtifacts),
-            exitsWithCode(ExitCode.software),
+            exitsWithError(
+              message: 'Unable to find the .app directory in the .xcarchive.',
+              hint: 'Re-run with --verbose to see the build output.',
+              exitCode: ExitCode.software,
+            ),
           );
-
-          verify(() => logger.err('Unable to find .app directory')).called(1);
         });
       });
 
@@ -529,17 +701,15 @@ $body
           when(() => artifactManager.getIpa()).thenReturn(null);
         });
 
-        test('logs message and exits with code 70', () async {
+        test('exits with an error saying no .ipa was exported', () async {
           await expectLater(
             () => runWithOverrides(iosReleaser.buildReleaseArtifacts),
-            exitsWithCode(ExitCode.software),
-          );
-
-          verify(
-            () => logger.err(
-              any(that: contains('Unable to find generated IPA')),
+            exitsWithError(
+              message: contains('`flutter build ipa` exported no .ipa'),
+              hint: contains('Run: shorebird release ios --no-codesign'),
+              exitCode: ExitCode.software,
             ),
-          ).called(1);
+          );
         });
       });
 
@@ -578,6 +748,7 @@ $body
               flavor: any(named: 'flavor'),
               target: any(named: 'target'),
               args: any(named: 'args'),
+              applyLegacyDdDefault: any(named: 'applyLegacyDdDefault'),
             ),
           ).thenAnswer((_) async {
             final mapPath = p.join(
@@ -604,6 +775,7 @@ $body
               flavor: any(named: 'flavor'),
               target: any(named: 'target'),
               args: captureAny(named: 'args'),
+              applyLegacyDdDefault: any(named: 'applyLegacyDdDefault'),
             ),
           ).captured;
 
@@ -627,6 +799,7 @@ $body
               flavor: any(named: 'flavor'),
               target: any(named: 'target'),
               args: captureAny(named: 'args'),
+              applyLegacyDdDefault: any(named: 'applyLegacyDdDefault'),
             ),
           ).captured;
 
@@ -659,21 +832,20 @@ $body
       });
 
       group('when plist does not exist', () {
-        test('logs error and exits', () async {
+        test('exits with an error naming the missing file', () async {
           await expectLater(
             () => runWithOverrides(
               () => iosReleaser.getReleaseVersion(
                 releaseArtifactRoot: xcarchiveDirectory,
               ),
             ),
-            exitsWithCode(ExitCode.software),
-          );
-
-          verify(
-            () => logger.err(
-              '''No Info.plist file found at ${p.join(xcarchiveDirectory.path, 'Info.plist')}''',
+            exitsWithError(
+              message:
+                  'No Info.plist file found at '
+                  '${p.join(xcarchiveDirectory.path, 'Info.plist')}',
+              exitCode: ExitCode.software,
             ),
-          ).called(1);
+          );
         });
       });
 
@@ -724,25 +896,9 @@ $body
       });
     });
 
-    group('uploadReleaseArtifacts', () {
-      const appId = 'appId';
-      const releaseVersion = '1.0.0';
-      const flutterRevision = 'deadbeef';
-      const flutterVersion = '3.22.0';
+    group('releaseArtifactSources', () {
       const codesign = true;
       const podfileLockContent = 'podfile-lock';
-
-      final release = Release(
-        id: 42,
-        appId: appId,
-        version: releaseVersion,
-        flutterRevision: flutterRevision,
-        flutterVersion: flutterVersion,
-        displayName: '1.2.3+1',
-        platforms: const {},
-        createdAt: DateTime(2023),
-        updatedAt: DateTime(2023),
-      );
 
       late Directory xcarchiveDirectory;
       late Directory iosAppDirectory;
@@ -755,6 +911,7 @@ $body
 
         xcarchiveDirectory = Directory.systemTemp.createTempSync();
         iosAppDirectory = Directory.systemTemp.createTempSync();
+
         when(
           artifactManager.getXcarchiveDirectory,
         ).thenReturn(xcarchiveDirectory);
@@ -764,76 +921,48 @@ $body
           ),
         ).thenReturn(iosAppDirectory);
         when(
-          () => codePushClientWrapper.createIosReleaseArtifacts(
-            appId: any(named: 'appId'),
-            releaseId: any(named: 'releaseId'),
-            xcarchivePath: any(named: 'xcarchivePath'),
-            runnerPath: any(named: 'runnerPath'),
-            isCodesigned: any(named: 'isCodesigned'),
-            podfileLockHash: any(named: 'podfileLockHash'),
-          ),
-        ).thenAnswer((_) async => {});
-        when(
           () => shorebirdEnv.iosPodfileLockHash,
         ).thenReturn('${sha256.convert(utf8.encode(podfileLockContent))}');
       });
 
-      test('forwards call to codePushClientWrapper', () async {
-        await runWithOverrides(
-          () => iosReleaser.uploadReleaseArtifacts(
-            release: release,
-            appId: appId,
-          ),
+      test('preserves the entire protocol 3 xcarchive', () async {
+        iosReleaser.publicationSelectionProtocol = 3;
+        final sources = await runWithOverrides(
+          iosReleaser.releaseArtifactSources,
         );
-
-        verify(
-          () => codePushClientWrapper.createIosReleaseArtifacts(
-            appId: appId,
-            releaseId: release.id,
-            xcarchivePath: xcarchiveDirectory.path,
-            runnerPath: iosAppDirectory.path,
-            isCodesigned: codesign,
-            podfileLockHash:
-                '${sha256.convert(utf8.encode(podfileLockContent))}',
-          ),
-        ).called(1);
+        expect(sources.first.packaging, ReleaseArtifactPackaging.ditto);
       });
 
-      group('when obfuscation map exists', () {
-        setUp(() {
-          // Create the obfuscation map file at the expected path.
-          File(
-              p.join(
-                projectRoot.path,
-                'build',
-                'shorebird',
-                'obfuscation_map.json',
-              ),
-            )
-            ..createSync(recursive: true)
-            ..writeAsStringSync('{"key": "value"}');
-        });
+      test('returns the xcarchive and the Runner.app', () async {
+        final result = await runWithOverrides(
+          () => iosReleaser.releaseArtifactSources(),
+        );
 
-        test('passes obfuscation map path to wrapper', () async {
-          await runWithOverrides(
-            () => iosReleaser.uploadReleaseArtifacts(
-              release: release,
-              appId: appId,
+        final podfileLockHash =
+            '${sha256.convert(utf8.encode(podfileLockContent))}';
+        expect(
+          result,
+          equals([
+            ReleaseArtifactSource(
+              path: xcarchiveDirectory.absolute.path,
+              packaging: ReleaseArtifactPackaging.xcarchive,
+              name: 'xcarchive',
+              arch: 'xcarchive',
+              platform: ReleasePlatform.ios,
+              canSideload: false,
+              podfileLockHash: podfileLockHash,
             ),
-          );
-
-          verify(
-            () => codePushClientWrapper.createIosReleaseArtifacts(
-              appId: appId,
-              releaseId: release.id,
-              xcarchivePath: xcarchiveDirectory.path,
-              runnerPath: iosAppDirectory.path,
-              isCodesigned: codesign,
-              podfileLockHash:
-                  '${sha256.convert(utf8.encode(podfileLockContent))}',
+            ReleaseArtifactSource(
+              path: iosAppDirectory.absolute.path,
+              packaging: ReleaseArtifactPackaging.zip,
+              name: 'runner.app',
+              arch: 'runner',
+              platform: ReleasePlatform.ios,
+              canSideload: codesign,
+              podfileLockHash: podfileLockHash,
             ),
-          ).called(1);
-        });
+          ]),
+        );
       });
     });
 

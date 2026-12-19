@@ -1,7 +1,13 @@
+# cspell:words errorlevel findstr LASTEXITCODE
 name: windows_wrapper
 
 # bin/shorebird.bat is what cmd.exe users and `shell: cmd` CI steps run.
 # Nothing else exercises it: `shell: pwsh` picks bin/shorebird.ps1 instead.
+#
+# Both jobs also install the CLI the way customers do: pub get
+# --enforce-lockfile with the pinned Flutter's Dart, so a pubspec.lock that
+# Dart can't install from (one written by a newer Dart) fails here, not on
+# customers' machines.
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
@@ -11,26 +17,84 @@ on:
   pull_request:
     paths:
       - bin/**
+      - third_party/flutter/bin/**
+      - pubspec.lock
+      - "**/pubspec.yaml"
+      - packages/shorebird_cli/lib/src/commands/upgrade_command.dart
+      - packages/shorebird_cli/lib/src/shorebird_version.dart
       - .github/workflows/windows_wrapper.yaml
   push:
     branches:
       - main
     paths:
       - bin/**
+      - third_party/flutter/bin/**
+      - pubspec.lock
+      - "**/pubspec.yaml"
+      - packages/shorebird_cli/lib/src/commands/upgrade_command.dart
+      - packages/shorebird_cli/lib/src/shorebird_version.dart
       - .github/workflows/windows_wrapper.yaml
 
+permissions:
+  contents: read
+
 jobs:
+  shorebird_sh:
+    name: 🐧 bin/shorebird
+    runs-on: ubuntu-latest
+    steps:
+      - name: 📚 Git Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # The first run sets up Flutter and builds the CLI; that output goes to
+      # stderr, so `$(shorebird ...)` captures only the command's own.
+      - name: 🧪 Install and run shorebird
+        run: |
+          bin/shorebird --version > out.txt
+          cat out.txt
+          # Only --version's lines: setup's own "Flutter X • channel" and
+          # "Engine • hash ... (revision" lines don't match these. --version
+          # prints "Flutter • revision <sha>", with no version, for a Flutter
+          # revision no flutter_release branch holds yet (a release PR, before promote).
+          lines='^(Shorebird [0-9]|Flutter .* revision [0-9a-f]|Engine .* revision [0-9a-f])'
+          grep -Eq '^Shorebird [0-9]' out.txt || { echo "No version on stdout."; exit 1; }
+          if grep -Ev "$lines" out.txt; then
+            echo "Setup output reached stdout."
+            exit 1
+          fi
+
   shorebird_bat:
     name: 🪟 shorebird.bat
     runs-on: windows-latest
     steps:
       - name: 📚 Git Checkout
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: 🧪 Run shorebird through cmd.exe
-        shell: cmd
+        # cmd.exe is what this job tests; zizmor can't analyze cmd scripts,
+        # and this one expands no ${{ }} context.
+        shell: cmd # zizmor: ignore[misfeature]
         run: |
-          call bin\shorebird.bat --version || exit /b 1
+          REM The first run sets up Flutter and builds the CLI; that output
+          REM goes to stderr, so a capture of stdout holds only --version's.
+          call bin\shorebird.bat --version > out.txt || exit /b 1
+          type out.txt
+          REM Only --version's lines: setup's own "Flutter X . channel" and
+          REM "Engine . hash ... (revision" lines don't match these. --version
+          REM prints "Flutter . revision <sha>", with no version, for a Flutter
+          REM revision no flutter_release branch holds yet (a release PR, before promote).
+          findstr /R /C:"^Shorebird [0-9]" out.txt > NUL || (
+            echo No version on stdout.
+            exit /b 1
+          )
+          findstr /R /V /C:"^Shorebird [0-9]" /C:"^Flutter .* revision [0-9a-f]" /C:"^Engine .* revision [0-9a-f]" out.txt && (
+            echo Setup output reached stdout.
+            exit /b 1
+          )
 
           call bin\shorebird.bat no-such-command
           if not errorlevel 1 (
@@ -58,5 +122,38 @@ jobs:
           cmd /c "bin\shorebird.bat --version"
           if ($LASTEXITCODE -ne 0) {
             Write-Error "Expected exit code 0 from --version, got $LASTEXITCODE."
+            exit 1
+          }
+
+      # `shorebird upgrade` sets up the new version by running bin\shorebird.bat
+      # while the running CLI still has the old snapshot mapped, so the rebuild
+      # has to move it aside rather than overwrite it. Upgrade to an empty
+      # commit on a local upstream branch.
+      - name: 🧪 Upgrade sets up the new version
+        shell: pwsh
+        run: |
+          git checkout -q -B upgrade-test
+          git -c user.name=ci -c user.email=ci@example.com commit -q --allow-empty -m "upgrade target"
+          git branch -f upgrade-target HEAD
+          git reset -q --hard HEAD~1
+          git branch -q --set-upstream-to=upgrade-target
+          cmd /c "bin\shorebird.bat upgrade"
+          if ($LASTEXITCODE -ne 0) {
+            Write-Error "Expected exit code 0 from upgrade, got $LASTEXITCODE."
+            exit 1
+          }
+          $head = git rev-parse HEAD
+          if ($head -ne (git rev-parse upgrade-target)) {
+            Write-Error "upgrade didn't move HEAD to upgrade-target."
+            exit 1
+          }
+          $stamp = (Get-Content bin\cache\shorebird.stamp).Trim()
+          if ($stamp -ne $head) {
+            Write-Error "upgrade didn't rebuild the CLI: stamp is $stamp, HEAD is $head."
+            exit 1
+          }
+          cmd /c "bin\shorebird.bat --version"
+          if ($LASTEXITCODE -ne 0) {
+            Write-Error "Expected exit code 0 from --version after upgrade, got $LASTEXITCODE."
             exit 1
           }

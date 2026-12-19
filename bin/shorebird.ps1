@@ -1,6 +1,6 @@
-# cspell:words LASTEXITCODE
-# This is the windows equivalent of the `third_party/flutter/bin/internal/shared.sh` script
-# launches the CLI from the installed source on hardened toolchains
+# cspell:words ARCHITEW LASTEXITCODE
+# Protected installations run verified source. Development checkouts may
+# use a prebuilt CLI from an explicit mirror or compile a local snapshot.
 
 $ErrorActionPreference = "Stop"
 
@@ -14,6 +14,11 @@ $shorebirdCliDir = [IO.Path]::Combine($shorebirdRootDir, "packages", "shorebird_
 # shorebird.bat builds the same dart and snapshot paths; keep them in sync.
 $snapshotPath = [IO.Path]::Combine($shorebirdCacheDir, "shorebird.snapshot")
 $stampPath = [IO.Path]::Combine($shorebirdCacheDir, "shorebird.stamp")
+# The CLI publish_cli.yaml builds for each stable commit, and the commit it's
+# for. Only one of the two stamps exists at a time, so shorebird.bat runs the
+# binary when its stamp does.
+$prebuiltPath = [IO.Path]::Combine($shorebirdCacheDir, "shorebird.exe")
+$prebuiltStampPath = [IO.Path]::Combine($shorebirdCacheDir, "shorebird-cli.stamp")
 $flutterPath = [IO.Path]::Combine($shorebirdCacheDir, "flutter", $flutterVersion)
 $flutter = [IO.Path]::Combine($shorebirdCacheDir, "flutter", $flutterVersion, "bin", "flutter.bat")
 $shorebirdScript = [IO.Path]::Combine($shorebirdCliDir, "bin", "shorebird.dart")
@@ -28,8 +33,7 @@ $defaultFlutterGitUrl = "https://github.com/tony-cloud/flutter.git"
 # 
 # See https://github.com/PowerShell/PowerShell/issues/4002 for more info.
 function Invoke-SilentlyIfNeeded($command) {
-    $psVersion = $PSVersionTable.PSVersion
-    $isErrorStreamIssueFixed = $psVersion.Major -ge 7 -and $psVersion.Minor -ge 1
+    $isErrorStreamIssueFixed = $PSVersionTable.PSVersion -ge [version]'7.1'
     if ($isErrorStreamIssueFixed) {
         # Execute the command with no redirection.
         & $command
@@ -47,7 +51,7 @@ function Test-GitInstalled {
         Write-Debug "Git is installed."
     }
     else {
-        Write-Output "No git installation detected. Git is required to use shorebird."
+        [Console]::Error.WriteLine("No git installation detected. Git is required to use shorebird.")
         exit 1
     }
 }
@@ -100,6 +104,101 @@ function Test-ShorebirdNeedsUpdate {
     return $false
 }
 
+function Test-PrebuiltIsCurrent($revision) {
+    if (!$env:SHOREBIRD_DOWNLOAD_URL) { return $false }
+    if (!(Test-Path $prebuiltPath) -or !(Test-Path $prebuiltStampPath)) {
+        return $false
+    }
+    # [string]: an empty stamp reads as $null.
+    return ([string](Get-Content $prebuiltStampPath -Raw)).Trim() -eq $revision
+}
+
+# Installs the CLI that publish_cli.yaml built for this commit (every commit
+# pushed to stable has one): a ~5.5 MB download in place of cloning the pinned
+# Flutter and compiling the CLI with its Dart SDK. Returns $false, leaving
+# today's path to build it, when there is none to use: a commit with no
+# binaries (main, a branch, a fork), local changes to what it's built from, a
+# platform it isn't built for, no curl.exe, a failed download, or a binary that
+# doesn't start. Its messages go to stderr itself: its output is the result.
+function Install-PrebuiltCli($revision) {
+    if (!$revision -or !$env:SHOREBIRD_DOWNLOAD_URL) { return $false }
+    # Native commands' stderr must not stop the script (Windows PowerShell
+    # treats it as an error under "Stop"); each step's result is checked.
+    $ErrorActionPreference = "Continue"
+    $ProgressPreference = "SilentlyContinue"
+
+    $arch = $env:PROCESSOR_ARCHITEW6432
+    if (!$arch) { $arch = $env:PROCESSOR_ARCHITECTURE }
+    if ($arch -ne "AMD64") { return $false }
+    if (!(Get-Command curl.exe -ErrorAction SilentlyContinue)) { return $false }
+
+    # The binary is the commit as published: with local changes, build those.
+    # FullName ends in a backslash, which Windows PowerShell would pass as an
+    # escaped quote inside a quoted (spaced) path.
+    $changes = git -C "$($shorebirdRootDir.TrimEnd('\'))" status --porcelain -- bin packages third_party pubspec.yaml pubspec.lock 2> $null
+    if ($LASTEXITCODE -ne 0 -or $changes) { return $false }
+
+    $downloadUrl = $env:SHOREBIRD_DOWNLOAD_URL
+    $url = "$($downloadUrl.TrimEnd('/'))/shorebird-cli/$revision/shorebird-windows-x64.zip"
+    # Its own directory per run: nothing locks two cold runs apart on Windows.
+    $tmp = [IO.Path]::Combine($shorebirdCacheDir, "shorebird-cli.$([guid]::NewGuid()).tmp")
+    $zip = [IO.Path]::Combine($tmp, "cli.zip")
+    try {
+        New-Item -ItemType Directory -Path $tmp -Force -ErrorAction Stop | Out-Null
+
+        # The checksum first, quietly: a commit with no binaries gets a 404
+        # here, and building it is the normal path for one, not an error.
+        curl.exe --fail --silent --location --retry 3 --connect-timeout 10 --speed-limit 1024 --speed-time 30 --output "$zip.sha256" "$url.sha256" 2> $null
+        if ($LASTEXITCODE -ne 0) { return $false }
+        [Console]::Error.WriteLine("Downloading Shorebird...")
+        curl.exe --fail --silent --location --retry 3 --connect-timeout 10 --speed-limit 1024 --speed-time 30 --output "$zip" "$url" 2> $null
+        if ($LASTEXITCODE -ne 0) {
+            [Console]::Error.WriteLine("Couldn't download $url; building Shorebird instead.")
+            return $false
+        }
+        $expected = ((Get-Content "$zip.sha256" -Raw).Trim() -split '\s+')[0]
+        $actual = (Get-FileHash -Algorithm SHA256 -Path $zip -ErrorAction Stop).Hash
+        if (!$expected -or $actual -ne $expected) {
+            [Console]::Error.WriteLine("$url doesn't match its checksum; building Shorebird instead.")
+            return $false
+        }
+        # Its output is discarded: a failed one writes an assembly object
+        # first, which would make this function's result truthy.
+        $null = Expand-Archive -Path $zip -DestinationPath $tmp -Force -ErrorAction Stop
+        $exe = [IO.Path]::Combine($tmp, "shorebird.exe")
+        if (!(Test-Path $exe)) {
+            [Console]::Error.WriteLine("$url has no shorebird.exe; building Shorebird instead.")
+            return $false
+        }
+
+        # During `shorebird upgrade` the old binary is running, so Windows won't
+        # let us overwrite or delete it, only rename it. Each gets its own name:
+        # one moved aside earlier may still be running too.
+        if (Test-Path $prebuiltPath) {
+            Move-Item $prebuiltPath "$prebuiltPath.$([guid]::NewGuid()).old" -ErrorAction Stop
+        }
+        # The CLI finds its install from its own path, so it's checked in place.
+        Move-Item $exe $prebuiltPath -ErrorAction Stop
+        Remove-Item "$prebuiltPath.*.old" -ErrorAction SilentlyContinue
+        & $prebuiltPath --version *> $null
+        if ($LASTEXITCODE -ne 0) {
+            [Console]::Error.WriteLine("The downloaded Shorebird didn't start; building it instead.")
+            Remove-Item $prebuiltPath -ErrorAction SilentlyContinue
+            return $false
+        }
+        Remove-Item $stampPath -ErrorAction SilentlyContinue
+        Set-Content -Path $prebuiltStampPath -Value $revision -ErrorAction Stop
+        return $true
+    }
+    catch {
+        [Console]::Error.WriteLine("Couldn't install the downloaded Shorebird ($_); building it instead.")
+        return $false
+    }
+    finally {
+        Remove-Item $tmp -Recurse -Force -ErrorAction SilentlyContinue
+    }
+}
+
 function Update-Flutter {
     Write-Output "Updating Flutter..."
     $flutterGitUrl = $env:SHOREBIRD_FLUTTER_GIT_URL
@@ -122,9 +221,14 @@ function Update-Flutter {
     }
 
     Invoke-SilentlyIfNeeded {
-        # -c to avoid printing a warning about being in a detached head state.
-        git -C "$flutterPath" -c advice.detachedHead=false checkout "$flutterVersion"
+        # Check out on a local `stable` branch so flutter_tools uses stable
+        # feature-flag defaults instead of `[user-branch]`, and clear any
+        # cached version file from an earlier detached checkout before
+        # `--version` runs.
+        git -C "$flutterPath" checkout -B stable "$flutterVersion"
     }
+    $flutterVersionFile = [IO.Path]::Combine($flutterPath, "bin", "cache", "flutter.version.json")
+    Remove-Item $flutterVersionFile -Force -ErrorAction SilentlyContinue
 
     # The vended Flutter resolves its own artifact origins with the shared
     # precedence model (bin\internal\shorebird_dart_sdk.ps1): by default
@@ -145,8 +249,25 @@ function Update-Shorebird {
     Update-Flutter
 
     Push-Location $shorebirdCliDir
-    & $dart pub get
+    # Install exactly the versions and bytes in the checked-in pubspec.lock, so
+    # every install runs the dependencies we tested. The lockfile names pub.dev
+    # as each package's source, so with a mirror (PUB_HOSTED_URL) pub can't use
+    # it at all; resolve those installs as before.
+    $pubGetArgs = @('pub', 'get')
+    if (!$env:PUB_HOSTED_URL -or $env:PUB_HOSTED_URL.TrimEnd('/') -eq 'https://pub.dev') {
+        $pubGetArgs += '--enforce-lockfile'
+    }
+    & $dart @pubGetArgs
+    $pubGetExitCode = $LASTEXITCODE
     Pop-Location
+    if ($pubGetExitCode -eq 65) {
+        Write-Output "Error: Couldn't install the exact packages in Shorebird's pubspec.lock: a pubspec.yaml in $shorebirdRootDir changed, or a downloaded package's hash doesn't match the lockfile. Undo any local changes there (git -C `"$shorebirdRootDir`" status) and run shorebird again. If there are none, report it at https://github.com/shorebirdtech/shorebird/issues."
+        exit $pubGetExitCode
+    }
+    elseif ($pubGetExitCode -ne 0) {
+        Write-Output "Command 'pub get' failed, giving up."
+        exit $pubGetExitCode
+    }
     # pub get may not update pubspec.lock's mtime if dependencies are unchanged,
     # which would cause the pubspec.yaml -gt pubspec.lock check to keep
     # triggering a rebuild on every invocation.
@@ -159,11 +280,31 @@ function Update-Shorebird {
     # avoids executing as much of our code as possible. We do this because running
     # the script here (instead of from the compiled snapshot) invalidates a lot of
     # assumptions we make about the cwd in the shorebird_cli tool.
-    & $dart --verbosity=error --disable-dart-dev --snapshot="$snapshotPath" `
+    #
+    # Compile to a temporary file and move it into place: during
+    # `shorebird upgrade` the running CLI has the old snapshot mapped, so
+    # Windows won't let us overwrite or delete it, only rename it.
+    $snapshotTmpPath = "$snapshotPath.tmp"
+    & $dart --verbosity=error --disable-dart-dev --snapshot="$snapshotTmpPath" `
         --snapshot-kind="app-jit" --packages="$shorebirdRootDir/.dart_tool/package_config.json" `
         --no-enable-mirrors "$shorebirdScript" completion > $null
+    $compileExitCode = $LASTEXITCODE
+    if ($compileExitCode -ne 0) {
+        Write-Output "Compiling shorebird failed, giving up."
+        exit $compileExitCode
+    }
+    # Each old snapshot gets its own name: one moved aside by an earlier
+    # rebuild may still be mapped by a shorebird that hasn't exited.
+    if (Test-Path $snapshotPath) {
+        Move-Item $snapshotPath "$snapshotPath.$([guid]::NewGuid()).old"
+    }
+    Move-Item $snapshotTmpPath $snapshotPath
+    # Old snapshots still mapped are removed by a later rebuild.
+    Remove-Item "$snapshotPath.*.old" -ErrorAction SilentlyContinue
+    Remove-Item "$prebuiltPath.*.old" -ErrorAction SilentlyContinue
 
     Write-Debug "writing $compileKey to $stampPath"
+    Remove-Item $prebuiltStampPath -ErrorAction SilentlyContinue
     Set-Content -Path $stampPath -Value $compileKey
 }
 
@@ -276,14 +417,30 @@ try {
 
 Test-GitInstalled
 
-if (Test-ShorebirdNeedsUpdate) {
-    Update-Shorebird
+# Setup output (its messages, git, flutter --version, pub get) goes to stderr,
+# so stdout is only the command's own: `$(shorebird flutter path)` and `--json`
+# read it. Write-Host would go to stdout under `powershell -File`.
+Push-Location $shorebirdRootDir
+$revision = "$(& { git rev-parse HEAD })".Trim()
+Pop-Location
+if (!(Test-PrebuiltIsCurrent $revision) -and (Test-ShorebirdNeedsUpdate)) {
+    if (!(Install-PrebuiltCli $revision)) {
+        Update-Shorebird | ForEach-Object { [Console]::Error.WriteLine($_) }
+    }
 }
 
 # shorebird.bat runs the snapshot itself, so cmd's arguments reach dart as typed.
 if ($env:SHOREBIRD_SETUP_ONLY) {
-    if ($env:SHOREBIRD_SETUP_ONLY -ceq 'report') { Write-Output "snapshot|$flutterVersion" }
+    if ($env:SHOREBIRD_SETUP_ONLY -ceq 'report') {
+        if (Test-PrebuiltIsCurrent $revision) { Write-Output 'prebuilt|shorebird.exe' }
+        else { Write-Output "snapshot|$flutterVersion" }
+    }
     exit 0
+}
+
+if (Test-PrebuiltIsCurrent $revision) {
+    & $prebuiltPath $shorebirdArgs
+    exit $LASTEXITCODE
 }
 
 & $dart --disable-dart-dev --packages="$shorebirdRootDir\.dart_tool\package_config.json" "$snapshotPath" $shorebirdArgs

@@ -1115,6 +1115,54 @@ Run "aot_tools help" to see global options.
       });
     });
 
+    group('isLinkMetadataSupported', () {
+      void stubHelp(String stdout) {
+        when(
+          () => process.start(
+            any(),
+            any(),
+            workingDirectory: any(named: 'workingDirectory'),
+          ),
+        ).thenAnswer((_) async {
+          final mockProcess = MockProcess();
+          when(() => mockProcess.exitCode).thenAnswer((_) async => 0);
+          when(
+            () => mockProcess.stdout,
+          ).thenAnswer((_) => Stream.value(utf8.encode(stdout)));
+          when(
+            () => mockProcess.stderr,
+          ).thenAnswer((_) => const Stream.empty());
+          return mockProcess;
+        });
+      }
+
+      test('returns true when the command is listed in the help', () async {
+        stubHelp('''
+Available commands:
+  link            Link two aot snapshots.
+  link_metadata   Dumps minimal link stats for inclusion in patch metadata.
+''');
+        await expectLater(
+          runWithOverrides(() => aotTools.isLinkMetadataSupported()),
+          completion(isTrue),
+        );
+      });
+
+      test(
+        'returns false when the command is not listed in the help',
+        () async {
+          stubHelp('''
+Available commands:
+  link            Link two aot snapshots.
+''');
+          await expectLater(
+            runWithOverrides(() => aotTools.isLinkMetadataSupported()),
+            completion(isFalse),
+          );
+        },
+      );
+    });
+
     group('isGeneratePatchDiffBaseSupported', () {
       var stdout = '';
       setUp(() {
@@ -1367,6 +1415,87 @@ Run "aot_tools help <command>" for more information about a command.
           },
         );
 
+        group('obfuscation map', () {
+          // The text `link_metadata --help` prints; other calls print JSON.
+          late String linkMetadataHelp;
+
+          setUp(() {
+            linkMetadataHelp = '';
+            when(
+              () => process.start(
+                any(),
+                any(),
+                workingDirectory: any(named: 'workingDirectory'),
+              ),
+            ).thenAnswer((invocation) async {
+              final args = invocation.positionalArguments[1] as List<String>;
+              final out = args.contains('--help') ? linkMetadataHelp : '{}';
+              final mockProcess = MockProcess();
+              when(() => mockProcess.exitCode).thenAnswer((_) async => 0);
+              when(
+                () => mockProcess.stdout,
+              ).thenAnswer((_) => Stream.value(utf8.encode(out)));
+              when(
+                () => mockProcess.stderr,
+              ).thenAnswer((_) => const Stream.empty());
+              return mockProcess;
+            });
+          });
+
+          /// The aot_tools arguments of each call, after the .dill path.
+          List<List<String>> aotToolsCalls() =>
+              verify(
+                    () => process.start(
+                      any(),
+                      captureAny(),
+                      workingDirectory: any(named: 'workingDirectory'),
+                    ),
+                  ).captured
+                  .cast<List<String>>()
+                  .map((args) => args.skip(1).toList())
+                  .toList();
+
+          test('is passed when link_metadata --help lists the flag', () async {
+            linkMetadataHelp = '--obfuscation-map  The --save-obfuscation-map';
+            await runWithOverrides(
+              () => aotTools.getLinkMetadata(
+                debugDir: '/debug',
+                obfuscationMapPath: '/map.json',
+              ),
+            );
+            expect(aotToolsCalls(), [
+              ['link_metadata', '--help'],
+              ['link_metadata', '--obfuscation-map=/map.json', '/debug'],
+            ]);
+          });
+
+          test(
+            'is left out when link_metadata --help does not list the flag',
+            () async {
+              linkMetadataHelp = 'Usage: aot_tools link_metadata <debug_dir>';
+              await runWithOverrides(
+                () => aotTools.getLinkMetadata(
+                  debugDir: '/debug',
+                  obfuscationMapPath: '/map.json',
+                ),
+              );
+              expect(aotToolsCalls(), [
+                ['link_metadata', '--help'],
+                ['link_metadata', '/debug'],
+              ]);
+            },
+          );
+
+          test('without one, link_metadata --help is not run', () async {
+            await runWithOverrides(
+              () => aotTools.getLinkMetadata(debugDir: '/debug'),
+            );
+            expect(aotToolsCalls(), [
+              ['link_metadata', '/debug'],
+            ]);
+          });
+        });
+
         test(
           'throws FormatException when aot_tools outputs invalid json',
           () async {
@@ -1486,9 +1615,9 @@ Run "aot_tools help <command>" for more information about a command.
             return mockProcess;
           });
 
-          final session = BuildTraceSession(
-            commandStartedAt: DateTime(2023),
-          )..traceFile = traceFile;
+          final session = BuildTraceSession(commandStartedAt: DateTime(2023))
+            ..traceFile = traceFile
+            ..flutterTraces = true;
 
           await runWithOverrides(
             () => aotTools.getVersion(),
@@ -1510,6 +1639,53 @@ Run "aot_tools help <command>" for more information about a command.
             '--trace=${traceFile.path}',
             '--version',
           ]);
+        },
+      );
+
+      test(
+        "omits --trace when the pinned Flutter's aot_tools can't trace",
+        () async {
+          final tempDir = Directory.systemTemp.createTempSync();
+          addTearDown(() => tempDir.deleteSync(recursive: true));
+          final traceFile = File(p.join(tempDir.path, 'trace.json'));
+
+          when(
+            () => process.start(
+              any(),
+              any(),
+              workingDirectory: any(named: 'workingDirectory'),
+            ),
+          ).thenAnswer((_) async {
+            final mockProcess = MockProcess();
+            when(() => mockProcess.exitCode).thenAnswer((_) async => 0);
+            when(
+              () => mockProcess.stdout,
+            ).thenAnswer((_) => Stream.value(utf8.encode('1.2.3')));
+            when(
+              () => mockProcess.stderr,
+            ).thenAnswer((_) => const Stream<List<int>>.empty());
+            return mockProcess;
+          });
+
+          final session = BuildTraceSession(commandStartedAt: DateTime(2023))
+            ..traceFile = traceFile
+            ..flutterTraces = false;
+
+          await runWithOverrides(
+            () => aotTools.getVersion(),
+            traceSession: session,
+          );
+
+          final captured =
+              verify(
+                    () => process.start(
+                      dartBinaryFile.path,
+                      captureAny(),
+                      workingDirectory: any(named: 'workingDirectory'),
+                    ),
+                  ).captured.single
+                  as List<String>;
+          expect(captured, ['aot-tools.dill', '--version']);
         },
       );
 

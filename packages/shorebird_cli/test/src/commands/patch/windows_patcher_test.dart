@@ -1,7 +1,9 @@
+import 'dart:ffi' show Abi;
 import 'dart:io';
 
 import 'package:archive/archive.dart';
 import 'package:args/args.dart';
+import 'package:mason_logger/mason_logger.dart';
 import 'package:mocktail/mocktail.dart';
 import 'package:platform/platform.dart';
 import 'package:scoped_deps/scoped_deps.dart';
@@ -9,6 +11,7 @@ import 'package:shorebird_cli/src/abi.dart';
 import 'package:shorebird_cli/src/archive_analysis/archive_analysis.dart';
 import 'package:shorebird_cli/src/artifact_builder/artifact_builder.dart';
 import 'package:shorebird_cli/src/artifact_manager.dart';
+import 'package:shorebird_cli/src/code_push_client_wrapper.dart';
 import 'package:shorebird_cli/src/commands/commands.dart';
 import 'package:shorebird_cli/src/doctor.dart';
 import 'package:shorebird_cli/src/executables/executables.dart';
@@ -17,9 +20,11 @@ import 'package:shorebird_cli/src/platform/platform.dart';
 import 'package:shorebird_cli/src/release_type.dart';
 import 'package:shorebird_cli/src/shorebird_env.dart';
 import 'package:shorebird_cli/src/validators/validators.dart';
+import 'package:shorebird_code_push_client/shorebird_code_push_client.dart';
 import 'package:test/test.dart';
 
 import '../../helpers.dart';
+import '../../matchers.dart';
 import '../../mocks.dart';
 
 // Behavior shared with LinuxPatcher is tested in desktop_patcher_test.dart;
@@ -27,7 +32,9 @@ import '../../mocks.dart';
 void main() {
   useTempWorkingDirectory();
   group(WindowsPatcher, () {
+    late LocalAbi abi;
     late ArgParser argParser;
+    late CodePushClientWrapper codePushClientWrapper;
     late ArgResults argResults;
     late ArtifactBuilder artifactBuilder;
     late ArtifactManager artifactManager;
@@ -43,7 +50,8 @@ void main() {
       return runScoped(
         body,
         values: {
-          abiRef.overrideWith(() => const TestDesktopAbi()),
+          abiRef.overrideWith(() => abi),
+          codePushClientWrapperRef.overrideWith(() => codePushClientWrapper),
           artifactBuilderRef.overrideWith(() => artifactBuilder),
           artifactManagerRef.overrideWith(() => artifactManager),
           doctorRef.overrideWith(() => doctor),
@@ -58,9 +66,14 @@ void main() {
     setUpAll(() {
       registerFallbackValue(Directory(''));
       registerFallbackValue(File(''));
+      registerFallbackValue(ReleasePlatform.windows);
     });
 
     setUp(() {
+      abi = MockAbi();
+      when(() => abi.current).thenReturn(Abi.windowsX64);
+      when(() => abi.hostArchitecture).thenReturn('x64');
+      codePushClientWrapper = MockCodePushClientWrapper();
       argParser = MockArgParser();
       argResults = MockArgResults();
       artifactBuilder = MockArtifactBuilder();
@@ -69,6 +82,9 @@ void main() {
       doctor = MockDoctor();
       powershell = MockPowershell();
       shorebirdEnv = MockShorebirdEnv();
+      when(
+        () => shorebirdEnv.flutterDirectory,
+      ).thenReturn(Directory.systemTemp.createTempSync());
       windows = MockWindows();
       logger = MockShorebirdLogger();
       when(() => logger.progress(any())).thenReturn(MockProgress());
@@ -87,21 +103,104 @@ void main() {
 
     test('requires minimumSupportedWindowsFlutterVersion', () {
       expect(
-        patcher.minimumFlutterVersion,
+        runWithOverrides(() => patcher.minimumFlutterVersion),
         minimumSupportedWindowsFlutterVersion,
       );
     });
 
     test('identifies as the windows release type', () {
       expect(patcher.releaseType, ReleaseType.windows);
-      expect(
-        runWithOverrides(() => patcher.primaryReleaseArtifactArch),
-        primaryWindowsReleaseArtifactArch,
+      runWithOverrides(() {
+        expect(patcher.patchArch, Arch.x86_64);
+        expect(
+          patcher.primaryReleaseArtifactArch,
+          primaryWindowsReleaseArtifactArch,
+        );
+        expect(patcher.supplementaryReleaseArtifactArch, 'windows_supplement');
+      });
+    });
+
+    group('on an arm64 machine', () {
+      setUp(() {
+        when(() => abi.current).thenReturn(Abi.windowsArm64);
+        when(() => abi.hostArchitecture).thenReturn('arm64');
+      });
+
+      test('patches the arm64 build of the release', () {
+        runWithOverrides(() {
+          expect(patcher.patchArch, Arch.arm64);
+          expect(patcher.primaryReleaseArtifactArch, 'win_archive_aarch64');
+          expect(
+            patcher.supplementaryReleaseArtifactArch,
+            'windows_supplement_aarch64',
+          );
+          expect(
+            patcher.minimumFlutterVersion,
+            minimumSupportedWindowsArm64FlutterVersion,
+          );
+        });
+      });
+    });
+
+    group('prepareForRelease', () {
+      final release = Release(
+        id: 7,
+        appId: 'app-id',
+        version: '1.0.0+1',
+        flutterRevision: 'rev',
+        flutterVersion: '3.47.9',
+        platforms: const {},
+        createdAt: DateTime(2026),
+        updatedAt: DateTime(2026),
       );
-      expect(
-        runWithOverrides(() => patcher.supplementaryReleaseArtifactArch),
-        'windows_supplement',
-      );
+
+      setUp(() {
+        when(() => abi.current).thenReturn(Abi.windowsArm64);
+        when(() => abi.hostArchitecture).thenReturn('arm64');
+      });
+
+      test('passes when the release has a build for this arch', () async {
+        when(
+          () => codePushClientWrapper.maybeGetReleaseArtifact(
+            appId: 'app-id',
+            releaseId: 7,
+            arch: 'win_archive_aarch64',
+            platform: ReleasePlatform.windows,
+          ),
+        ).thenAnswer((_) async => MockReleaseArtifact());
+
+        await runWithOverrides(
+          () => patcher.prepareForRelease(appId: 'app-id', release: release),
+        );
+      });
+
+      test('exits when the release has no build for this arch', () async {
+        when(
+          () => codePushClientWrapper.maybeGetReleaseArtifact(
+            appId: any(named: 'appId'),
+            releaseId: any(named: 'releaseId'),
+            arch: any(named: 'arch'),
+            platform: any(named: 'platform'),
+          ),
+        ).thenAnswer((_) async => null);
+
+        await expectLater(
+          () => runWithOverrides(
+            () => patcher.prepareForRelease(appId: 'app-id', release: release),
+          ),
+          exitsWithError(
+            message:
+                'Release 1.0.0+1 has no Windows arm64 build to patch. Flutter '
+                'builds Windows apps for the machine it runs on, so this arm64 '
+                'machine can only patch an arm64 build.',
+            hint:
+                'Run `shorebird release windows` on this machine for version '
+                "1.0.0+1 first, or patch on a machine of the release's "
+                'architecture.',
+            exitCode: ExitCode.software,
+          ),
+        );
+      });
     });
 
     test('validates with the windows validators on windows', () {

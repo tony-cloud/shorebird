@@ -1,5 +1,6 @@
 import 'dart:io';
 
+import 'package:archive/archive_io.dart';
 import 'package:args/args.dart';
 import 'package:args/command_runner.dart';
 import 'package:collection/collection.dart';
@@ -8,6 +9,7 @@ import 'package:mason_logger/mason_logger.dart';
 import 'package:meta/meta.dart';
 import 'package:scoped_deps/scoped_deps.dart';
 import 'package:shorebird_cli/src/api_error_exit.dart';
+import 'package:shorebird_cli/src/command_error.dart';
 import 'package:shorebird_cli/src/common_arguments.dart';
 import 'package:shorebird_cli/src/extensions/arg_results.dart';
 import 'package:shorebird_cli/src/interactive_mode.dart' as interactive_mode;
@@ -22,6 +24,12 @@ import 'package:shorebird_code_push_client/shorebird_code_push_client.dart';
 
 /// Signature for a function which takes a path to a zip file.
 typedef UnzipFn = Future<void> Function(String zipFilePath, String outputDir);
+
+/// An [UnzipFn] that extracts [zipFilePath] into [outputDir], checking each
+/// entry's checksum so a damaged zip throws an `ArchiveException` at the first
+/// damaged entry. Entries extracted before it stay on disk.
+Future<void> extractVerifiedZip(String zipFilePath, String outputDir) =>
+    extractFileToDisk(zipFilePath, outputDir, verify: true);
 
 /// Signature for a function which builds a [CodePushClient].
 typedef CodePushClientBuilder =
@@ -64,6 +72,24 @@ abstract class ShorebirdCommand extends Command<int> {
   /// the failure hint is skipped, since the command reports its own errors,
   /// and the upgrade notice goes to stderr.
   bool get reservesStdout => false;
+
+  /// Whether this command may use the Flutter `bin/internal/flutter.version`
+  /// pins, so the command runner installs it first if it isn't installed.
+  ///
+  /// False for commands that install the Flutter they use themselves (a
+  /// release or patch builds with the Flutter it resolves) or use none, so
+  /// CI building with `--flutter-version` never downloads a Flutter it
+  /// doesn't build with.
+  bool get usesPinnedFlutter => true;
+
+  /// Whether the command runner, after this command, prunes unused caches
+  /// and checks for a newer Shorebird, printing a notice when there is one.
+  ///
+  /// False for a run that has to stay fast and quiet: the `flutter` and
+  /// `dart` shims in `bin/` run a command before every Flutter call, and the
+  /// update check fetches from git. Read after the command ran, so it may
+  /// depend on the command's arguments.
+  bool get runsUpkeep => true;
 
   /// The subcommand that runs when this command is given none, such as
   /// `whoami` for a bare `shorebird account`, or null to print usage as
@@ -306,12 +332,12 @@ Valid platforms: $validPlatformNames''',
     JsonErrorCode code = JsonErrorCode.usageError,
     int? exitCode,
   }) {
-    if (isJsonMode) {
-      emitJsonError(code: code, message: message, hint: hint);
-    } else {
-      logger.err(message);
-      if (hint != null) logger.info(hint);
-    }
+    reportCommandError(
+      command: fullCommandName,
+      message: message,
+      hint: hint,
+      code: code,
+    );
     return exitCode ?? ExitCode.usage.code;
   }
 
@@ -371,10 +397,11 @@ Valid platforms: $validPlatformNames''',
   /// [code] and [message], and its exit code is returned for the caller to
   /// return from `run`. A failed API call ([ApiErrorExit]) adds the server's
   /// message to [message] and reports its error code and details, as
-  /// [reportApiError] does. The failure is reported here rather than in the
-  /// command runner, so the runner never sees it and doesn't emit a second
-  /// envelope. Otherwise the [ProcessExit] is rethrown, and the error the
-  /// call already logged stands.
+  /// [reportApiError] does. A [CommandError] is reported with its own message
+  /// and hint, which say more than [message]. The failure is reported here
+  /// rather than in the command runner, so the runner never sees it and
+  /// doesn't emit a second envelope. Otherwise the [ProcessExit] is
+  /// rethrown, and the error the call already logged stands.
   ///
   /// [body] typically assigns `late final` locals that the caller reads once
   /// this returns null.
@@ -393,6 +420,10 @@ Valid platforms: $validPlatformNames''',
     } on ApiErrorExit catch (e) {
       if (!isJsonMode) rethrow;
       return reportApiError(e.error, message: message, code: code);
+    } on CommandError catch (e) {
+      if (!isJsonMode) rethrow;
+      e.report(command: fullCommandName);
+      return e.exitCode;
     } on ProcessExit catch (e) {
       if (!isJsonMode) rethrow;
       emitJsonError(code: code, message: message);

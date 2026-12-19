@@ -3,6 +3,7 @@
 
 import 'package:meta/meta.dart';
 import 'package:shorebird_code_push_protocol/model_helpers.dart';
+import 'package:shorebird_code_push_protocol/src/models/flutter_revision_issue.dart';
 import 'package:shorebird_code_push_protocol/src/models/release_platform.dart';
 import 'package:shorebird_code_push_protocol/src/models/release_platform_details.dart';
 import 'package:shorebird_code_push_protocol/src/models/release_status.dart';
@@ -27,6 +28,9 @@ class Release {
     this.selectionProtocol = 1,
     @Deprecated('Use platforms instead.') this.platformStatuses,
     this.notes,
+    this.flutterRevisionIssue,
+    this.supportsAssets = false,
+    this.patchGroups = const [],
   });
 
   /// Converts a `Map<String, dynamic>` to a [Release].
@@ -58,6 +62,12 @@ class Release {
         createdAt: DateTime.parse(json['created_at'] as String),
         updatedAt: DateTime.parse(json['updated_at'] as String),
         notes: json['notes'] as String?,
+        flutterRevisionIssue: FlutterRevisionIssue.maybeFromJson(
+          json['flutter_revision_issue'] as Map<String, dynamic>?,
+        ),
+        supportsAssets: (json['supports_assets'] as bool?) ?? false,
+        patchGroups:
+            (json['patch_groups'] as List?)?.cast<String>() ?? const [],
       ),
     );
   }
@@ -112,6 +122,20 @@ class Release {
   /// Freeform notes associated with the release, if any.
   final String? notes;
 
+  /// A known problem with the Flutter revision a release was built on,
+  /// which Shorebird marked bad. Absent from a release whose revision has
+  /// no mark. A mark names the platforms it affects; a release on none of
+  /// them is not affected.
+  final FlutterRevisionIssue? flutterRevisionIssue;
+
+  /// Whether over-the-air Flutter asset patching is enabled for this
+  /// release.
+  final bool supportsAssets;
+
+  /// Names of the patch groups this release belongs to, sorted
+  /// alphabetically.
+  final List<String> patchGroups;
+
   /// Converts a [Release] to a `Map<String, dynamic>`.
   Map<String, dynamic> toJson() {
     return {
@@ -131,6 +155,9 @@ class Release {
       'created_at': createdAt.toUtc().toIso8601String(),
       'updated_at': updatedAt.toUtc().toIso8601String(),
       'notes': ?notes,
+      'flutter_revision_issue': ?flutterRevisionIssue?.toJson(),
+      'supports_assets': supportsAssets,
+      'patch_groups': patchGroups,
     };
   }
 
@@ -148,6 +175,9 @@ class Release {
     createdAt,
     updatedAt,
     notes,
+    flutterRevisionIssue,
+    supportsAssets,
+    listHash(patchGroups),
   ]);
 
   @override
@@ -165,6 +195,9 @@ class Release {
         mapsEqual(platforms, other.platforms) &&
         createdAt == other.createdAt &&
         updatedAt == other.updatedAt &&
-        notes == other.notes;
+        notes == other.notes &&
+        flutterRevisionIssue == other.flutterRevisionIssue &&
+        supportsAssets == other.supportsAssets &&
+        listsEqual(patchGroups, other.patchGroups);
   }
 }

@@ -24,7 +24,8 @@ class NativeZipValidator {
   }
 
   /// Rejects unreadable, encrypted, inconsistent, or unsupported file records.
-  void validateEntry(
+  /// Returns the byte offset immediately after the validated record.
+  int validateEntry(
     InputFileStream input,
     ZipDirectory directory,
     ZipFileHeader header, {
@@ -63,38 +64,50 @@ class NativeZipValidator {
       invalid();
     }
     final extra = local.readBytes(extraLength);
-    if (compressedSize == 0xffffffff || uncompressedSize == 0xffffffff) {
-      var foundZip64 = false;
-      while (extra.length >= 4) {
-        final id = extra.readUint16();
-        final length = extra.readUint16();
-        if (length > extra.length) invalid();
-        final field = extra.readBytes(length);
-        if (id != 1) continue;
-        if (uncompressedSize == 0xffffffff) {
-          if (field.length < 8) invalid();
-          uncompressedSize = field.readUint64();
-        }
-        if (compressedSize == 0xffffffff) {
-          if (field.length < 8) invalid();
-          compressedSize = field.readUint64();
-        }
-        foundZip64 = true;
-        break;
+    var zip64 = false;
+    while (extra.length >= 4) {
+      final id = extra.readUint16();
+      final length = extra.readUint16();
+      if (length > extra.length) invalid();
+      final field = extra.readBytes(length);
+      if (id != 1) continue;
+      zip64 = true;
+      if (uncompressedSize == 0xffffffff) {
+        if (field.length < 8) invalid();
+        uncompressedSize = field.readUint64();
       }
-      if (!foundZip64) invalid();
+      if (compressedSize == 0xffffffff) {
+        if (field.length < 8) invalid();
+        compressedSize = field.readUint64();
+      }
+      break;
     }
+    if (!zip64 &&
+        (compressedSize == 0xffffffff || uncompressedSize == 0xffffffff)) {
+      invalid();
+    }
+    var recordEnd = dataOffset + header.compressedSize;
     final hasDescriptor = flags & 8 != 0;
     if (hasDescriptor) {
-      final descriptorOffset = dataOffset + header.compressedSize;
-      if (descriptorOffset + 12 > directory.centralDirectoryOffset) invalid();
-      final descriptor = input.subset(position: descriptorOffset);
-      final signatureOrCrc = descriptor.readUint32();
-      if (signatureOrCrc == 0x08074b50 &&
-          descriptorOffset + 16 > directory.centralDirectoryOffset) {
-        invalid();
+      // ZipFile takes sizes from the central directory, so inspect the
+      // descriptor itself before accepting either copy.
+      int? descriptorEnd({required bool signed}) {
+        final end = recordEnd + (signed ? 8 : 4) + (zip64 ? 16 : 8);
+        if (end > directory.centralDirectoryOffset) return null;
+        final descriptor = input.subset(position: recordEnd);
+        if (signed && descriptor.readUint32() != 0x08074b50) return null;
+        if (descriptor.readUint32() != header.crc32) return null;
+        int readSize() =>
+            zip64 ? descriptor.readUint64() : descriptor.readUint32();
+        return readSize() == header.compressedSize &&
+                readSize() == header.uncompressedSize
+            ? end
+            : null;
       }
-      // The archive library reads the descriptor into these fields.
+
+      final end = descriptorEnd(signed: false) ?? descriptorEnd(signed: true);
+      if (end == null) invalid();
+      recordEnd = end;
       if ((crc != 0 && crc != header.crc32) ||
           (compressedSize != 0 && compressedSize != header.compressedSize) ||
           (uncompressedSize != 0 &&
@@ -115,5 +128,6 @@ class NativeZipValidator {
         file.getStream(decompress: false).length != header.compressedSize) {
       invalid();
     }
+    return recordEnd;
   }
 }

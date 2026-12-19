@@ -25,11 +25,11 @@ import 'package:shorebird_cli/src/executables/executables.dart';
 import 'package:shorebird_cli/src/logging/logging.dart';
 import 'package:shorebird_cli/src/platform.dart' as cli_platform;
 import 'package:shorebird_cli/src/platform/platform.dart';
+import 'package:shorebird_cli/src/release_artifact_source.dart';
 import 'package:shorebird_cli/src/release_type.dart';
 import 'package:shorebird_cli/src/security_profile.dart';
 import 'package:shorebird_cli/src/shorebird_env.dart';
 import 'package:shorebird_cli/src/shorebird_flutter.dart';
-import 'package:shorebird_code_push_client/shorebird_code_push_client.dart';
 import 'package:test/test.dart';
 
 import '../helpers.dart';
@@ -76,10 +76,7 @@ class _IosReleaser extends Releaser {
   }) async => '1.2.3+4';
 
   @override
-  Future<void> uploadReleaseArtifacts({
-    required Release release,
-    required String appId,
-  }) async {}
+  Future<List<ReleaseArtifactSource>> releaseArtifactSources() async => [];
 }
 
 void main() {
@@ -315,12 +312,8 @@ void pipelineTests(String targetOS, String targetArch) {
   Future<void> release({bool full = true, bool structural = false}) async {
     yaml = policy(full: full, structural: structural);
     await scoped(() => releaser.runReleaseBuild((_, _) async {}));
-    final manifest = readManifest()
-      ..addAll({'release_id': releaseId, 'app_build_id': releaseVersion});
-    File(
-      p.join(getSupplement().path, IosBytecodeBuilder.manifestFileName),
-    ).writeAsStringSync(jsonEncode(manifest));
-    releaseArchive = writeCompiledRelease(manifest);
+    releaser.stampSupplement(getSupplement(), releaseId, releaseVersion);
+    releaseArchive = writeCompiledRelease(readManifest());
     patcher.releaseSupplementDirectory = getSupplement();
     yaml = policy(full: full, structural: structural, patch: true);
     compilations.clear();
@@ -466,6 +459,7 @@ void pipelineTests(String targetOS, String targetArch) {
     });
     when(
       () => builder.buildIpa(
+        releaseSupplementDir: any(named: 'releaseSupplementDir'),
         codesign: any(named: 'codesign'),
         flavor: any(named: 'flavor'),
         target: any(named: 'target'),
@@ -481,6 +475,7 @@ void pipelineTests(String targetOS, String targetArch) {
     when(
       () => builder.buildMacos(
         codesign: any(named: 'codesign'),
+        releaseSupplementDir: any(named: 'releaseSupplementDir'),
         flavor: any(named: 'flavor'),
         target: any(named: 'target'),
         args: any(named: 'args'),

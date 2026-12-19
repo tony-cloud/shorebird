@@ -32,6 +32,7 @@ import 'package:shorebird_cli/src/os/os.dart';
 import 'package:shorebird_cli/src/patch_diff_checker.dart';
 import 'package:shorebird_cli/src/platform/platform.dart';
 import 'package:shorebird_cli/src/pubspec_editor.dart';
+import 'package:shorebird_cli/src/release_build_check.dart';
 import 'package:shorebird_cli/src/shorebird_android_artifacts.dart';
 import 'package:shorebird_cli/src/shorebird_artifacts.dart';
 import 'package:shorebird_cli/src/shorebird_cli_command_runner.dart';
@@ -40,6 +41,7 @@ import 'package:shorebird_cli/src/shorebird_flutter.dart';
 import 'package:shorebird_cli/src/shorebird_process.dart';
 import 'package:shorebird_cli/src/shorebird_validator.dart';
 import 'package:shorebird_cli/src/shorebird_version.dart';
+import 'package:shorebird_cli/src/symbols/symbol_extractor.dart';
 import 'package:shorebird_cli/src/validators/validators.dart';
 import 'package:shorebird_code_push_client/shorebird_code_push_client.dart';
 
@@ -168,6 +170,8 @@ class MockPubspecEditor extends Mock implements PubspecEditor {}
 
 class MockRelease extends Mock implements Release {}
 
+class MockReleaseBuildCheck extends Mock implements ReleaseBuildCheck {}
+
 class MockReleaser extends Mock implements Releaser {}
 
 class MockReleaseArtifact extends Mock implements ReleaseArtifact {}
@@ -200,6 +204,8 @@ class MockShorebirdYaml extends Mock implements ShorebirdYaml {}
 class MockStdin extends Mock implements Stdin {}
 
 class MockStdout extends Mock implements Stdout {}
+
+class MockSymbolExtractor extends Mock implements SymbolExtractor {}
 
 class MockValidator extends Mock implements Validator {}
 

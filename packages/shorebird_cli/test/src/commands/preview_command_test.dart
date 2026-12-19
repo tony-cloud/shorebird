@@ -631,7 +631,7 @@ void main() {
           ),
         ).thenAnswer((_) async {});
         when(
-          () => adb.clearAppData(
+          () => adb.uninstallApp(
             package: any(named: 'package'),
             deviceId: any(named: 'deviceId'),
           ),
@@ -1082,6 +1082,7 @@ void main() {
           ).called(1);
           // The partial .aab must not be mistaken for a cached download.
           expect(File(aabPath()).existsSync(), isFalse);
+          expect(previewDirectory.listSync(), isEmpty);
         });
 
         test('preserves an AAB cached by another download', () async {
@@ -1109,6 +1110,65 @@ void main() {
 
           expect(File(aabPath()).readAsBytesSync(), artifactBytes);
         });
+      });
+
+      test(
+        'replaces a zero-byte cached aab instead of treating it as a cache hit',
+        () async {
+          File(aabPath()).createSync(recursive: true);
+          when(
+            () => artifactManager.extractZip(
+              zipFile: any(named: 'zipFile'),
+              outputDirectory: any(named: 'outputDirectory'),
+            ),
+          ).thenAnswer(setupAndroidShorebirdYaml);
+          when(
+            () => artifactManager.downloadPresignedArtifact(
+              any(),
+              expectedSize: 3,
+              message: any(named: 'message'),
+              outputPath: any(named: 'outputPath'),
+            ),
+          ).thenAnswer((invocation) async {
+            final outputPath = invocation.namedArguments[#outputPath] as String;
+            return File(outputPath)..writeAsStringSync('fresh-aab');
+          });
+
+          final result = await runWithOverrides(command.run);
+
+          expect(result, equals(ExitCode.success.code));
+          expect(File(aabPath()).readAsStringSync(), equals('fresh-aab'));
+          verify(
+            () => artifactManager.downloadPresignedArtifact(
+              releaseArtifactUrl,
+              expectedSize: 3,
+              message: 'Downloading app',
+              outputPath: any(named: 'outputPath'),
+            ),
+          ).called(1);
+        },
+      );
+
+      test('reuses a non-empty cached aab without downloading', () async {
+        await createAabFile(channel: null);
+        when(
+          () => artifactManager.extractZip(
+            zipFile: any(named: 'zipFile'),
+            outputDirectory: any(named: 'outputDirectory'),
+          ),
+        ).thenAnswer(setupAndroidShorebirdYaml);
+
+        final result = await runWithOverrides(command.run);
+
+        expect(result, equals(ExitCode.success.code));
+        verifyNever(
+          () => artifactManager.downloadPresignedArtifact(
+            any(),
+            expectedSize: 3,
+            message: any(named: 'message'),
+            outputPath: any(named: 'outputPath'),
+          ),
+        );
       });
 
       group('when unable to find shorebird.yaml', () {
@@ -1217,7 +1277,7 @@ void main() {
         });
       });
 
-      group('when clearing app data fails', () {
+      group('when uninstalling the app fails', () {
         setUp(() {
           when(
             () => artifactManager.extractZip(
@@ -1228,14 +1288,17 @@ void main() {
 
           final exception = Exception('oops');
           when(
-            () => adb.clearAppData(package: any(named: 'package')),
+            () => adb.uninstallApp(package: any(named: 'package')),
           ).thenThrow(exception);
         });
 
         test('exits with code 70', () async {
           final result = await runWithOverrides(command.run);
           expect(result, equals(ExitCode.software.code));
-          verify(() => adb.clearAppData(package: packageName)).called(1);
+          verify(() => adb.uninstallApp(package: packageName)).called(1);
+          verifyNever(
+            () => bundletool.installApks(apks: any(named: 'apks')),
+          );
         });
       });
 
@@ -1293,7 +1356,8 @@ void main() {
         await runWithOverrides(command.run);
 
         verifyInOrder([
-          () => adb.clearAppData(package: packageName),
+          () => adb.uninstallApp(package: packageName),
+          () => bundletool.installApks(apks: apksPath()),
           () => adb.latestLogTimestamp(),
           () => adb.startApp(package: packageName),
           () => adb.logcat(filter: 'flutter', since: logTimestamp),
@@ -1571,6 +1635,34 @@ void main() {
                   as String Function(AppMetadata);
           expect(captured(app), equals(app.displayName));
           verify(() => codePushClientWrapper.getApps()).called(1);
+        });
+
+        test('shows the app id of apps that share a display name', () async {
+          final twin = MockAppMetadata();
+          final other = MockAppMetadata();
+          when(() => twin.appId).thenReturn('twin-app-id');
+          when(() => twin.displayName).thenReturn(app.displayName);
+          when(() => other.appId).thenReturn('other-app-id');
+          when(() => other.displayName).thenReturn('Other App');
+          when(
+            () => codePushClientWrapper.getApps(),
+          ).thenAnswer((_) async => [app, twin, other]);
+
+          await runWithOverrides(command.run);
+
+          final display =
+              verify(
+                    () => logger.chooseOne<AppMetadata>(
+                      any(),
+                      choices: any(named: 'choices'),
+                      display: captureAny(named: 'display'),
+                      hint: any(named: 'hint'),
+                    ),
+                  ).captured.single
+                  as String Function(AppMetadata);
+          expect(display(app), equals('${app.displayName} ($appId)'));
+          expect(display(twin), equals('${app.displayName} (twin-app-id)'));
+          expect(display(other), equals('Other App'));
         });
       });
 
@@ -2069,6 +2161,9 @@ void main() {
               ),
             ).called(1);
             verify(
+              () => logger.info(PreviewCommand.iosSimulatorNotSupportedMessage),
+            ).called(1);
+            verify(
               () => iosDeploy.installAndLaunchApp(
                 bundlePath: iosRunnerPath(),
                 deviceId: 'not-a-device-id',
@@ -2099,6 +2194,9 @@ void main() {
               bundlePath: any(named: 'bundlePath'),
               deviceId: any(named: 'deviceId'),
             ),
+          );
+          verifyNever(
+            () => logger.info(PreviewCommand.iosSimulatorNotSupportedMessage),
           );
         });
       });
@@ -2286,6 +2384,9 @@ void main() {
               bundlePath: any(named: 'bundlePath'),
               deviceId: any(named: 'deviceId'),
             ),
+          ).called(1);
+          verify(
+            () => logger.info(PreviewCommand.iosSimulatorNotSupportedMessage),
           ).called(1);
         });
       });
@@ -2736,7 +2837,10 @@ void main() {
               releaseArtifactUrl,
               expectedSize: 3,
               message: 'Downloading app',
-              outputPath: any(named: 'outputPath'),
+              outputPath: any(
+                named: 'outputPath',
+                that: startsWith(previewDirectory.path),
+              ),
             ),
           ).called(1);
           verify(
@@ -3384,6 +3488,9 @@ void main() {
         shorebirdProcess = MockShorebirdProcess();
         process = MockProcess();
         windowsMock = MockWindows();
+        when(
+          () => shorebirdEnv.flutterDirectory,
+        ).thenReturn(Directory.systemTemp.createTempSync());
 
         platform = platform.copyWith(operatingSystem: NativePlatform.windows);
         when(
@@ -3441,6 +3548,14 @@ void main() {
       });
 
       test('selects the native ARM64 archive for preview', () async {
+        when(
+          () => codePushClientWrapper.maybeGetReleaseArtifact(
+            appId: appId,
+            releaseId: releaseId,
+            arch: 'win_archive_aarch64',
+            platform: ReleasePlatform.windows,
+          ),
+        ).thenAnswer((_) async => windowsReleaseArtifact);
         when(
           () => codePushClientWrapper.getReleaseArtifact(
             appId: any(named: 'appId'),
@@ -3517,7 +3632,10 @@ void main() {
               releaseArtifactUrl,
               expectedSize: 3,
               message: 'Downloading app',
-              outputPath: any(named: 'outputPath'),
+              outputPath: any(
+                named: 'outputPath',
+                that: startsWith(previewDirectory.path),
+              ),
             ),
           ).called(1);
           verify(
@@ -3583,6 +3701,34 @@ void main() {
           expect(yaml.readAsBytesSync(), utf8.encode(previewYaml()));
           verify(() => progress.fail(stableTrackMismatch)).called(1);
           verifyNever(() => shorebirdProcess.start(any(), any()));
+        },
+      );
+
+      test(
+        'previews a validated x64 release on Arm when no Arm build exists',
+        () async {
+          when(
+            () => codePushClientWrapper.maybeGetReleaseArtifact(
+              appId: appId,
+              releaseId: releaseId,
+              arch: 'win_archive_aarch64',
+              platform: ReleasePlatform.windows,
+            ),
+          ).thenAnswer((_) async => null);
+          final result = await runWithOverrides(
+            command.run,
+            processAbi: const TestDesktopAbi(Abi.windowsArm64),
+          );
+          expect(result, equals(ExitCode.success.code));
+          verify(
+            () => codePushClientWrapper.getReleaseArtifact(
+              appId: appId,
+              releaseId: releaseId,
+              arch: primaryWindowsReleaseArtifactArch,
+              platform: ReleasePlatform.windows,
+            ),
+          ).called(1);
+          verify(() => shorebirdProcess.start(executablePath(), [])).called(1);
         },
       );
 
@@ -3874,7 +4020,7 @@ void main() {
             ),
           ).thenAnswer((_) async {});
           when(
-            () => adb.clearAppData(
+            () => adb.uninstallApp(
               package: any(named: 'package'),
               deviceId: any(named: 'deviceId'),
             ),
@@ -3909,6 +4055,12 @@ void main() {
           final exitCode = await runWithOverrides(command.run);
           expect(exitCode, equals(ExitCode.success.code));
 
+          verify(
+            () => adb.uninstallApp(
+              package: androidPackageName,
+              deviceId: deviceId,
+            ),
+          ).called(1);
           verify(
             () => bundletool.installApks(
               apks: any(named: 'apks'),

@@ -1,4 +1,4 @@
-// cspell:words revis precaches ENOTEMPTY
+// cspell:words revis precaches ENOTEMPTY refspec
 import 'dart:convert';
 import 'dart:io';
 
@@ -14,6 +14,7 @@ import 'package:shorebird_cli/src/cache_pruning.dart';
 import 'package:shorebird_cli/src/executables/executables.dart';
 import 'package:shorebird_cli/src/logging/logging.dart';
 import 'package:shorebird_cli/src/platform.dart';
+import 'package:shorebird_cli/src/release_type.dart';
 import 'package:shorebird_cli/src/shorebird_env.dart';
 import 'package:shorebird_cli/src/shorebird_flutter.dart';
 import 'package:shorebird_cli/src/shorebird_process.dart';
@@ -32,6 +33,8 @@ void main() {
     const flutterRevision = 'flutter-revision';
     late Directory shorebirdRoot;
     late Directory flutterDirectory;
+    late Directory refsDirectory;
+    late Directory pinsDirectory;
     late Git git;
     late ShorebirdLogger logger;
     late TestNativePlatform platform;
@@ -56,6 +59,10 @@ void main() {
         },
       );
     }
+
+    setUpAll(() {
+      registerFallbackValue(Directory(''));
+    });
 
     setUp(() {
       shorebirdRoot = Directory.systemTemp.createTempSync();
@@ -88,8 +95,12 @@ void main() {
         () => git.checkout(
           directory: any(named: 'directory'),
           revision: any(named: 'revision'),
+          branch: any(named: 'branch'),
         ),
       ).thenAnswer((_) async => {});
+      when(
+        () => git.currentBranch(directory: any(named: 'directory')),
+      ).thenAnswer((_) async => ShorebirdFlutter.flutterBranchName);
       when(
         () => git.fetch(directory: any(named: 'directory')),
       ).thenAnswer((_) async {});
@@ -120,6 +131,11 @@ void main() {
         final cache = shorebirdEnv.flutterCacheDirectory;
         return Directory(p.join(cache.path, revision));
       });
+      refsDirectory = Directory(p.join(shorebirdRoot.path, 'flutter-refs'))
+        ..createSync();
+      when(() => shorebirdEnv.flutterRefsDirectory).thenReturn(refsDirectory);
+      pinsDirectory = Directory(p.join(shorebirdRoot.path, 'flutter_pins'));
+      when(() => shorebirdEnv.flutterPinsDirectory).thenReturn(pinsDirectory);
       when(() => shorebirdEnv.flutterGitUrl).thenReturn(flutterGitUrl);
       when(() => shorebirdEnv.flutterRevision).thenReturn(flutterRevision);
       when(
@@ -141,6 +157,7 @@ void main() {
           'flutter',
           any(that: contains('precache')),
           workingDirectory: any(named: 'workingDirectory'),
+          environment: any(named: 'environment'),
         ),
       ).thenAnswer((_) async => precacheProcessResult);
       when(
@@ -210,30 +227,71 @@ void main() {
     });
 
     group('precacheArgs', () {
+      List<String> argsFor(Set<FlutterArtifacts> artifacts) =>
+          runWithOverrides(() => shorebirdFlutter.precacheArgs(artifacts));
+
+      test('fetches only the universal artifacts for Android', () {
+        expect(argsFor({FlutterArtifacts.android}), ['--universal']);
+        expect(argsFor({}), ['--universal']);
+      });
+
+      test('fetches the internal Android artifacts only when asked', () {
+        expect(
+          argsFor({
+            FlutterArtifacts.android,
+            FlutterArtifacts.androidLegacyFlutterJar,
+          }),
+          ['--universal', '--android'],
+        );
+      });
+
       group('when running on macOS', () {
         setUp(() {
           platform = platform.copyWith(operatingSystem: NativePlatform.macOS);
         });
 
-        test('includes ios in platform list', () async {
+        test('fetches iOS when asked', () {
+          expect(argsFor({FlutterArtifacts.ios}), ['--universal', '--ios']);
+        });
+
+        test('fetches both for the host by default', () {
           expect(
-            runWithOverrides(() => shorebirdFlutter.precacheArgs),
-            contains('--ios'),
+            runWithOverrides(
+              () => shorebirdFlutter.precacheArgs(FlutterArtifacts.forHost),
+            ),
+            ['--universal', '--ios'],
           );
         });
       });
 
       group('when not running on macOS', () {
-        setUp(() {
-          platform = platform.copyWith(operatingSystem: NativePlatform.linux);
-        });
-
-        test('does not include ios in platform list', () {
+        test('never fetches iOS', () {
+          expect(argsFor({FlutterArtifacts.ios}), ['--universal']);
           expect(
-            runWithOverrides(() => shorebirdFlutter.precacheArgs),
-            isNot(contains('--ios')),
+            runWithOverrides(() => FlutterArtifacts.forHost),
+            {FlutterArtifacts.android},
           );
         });
+      });
+    });
+
+    group(FlutterArtifacts, () {
+      test('forReleaseType fetches only the platform being built', () {
+        expect(FlutterArtifacts.forReleaseType(ReleaseType.android), {
+          FlutterArtifacts.android,
+        });
+        expect(FlutterArtifacts.forReleaseType(ReleaseType.aar), {
+          FlutterArtifacts.android,
+        });
+        expect(FlutterArtifacts.forReleaseType(ReleaseType.ios), {
+          FlutterArtifacts.ios,
+        });
+        expect(FlutterArtifacts.forReleaseType(ReleaseType.iosFramework), {
+          FlutterArtifacts.ios,
+        });
+        expect(FlutterArtifacts.forReleaseType(ReleaseType.linux), isEmpty);
+        expect(FlutterArtifacts.forReleaseType(ReleaseType.macos), isEmpty);
+        expect(FlutterArtifacts.forReleaseType(ReleaseType.windows), isEmpty);
       });
     });
 
@@ -312,6 +370,38 @@ All Settings:
     });
 
     group('getSystemVersion', () {
+      late String guard;
+
+      setUp(() {
+        when(() => shorebirdEnv.shorebirdRoot).thenReturn(shorebirdRoot);
+        guard = p.join(shorebirdRoot.path, 'bin');
+        platform = platform.copyWith(environment: {});
+        when(
+          () => process.run(
+            'flutter',
+            ['--version'],
+            useVendedFlutter: false,
+            environment: any(named: 'environment'),
+          ),
+        ).thenAnswer((_) async => versionProcessResult);
+      });
+
+      void verifyRan(String guard) => verify(
+        () => process.run(
+          'flutter',
+          ['--version'],
+          useVendedFlutter: false,
+          environment: {'SHOREBIRD_FLUTTER_SHIM_GUARD': guard},
+        ),
+      ).called(1);
+
+      test('adds the shims it inherited a guard from', () async {
+        platform = platform.copyWith(
+          environment: {'SHOREBIRD_FLUTTER_SHIM_GUARD': '/other/bin'},
+        );
+        await runWithOverrides(shorebirdFlutter.getSystemVersion);
+        verifyRan('/other/bin:$guard');
+      });
       test(
         'throws ProcessException when process exits with non-zero code',
         () async {
@@ -324,10 +414,7 @@ All Settings:
             runWithOverrides(shorebirdFlutter.getSystemVersion),
             throwsA(isA<ProcessException>()),
           );
-          verify(
-            () =>
-                process.run('flutter', ['--version'], useVendedFlutter: false),
-          ).called(1);
+          verifyRan(guard);
         },
       );
 
@@ -337,9 +424,7 @@ All Settings:
           runWithOverrides(shorebirdFlutter.getSystemVersion),
           completion(isNull),
         );
-        verify(
-          () => process.run('flutter', ['--version'], useVendedFlutter: false),
-        ).called(1);
+        verifyRan(guard);
       });
 
       test('returns version when able to parse the string', () async {
@@ -352,9 +437,7 @@ Tools • Dart 3.0.6 • DevTools 2.23.1''');
           runWithOverrides(shorebirdFlutter.getSystemVersion),
           completion(equals('3.10.6')),
         );
-        verify(
-          () => process.run('flutter', ['--version'], useVendedFlutter: false),
-        ).called(1);
+        verifyRan(guard);
       });
     });
 
@@ -607,10 +690,10 @@ Tools • Dart 3.0.6 • DevTools 2.23.1''';
           );
         });
 
-        test('returns unknown (<revision>)', () async {
+        test('returns revision <revision>', () async {
           await expectLater(
             runWithOverrides(shorebirdFlutter.getVersionAndRevision),
-            completion(equals('unknown (${flutterRevision.substring(0, 10)})')),
+            completion(equals('revision ${flutterRevision.substring(0, 10)}')),
           );
         });
       });
@@ -619,6 +702,21 @@ Tools • Dart 3.0.6 • DevTools 2.23.1''';
         await expectLater(
           runWithOverrides(shorebirdFlutter.getVersionAndRevision),
           completion(equals('3.10.6 (${flutterRevision.substring(0, 10)})')),
+        );
+      });
+
+      test('returns the revision alone when it maps to no version', () async {
+        when(
+          () => git.forEachRef(
+            directory: any(named: 'directory'),
+            contains: any(named: 'contains'),
+            format: any(named: 'format'),
+            pattern: any(named: 'pattern'),
+          ),
+        ).thenAnswer((_) async => '');
+        await expectLater(
+          runWithOverrides(shorebirdFlutter.getVersionAndRevision),
+          completion(equals('revision ${flutterRevision.substring(0, 10)}')),
         );
       });
     });
@@ -874,11 +972,31 @@ Tools • Dart 3.0.6 • DevTools 2.23.1''';
         ).called(1);
       });
 
+      // A version pin may resolve to a newer revision now.
+      test('clears the pin cache', () async {
+        File(p.join(pinsDirectory.path, '3.38')).createSync(recursive: true);
+        await runWithOverrides(() => shorebirdFlutter.fetchRemoteRefs());
+        expect(pinsDirectory.existsSync(), isFalse);
+      });
+
+      test('succeeds with no pin cache', () async {
+        await runWithOverrides(() => shorebirdFlutter.fetchRemoteRefs());
+        expect(pinsDirectory.existsSync(), isFalse);
+        verifyNever(() => logger.detail(any()));
+      });
+
       group('when fetch fails', () {
         setUp(() {
           when(
             () => git.fetch(directory: any(named: 'directory')),
           ).thenThrow(Exception('no network'));
+        });
+
+        test('keeps the pin cache', () async {
+          final entry = File(p.join(pinsDirectory.path, '3.38'))
+            ..createSync(recursive: true);
+          await runWithOverrides(() => shorebirdFlutter.fetchRemoteRefs());
+          expect(entry.existsSync(), isTrue);
         });
 
         test('logs a warning', () async {
@@ -890,6 +1008,320 @@ Tools • Dart 3.0.6 • DevTools 2.23.1''';
             () => logger.warn(any(that: contains('stale'))),
           ).called(1);
         });
+
+        group('when stale refs are not allowed', () {
+          test('throws, keeping the pin cache', () async {
+            final entry = File(p.join(pinsDirectory.path, '3.38'))
+              ..createSync(recursive: true);
+            await expectLater(
+              runWithOverrides(
+                () => shorebirdFlutter.fetchRemoteRefs(allowStale: false),
+              ),
+              throwsA(isA<Exception>()),
+            );
+            expect(entry.existsSync(), isTrue);
+            verifyNever(() => logger.warn(any()));
+          });
+        });
+      });
+    });
+
+    group('git lookups', () {
+      Future<void> lookUp() => runWithOverrides(
+        () => shorebirdFlutter.getVersionForRevision(
+          flutterRevision: flutterRevision,
+        ),
+      );
+
+      String lookupDirectory() =>
+          verify(
+                () => git.forEachRef(
+                  directory: captureAny(named: 'directory'),
+                  contains: any(named: 'contains'),
+                  format: any(named: 'format'),
+                  pattern: any(named: 'pattern'),
+                ),
+              ).captured.single
+              as String;
+
+      group('when the revision is installed', () {
+        setUp(() {
+          File(
+            p.join(shorebirdRoot.path, flutterRevision, 'bin', 'flutter'),
+          ).createSync(recursive: true);
+        });
+
+        test('runs in its checkout', () async {
+          await lookUp();
+          expect(
+            lookupDirectory(),
+            equals(p.join(shorebirdRoot.path, flutterRevision)),
+          );
+        });
+      });
+
+      group('when the revision is not installed', () {
+        group('and the refs repository does not have it', () {
+          setUp(() {
+            when(
+              () => git.revParse(
+                revision: '$flutterRevision^{commit}',
+                directory: refsDirectory.path,
+              ),
+            ).thenThrow(const ProcessException('git', ['rev-parse']));
+          });
+
+          test('fetches it there first', () async {
+            await lookUp();
+            verify(() => git.fetch(directory: refsDirectory.path)).called(1);
+            expect(lookupDirectory(), equals(refsDirectory.path));
+          });
+
+          // A version pin may resolve to a newer revision now.
+          test('clears the pin cache', () async {
+            File(
+              p.join(pinsDirectory.path, '3.38'),
+            ).createSync(recursive: true);
+            await lookUp();
+            expect(pinsDirectory.existsSync(), isFalse);
+          });
+
+          test('still looks up when the fetch fails', () async {
+            when(
+              () => git.fetch(directory: refsDirectory.path),
+            ).thenThrow(Exception('offline'));
+            await lookUp();
+            expect(lookupDirectory(), equals(refsDirectory.path));
+          });
+
+          test('keeps the pin cache when the fetch fails', () async {
+            when(
+              () => git.fetch(directory: refsDirectory.path),
+            ).thenThrow(Exception('offline'));
+            final entry = File(p.join(pinsDirectory.path, '3.38'))
+              ..createSync(recursive: true);
+            await lookUp();
+            expect(entry.existsSync(), isTrue);
+          });
+        });
+
+        test('does not fetch when the refs repository has it', () async {
+          final entry = File(p.join(pinsDirectory.path, '3.38'))
+            ..createSync(recursive: true);
+          await lookUp();
+          verifyNever(() => git.fetch(directory: any(named: 'directory')));
+          expect(entry.existsSync(), isTrue);
+        });
+
+        test('runs in the refs repository', () async {
+          await lookUp();
+          expect(lookupDirectory(), equals(refsDirectory.path));
+          verifyNever(
+            () => git.clone(
+              url: any(named: 'url'),
+              outputDirectory: any(named: 'outputDirectory'),
+              args: any(named: 'args'),
+            ),
+          );
+        });
+
+        group('and the refs repository is missing', () {
+          setUp(() => refsDirectory.deleteSync());
+
+          test('clones it bare and treeless, then looks up there', () async {
+            await lookUp();
+
+            final args =
+                verify(
+                      () => git.clone(
+                        url: flutterGitUrl,
+                        outputDirectory: any(named: 'outputDirectory'),
+                        args: captureAny(named: 'args'),
+                      ),
+                    ).captured.single
+                    as List<String>;
+            expect(args, containsAll(['--bare', '--filter=tree:0']));
+            // Older git ignores the clone's --config refspec; a fetch
+            // before publishing fills refs/remotes/origin either way.
+            verify(
+              () => git.fetch(
+                directory: any(
+                  named: 'directory',
+                  that: startsWith('${refsDirectory.path}.'),
+                ),
+              ),
+            ).called(1);
+            expect(refsDirectory.existsSync(), isTrue);
+            expect(lookupDirectory(), equals(refsDirectory.path));
+            verify(() => progress.complete()).called(1);
+          });
+
+          // Its refs may be newer than those that answered the cached pins.
+          test('clears the pin cache', () async {
+            File(
+              p.join(pinsDirectory.path, '3.38'),
+            ).createSync(recursive: true);
+            await lookUp();
+            expect(pinsDirectory.existsSync(), isFalse);
+          });
+
+          group('and the clone fails', () {
+            setUp(() {
+              when(
+                () => git.clone(
+                  url: any(named: 'url'),
+                  outputDirectory: any(named: 'outputDirectory'),
+                  args: any(named: 'args'),
+                ),
+              ).thenThrow(const ProcessException('git', ['clone']));
+            });
+
+            test('fails and leaves nothing behind', () async {
+              await expectLater(lookUp, throwsA(isA<ProcessException>()));
+              verify(
+                () =>
+                    progress.fail('Failed to clone the Flutter version index'),
+              ).called(1);
+              expect(refsDirectory.existsSync(), isFalse);
+              expect(
+                shorebirdRoot.listSync().map((e) => p.basename(e.path)),
+                isNot(contains(startsWith('flutter-refs.'))),
+              );
+            });
+
+            group('but a peer published it first', () {
+              setUp(() {
+                when(
+                  () => git.clone(
+                    url: any(named: 'url'),
+                    outputDirectory: any(named: 'outputDirectory'),
+                    args: any(named: 'args'),
+                  ),
+                ).thenAnswer((_) async {
+                  refsDirectory.createSync();
+                  throw const ProcessException('git', ['clone']);
+                });
+              });
+
+              test("uses the peer's", () async {
+                await lookUp();
+                expect(lookupDirectory(), equals(refsDirectory.path));
+                verify(() => progress.complete()).called(1);
+              });
+            });
+          });
+        });
+      });
+    });
+
+    group('resolveInstalledFlutterRevision', () {
+      Future<String?> resolve(String versionOrHash) => runWithOverrides(
+        () => shorebirdFlutter.resolveInstalledFlutterRevision(versionOrHash),
+      );
+
+      void verifyNoDownload() {
+        verifyNever(() => git.fetch(directory: any(named: 'directory')));
+        verifyNever(
+          () => git.clone(
+            url: any(named: 'url'),
+            outputDirectory: any(named: 'outputDirectory'),
+            args: any(named: 'args'),
+          ),
+        );
+      }
+
+      String lookupDirectory() =>
+          verify(
+                () => git.revParse(
+                  revision: 'refs/remotes/origin/flutter_release/3.10.6',
+                  directory: captureAny(named: 'directory'),
+                ),
+              ).captured.single
+              as String;
+
+      test('resolves in the pinned checkout when it is installed', () async {
+        File(
+          p.join(shorebirdRoot.path, flutterRevision, 'bin', 'flutter'),
+        ).createSync(recursive: true);
+        expect(await resolve('3.10.6'), equals(flutterRevision));
+        expect(
+          lookupDirectory(),
+          equals(p.join(shorebirdRoot.path, flutterRevision)),
+        );
+        verifyNoDownload();
+      });
+
+      group('when the pinned Flutter is not installed', () {
+        test('resolves in the refs repository without fetching', () async {
+          // Even when the refs repository lacks the pinned commit, which
+          // resolveFlutterRevision would fetch.
+          when(
+            () => git.revParse(
+              revision: '$flutterRevision^{commit}',
+              directory: refsDirectory.path,
+            ),
+          ).thenThrow(const ProcessException('git', ['rev-parse']));
+          expect(await resolve('3.10.6'), equals(flutterRevision));
+          expect(lookupDirectory(), equals(refsDirectory.path));
+          verifyNoDownload();
+        });
+
+        test('returns null without cloning when the refs repository is '
+            'missing', () async {
+          refsDirectory.deleteSync();
+          expect(await resolve('3.10.6'), isNull);
+          verifyNever(
+            () => git.revParse(
+              revision: any(named: 'revision'),
+              directory: any(named: 'directory'),
+            ),
+          );
+          verifyNoDownload();
+        });
+      });
+    });
+
+    group('getInstalledVersions', () {
+      Future<List<String>?> versions() =>
+          runWithOverrides(shorebirdFlutter.getInstalledVersions);
+
+      setUp(() {
+        when(
+          () => git.forEachRef(
+            directory: any(named: 'directory'),
+            format: any(named: 'format'),
+            pattern: any(named: 'pattern'),
+          ),
+        ).thenAnswer(
+          (_) async => '''
+origin/flutter_release/3.10.6
+origin/flutter_release/3.10.10''',
+        );
+      });
+
+      test('lists the versions the refs repository knows, without '
+          'fetching', () async {
+        expect(await versions(), equals(['3.10.6', '3.10.10']));
+        verify(
+          () => git.forEachRef(
+            directory: refsDirectory.path,
+            format: any(named: 'format'),
+            pattern: any(named: 'pattern'),
+          ),
+        ).called(1);
+        verifyNever(() => git.fetch(directory: any(named: 'directory')));
+      });
+
+      test('returns null without cloning when nothing is on disk', () async {
+        refsDirectory.deleteSync();
+        expect(await versions(), isNull);
+        verifyNever(
+          () => git.clone(
+            url: any(named: 'url'),
+            outputDirectory: any(named: 'outputDirectory'),
+            args: any(named: 'args'),
+          ),
+        );
       });
     });
 
@@ -1016,7 +1448,7 @@ $revision
           );
           verify(
             () => git.forEachRef(
-              directory: p.join(flutterDirectory.parent.path, flutterRevision),
+              directory: refsDirectory.path,
               contains: flutterRevision,
               format: '%(refname:short)',
               pattern: 'refs/remotes/origin/flutter_release/*',
@@ -1044,7 +1476,7 @@ $revision
           );
           verify(
             () => git.forEachRef(
-              directory: p.join(flutterDirectory.parent.path, flutterRevision),
+              directory: refsDirectory.path,
               contains: flutterRevision,
               format: '%(refname:short)',
               pattern: 'refs/remotes/origin/flutter_release/*',
@@ -1061,7 +1493,7 @@ $revision
           );
           verify(
             () => git.forEachRef(
-              directory: p.join(flutterDirectory.parent.path, flutterRevision),
+              directory: refsDirectory.path,
               contains: flutterRevision,
               format: '%(refname:short)',
               pattern: 'refs/remotes/origin/flutter_release/*',
@@ -1168,11 +1600,33 @@ origin/flutter_release/3.10.6''';
         );
         verify(
           () => git.forEachRef(
-            directory: p.join(flutterDirectory.parent.path, flutterRevision),
+            directory: refsDirectory.path,
             format: format,
             pattern: pattern,
           ),
         ).called(1);
+      });
+
+      test('lists only full releases, sorted by version number', () async {
+        const output = '''
+origin/flutter_release/3.47.10
+origin/flutter_release/3.19.0-0.4.pre
+origin/flutter_release/3.47.9-sb.1
+origin/flutter_release/3.9.0
+origin/flutter_release/3.38.10-rc
+origin/flutter_release/3.47.9''';
+        when(
+          () => git.forEachRef(
+            directory: any(named: 'directory'),
+            format: any(named: 'format'),
+            pattern: any(named: 'pattern'),
+          ),
+        ).thenAnswer((_) async => output);
+
+        await expectLater(
+          runWithOverrides(shorebirdFlutter.getVersions),
+          completion(equals(['3.9.0', '3.47.9', '3.47.10'])),
+        );
       });
 
       test(
@@ -1208,6 +1662,68 @@ origin/flutter_release/3.10.6''';
       );
     });
 
+    group('isInstalled', () {
+      const revision = 'test-revision';
+      late Directory installDirectory;
+
+      setUp(() {
+        installDirectory = runWithOverrides(
+          () => shorebirdFlutter.installDirectory(revision: revision),
+        );
+      });
+
+      test('names the revision beside the pinned Flutter', () {
+        expect(
+          installDirectory.path,
+          equals(p.join(shorebirdRoot.path, revision)),
+        );
+      });
+
+      test('is false when the directory is missing', () {
+        expect(
+          runWithOverrides(
+            () => shorebirdFlutter.isInstalled(revision: revision),
+          ),
+          isFalse,
+        );
+      });
+
+      test('is false when the launcher is missing', () {
+        installDirectory.createSync(recursive: true);
+        expect(
+          runWithOverrides(
+            () => shorebirdFlutter.isInstalled(revision: revision),
+          ),
+          isFalse,
+        );
+      });
+
+      test('is true on Windows when the launcher is flutter.bat', () {
+        platform = platform.copyWith(operatingSystem: NativePlatform.windows);
+        File(
+          p.join(installDirectory.path, 'bin', 'flutter.bat'),
+        ).createSync(recursive: true);
+        expect(
+          runWithOverrides(
+            () => shorebirdFlutter.isInstalled(revision: revision),
+          ),
+          isTrue,
+        );
+      });
+
+      test('is true for a checkout precache never ran in', () {
+        File(
+          p.join(installDirectory.path, 'bin', 'flutter'),
+        ).createSync(recursive: true);
+        expect(
+          runWithOverrides(
+            () => shorebirdFlutter.isInstalled(revision: revision),
+          ),
+          isTrue,
+        );
+      });
+    });
+
     group('installRevision', () {
       const revision = 'test-revision';
       late Directory targetDirectory;
@@ -1230,27 +1746,112 @@ origin/flutter_release/3.10.6''';
         );
       });
 
+      void installManagedDescriptor() {
+        File(
+            p.join(
+              shorebirdRoot.path,
+              'bin/internal/toolchain_security.json',
+            ),
+          )
+          ..createSync(recursive: true)
+          ..writeAsStringSync(
+            jsonEncode({
+              'schema': 'open-shorebird.toolchain-security',
+              'contract_version': 2,
+              'toolchain_id': 'sha256:${'a' * 64}',
+              'security_profile': 'hardened',
+              'development_exceptions': false,
+              'release_root': 'cm9vdA==',
+              'min_delegations_version': 2,
+            }),
+          );
+      }
+
+      test(
+        'uses installed metadata for managed version and pin lookups',
+        () async {
+          installManagedDescriptor();
+          when(() => shorebirdEnv.installedFlutterVersion).thenReturn('3.38.5');
+          await runWithOverrides(() async {
+            expect(await shorebirdFlutter.getInstalledVersions(), ['3.38.5']);
+            expect(
+              await shorebirdFlutter.resolveInstalledFlutterRevision('3.38.5'),
+              flutterRevision,
+            );
+            expect(
+              await shorebirdFlutter.resolveInstalledFlutterRevision('3.38.6'),
+              isNull,
+            );
+            expect(
+              await shorebirdFlutter.resolveFlutterRevision(flutterRevision),
+              flutterRevision,
+            );
+            expect(
+              await shorebirdFlutter.getRevisionForVersion('3.38.6'),
+              isNull,
+            );
+            expect(await shorebirdFlutter.getSystemVersion(), isNull);
+            expect(await shorebirdFlutter.getFvmVersion(), isNull);
+            await shorebirdFlutter.fetchRemoteRefs();
+          });
+          verifyZeroInteractions(git);
+          verifyZeroInteractions(process);
+        },
+      );
+
+      test(
+        'precaches managed Android artifacts offline without git or Pub',
+        () async {
+          installManagedDescriptor();
+          platform = platform.copyWith(
+            environment: {'SHOREBIRD_ARTIFACT_OFFLINE': '1'},
+          );
+          when(() => shorebirdEnv.flutterRevision).thenReturn(revision);
+          when(() => shorebirdEnv.installedFlutterVersion).thenReturn('3.38.5');
+          createCheckout();
+          final state = Directory(
+            p.join(targetDirectory.path, 'bin/cache/shorebird/state'),
+          )..createSync(recursive: true);
+          for (var i = 0; i < 2; i++) {
+            await runWithOverrides(
+              () => shorebirdFlutter.installRevisionForBuild(
+                revision: revision,
+                releaseType: ReleaseType.android,
+              ),
+            );
+          }
+          verify(
+            () => process.run(
+              'flutter',
+              [
+                '--no-version-check',
+                'precache',
+                '--universal',
+                '--android',
+                '--offline',
+              ],
+              workingDirectory: targetDirectory.path,
+              environment: any(named: 'environment'),
+            ),
+          ).called(1);
+          verifyNoMoreInteractions(process);
+          expect(
+            File(p.join(state.path, 'cli-precache.stamp')).existsSync(),
+            isTrue,
+          );
+          expect(precacheStamp.existsSync(), isFalse);
+          expect(
+            File(p.join(targetDirectory.path, lastUsedStampName)).existsSync(),
+            isFalse,
+          );
+          verifyZeroInteractions(git);
+        },
+      );
+
       test(
         'verifies only the installed Apple revision even with a cache stamp',
         () async {
-          File(
-              p.join(
-                shorebirdRoot.path,
-                'bin/internal/toolchain_security.json',
-              ),
-            )
-            ..createSync(recursive: true)
-            ..writeAsStringSync(
-              jsonEncode({
-                'schema': 'open-shorebird.toolchain-security',
-                'contract_version': 2,
-                'toolchain_id': 'sha256:${'a' * 64}',
-                'security_profile': 'hardened',
-                'development_exceptions': false,
-                'release_root': 'cm9vdA==',
-                'min_delegations_version': 2,
-              }),
-            );
+          installManagedDescriptor();
           createCheckout();
           final state = Directory(
             p.join(targetDirectory.path, 'bin/cache/shorebird/state'),
@@ -1295,13 +1896,140 @@ origin/flutter_release/3.10.6''';
           ),
         );
         verifyNever(
+          () => git.checkout(
+            directory: any(named: 'directory'),
+            revision: any(named: 'revision'),
+            branch: any(named: 'branch'),
+          ),
+        );
+        verifyNever(
           () => process.run(
             'flutter',
             any(that: contains('precache')),
             workingDirectory: any(named: 'workingDirectory'),
+            environment: any(named: 'environment'),
           ),
         );
       });
+
+      test(
+        'migrates an already-installed detached checkout to stable and '
+        'clears stale flutter.version.json',
+        () async {
+          createCheckout();
+          precacheStamp.createSync();
+          final versionFile =
+              File(
+                  p.join(
+                    targetDirectory.path,
+                    'bin',
+                    'cache',
+                    'flutter.version.json',
+                  ),
+                )
+                ..createSync(recursive: true)
+                ..writeAsStringSync('{"channel": "[user-branch]"}');
+          when(
+            () => git.currentBranch(directory: any(named: 'directory')),
+          ).thenThrow(
+            const ProcessException('git', ['symbolic-ref', 'HEAD'], '', 128),
+          );
+
+          await runWithOverrides(
+            () => shorebirdFlutter.installRevision(revision: revision),
+          );
+
+          verify(
+            () => git.checkout(
+              directory: targetDirectory.path,
+              revision: revision,
+              branch: ShorebirdFlutter.flutterBranchName,
+            ),
+          ).called(1);
+          expect(versionFile.existsSync(), isFalse);
+          verifyNever(
+            () => git.clone(
+              url: any(named: 'url'),
+              outputDirectory: any(named: 'outputDirectory'),
+              args: any(named: 'args'),
+            ),
+          );
+          verifyNever(
+            () => process.run(
+              'flutter',
+              any(that: contains('precache')),
+              workingDirectory: any(named: 'workingDirectory'),
+              environment: any(named: 'environment'),
+            ),
+          );
+        },
+      );
+
+      test(
+        'clears stale flutter.version.json on an already-installed stable '
+        'checkout without re-running checkout',
+        () async {
+          createCheckout();
+          precacheStamp.createSync();
+          final versionFile =
+              File(
+                  p.join(
+                    targetDirectory.path,
+                    'bin',
+                    'cache',
+                    'flutter.version.json',
+                  ),
+                )
+                ..createSync(recursive: true)
+                ..writeAsStringSync('{"channel": "[user-branch]"}');
+
+          await runWithOverrides(
+            () => shorebirdFlutter.installRevision(revision: revision),
+          );
+
+          verifyNever(
+            () => git.checkout(
+              directory: any(named: 'directory'),
+              revision: any(named: 'revision'),
+              branch: any(named: 'branch'),
+            ),
+          );
+          expect(versionFile.existsSync(), isFalse);
+        },
+      );
+
+      test(
+        'preserves flutter.version.json when already on stable with '
+        'channel stable',
+        () async {
+          createCheckout();
+          precacheStamp.createSync();
+          final versionFile =
+              File(
+                  p.join(
+                    targetDirectory.path,
+                    'bin',
+                    'cache',
+                    'flutter.version.json',
+                  ),
+                )
+                ..createSync(recursive: true)
+                ..writeAsStringSync('{"channel": "stable"}');
+
+          await runWithOverrides(
+            () => shorebirdFlutter.installRevision(revision: revision),
+          );
+
+          verifyNever(
+            () => git.checkout(
+              directory: any(named: 'directory'),
+              revision: any(named: 'revision'),
+              branch: any(named: 'branch'),
+            ),
+          );
+          expect(versionFile.existsSync(), isTrue);
+        },
+      );
 
       test('records the use of an already installed revision', () async {
         createCheckout();
@@ -1337,6 +2065,116 @@ origin/flutter_release/3.10.6''';
         expect(lastUsed.lastModifiedSync(), equals(now));
       });
 
+      /// Stubs precache to write one download span where the environment
+      /// says, then return or throw [error]; returns the paths
+      /// it was given.
+      List<String> stubPrecacheWritingSpan({Exception? error}) {
+        final paths = <String>[];
+        when(
+          () => process.run(
+            'flutter',
+            any(that: contains('precache')),
+            workingDirectory: any(named: 'workingDirectory'),
+            environment: any(named: 'environment'),
+          ),
+        ).thenAnswer((invocation) async {
+          final environment =
+              invocation.namedArguments[#environment] as Map<String, String>;
+          final path = environment[TraceEnvironment.downloadTraceFile]!;
+          paths.add(path);
+          BuildTracer()
+            ..recordDownloadSpan(
+              host: 'download.shorebird.dev',
+              pid: 7,
+              tid: 1,
+              start: DateTime.fromMicrosecondsSinceEpoch(0),
+              end: DateTime.fromMicrosecondsSinceEpoch(1000),
+              status: 200,
+            )
+            ..writeToFile(File(path));
+          if (error != null) throw error;
+          return precacheProcessResult;
+        });
+        return paths;
+      }
+
+      test('deletes the download trace once merged', () async {
+        final paths = stubPrecacheWritingSpan();
+        await runWithOverrides(
+          () => shorebirdFlutter.installRevision(revision: revision),
+        );
+        expect(File(paths.single).parent.existsSync(), isFalse);
+      });
+
+      test('keeps the download spans of a precache that throws', () async {
+        stubPrecacheWritingSpan(error: const ProcessException('flutter', []));
+        final events = await runWithOverrides(() async {
+          await expectLater(
+            shorebirdFlutter.installRevision(revision: revision),
+            throwsA(isA<CacheCorruptedException>()),
+          );
+          return shorebirdTracer.events;
+        });
+        expect(
+          events.map((e) => e['name']),
+          contains('download download.shorebird.dev'),
+        );
+      });
+
+      test('precaches untraced when no temp directory can be made', () async {
+        await IOOverrides.runZoned(
+          () => runWithOverrides(
+            () => shorebirdFlutter.installRevision(revision: revision),
+          ),
+          getSystemTempDirectory: _ReadOnlyDirectory.new,
+        );
+        verify(
+          () => process.run(
+            'flutter',
+            any(that: contains('precache')),
+            workingDirectory: any(named: 'workingDirectory'),
+            environment: <String, String>{},
+          ),
+        ).called(1);
+      });
+
+      test('records the download spans precache writes', () async {
+        when(
+          () => process.run(
+            'flutter',
+            any(that: contains('precache')),
+            workingDirectory: any(named: 'workingDirectory'),
+            environment: any(named: 'environment'),
+          ),
+        ).thenAnswer((invocation) async {
+          final environment =
+              invocation.namedArguments[#environment] as Map<String, String>;
+          BuildTracer()
+            ..recordDownloadSpan(
+              host: 'download.shorebird.dev',
+              pid: 7,
+              tid: 1,
+              start: DateTime.fromMicrosecondsSinceEpoch(0),
+              end: DateTime.fromMicrosecondsSinceEpoch(1000),
+              status: 200,
+            )
+            ..writeToFile(
+              File(environment[TraceEnvironment.downloadTraceFile]!),
+            );
+          return precacheProcessResult;
+        });
+
+        final events = await runWithOverrides(() async {
+          await shorebirdFlutter.installRevision(revision: revision);
+          return shorebirdTracer.events;
+        });
+
+        expect(
+          events.map((e) => e['name']),
+          contains('download download.shorebird.dev'),
+        );
+      });
+
       group('when the checkout completed but precache did not', () {
         setUp(createCheckout);
 
@@ -1357,10 +2195,56 @@ origin/flutter_release/3.10.6''';
               'flutter',
               any(that: contains('precache')),
               workingDirectory: targetDirectory.path,
+              environment: any(named: 'environment'),
             ),
           ).called(1);
           expect(precacheStamp.existsSync(), isTrue);
         });
+
+        test(
+          'migrates a detached checkout to stable and clears stale '
+          'flutter.version.json before precaching',
+          () async {
+            final versionFile =
+                File(
+                    p.join(
+                      targetDirectory.path,
+                      'bin',
+                      'cache',
+                      'flutter.version.json',
+                    ),
+                  )
+                  ..createSync(recursive: true)
+                  ..writeAsStringSync('{"channel": "[user-branch]"}');
+            when(
+              () => git.currentBranch(directory: any(named: 'directory')),
+            ).thenThrow(
+              const ProcessException('git', ['symbolic-ref', 'HEAD'], '', 128),
+            );
+
+            await runWithOverrides(
+              () => shorebirdFlutter.installRevision(revision: revision),
+            );
+
+            verify(
+              () => git.checkout(
+                directory: targetDirectory.path,
+                revision: revision,
+                branch: ShorebirdFlutter.flutterBranchName,
+              ),
+            ).called(1);
+            expect(versionFile.existsSync(), isFalse);
+            verify(
+              () => process.run(
+                'flutter',
+                any(that: contains('precache')),
+                workingDirectory: targetDirectory.path,
+                environment: any(named: 'environment'),
+              ),
+            ).called(1);
+            expect(precacheStamp.existsSync(), isTrue);
+          },
+        );
       });
 
       test('clones and checks out away from the target directory', () async {
@@ -1389,7 +2273,11 @@ origin/flutter_release/3.10.6''';
         expect(p.basename(cloneDirectory), startsWith('$revision.'));
         expect(cloneDirectory, endsWith('.tmp'));
         verify(
-          () => git.checkout(directory: cloneDirectory, revision: revision),
+          () => git.checkout(
+            directory: cloneDirectory,
+            revision: revision,
+            branch: ShorebirdFlutter.flutterBranchName,
+          ),
         ).called(1);
         expect(Directory(cloneDirectory).existsSync(), isFalse);
         expect(targetDirectory.existsSync(), isTrue);
@@ -1752,6 +2640,7 @@ origin/flutter_release/3.10.6''';
             () => git.checkout(
               directory: any(named: 'directory'),
               revision: any(named: 'revision'),
+              branch: any(named: 'branch'),
             ),
           ).thenThrow(Exception('interrupted'));
         });
@@ -1780,6 +2669,7 @@ origin/flutter_release/3.10.6''';
             () => git.checkout(
               directory: any(named: 'directory'),
               revision: any(named: 'revision'),
+              branch: any(named: 'branch'),
             ),
           ).thenAnswer((_) async {
             // Publishing makes this process's rename onto it fail. The peer
@@ -1810,6 +2700,7 @@ origin/flutter_release/3.10.6''';
               'flutter',
               any(that: contains('precache')),
               workingDirectory: targetDirectory.path,
+              environment: any(named: 'environment'),
             ),
           ).called(1);
         });
@@ -1821,6 +2712,7 @@ origin/flutter_release/3.10.6''';
             () => git.checkout(
               directory: any(named: 'directory'),
               revision: any(named: 'revision'),
+              branch: any(named: 'branch'),
             ),
           ).thenAnswer((_) async {
             // The shell bootstrap clones into this path with --no-checkout,
@@ -1848,6 +2740,7 @@ origin/flutter_release/3.10.6''';
               'flutter',
               any(that: contains('precache')),
               workingDirectory: any(named: 'workingDirectory'),
+              environment: any(named: 'environment'),
             ),
           );
           expect(precacheStamp.existsSync(), isFalse);
@@ -1888,6 +2781,7 @@ origin/flutter_release/3.10.6''';
             'flutter',
             any(that: contains('precache')),
             workingDirectory: any(named: 'workingDirectory'),
+            environment: any(named: 'environment'),
           ),
         );
       });
@@ -1898,6 +2792,7 @@ origin/flutter_release/3.10.6''';
           () => git.checkout(
             directory: any(named: 'directory'),
             revision: any(named: 'revision'),
+            branch: any(named: 'branch'),
           ),
         ).thenThrow(exception);
 
@@ -1923,6 +2818,7 @@ origin/flutter_release/3.10.6''';
           () => git.checkout(
             directory: any(named: 'directory'),
             revision: revision,
+            branch: ShorebirdFlutter.flutterBranchName,
           ),
         ).called(1);
         verify(
@@ -1933,6 +2829,38 @@ origin/flutter_release/3.10.6''';
         ).called(1);
       });
 
+      test('names the revision alone when it maps to no version', () async {
+        when(
+          () => git.forEachRef(
+            directory: any(named: 'directory'),
+            contains: any(named: 'contains'),
+            format: any(named: 'format'),
+            pattern: any(named: 'pattern'),
+          ),
+        ).thenAnswer((_) async => '');
+        final exception = Exception('oops');
+        when(
+          () => git.checkout(
+            directory: any(named: 'directory'),
+            revision: any(named: 'revision'),
+            branch: any(named: 'branch'),
+          ),
+        ).thenThrow(exception);
+
+        await expectLater(
+          runWithOverrides(
+            () => shorebirdFlutter.installRevision(revision: revision),
+          ),
+          throwsA(exception),
+        );
+        verify(
+          () => logger.progress('Installing Flutter revision test-revis'),
+        ).called(1);
+        verify(
+          () => progress.fail('Failed to install Flutter revision test-revis'),
+        ).called(1);
+      });
+
       group('when precache throws', () {
         setUp(() {
           when(
@@ -1940,6 +2868,7 @@ origin/flutter_release/3.10.6''';
               'flutter',
               any(that: contains('precache')),
               workingDirectory: any(named: 'workingDirectory'),
+              environment: any(named: 'environment'),
             ),
           ).thenThrow(Exception('oh no!'));
         });
@@ -2011,6 +2940,7 @@ origin/flutter_release/3.10.6''';
             'flutter',
             any(that: contains('precache')),
             workingDirectory: any(named: 'workingDirectory'),
+            environment: any(named: 'environment'),
           ),
         ).thenAnswer((_) async {
           envDuringPrecache = read(shorebirdEnvRef);
@@ -2041,9 +2971,12 @@ origin/flutter_release/3.10.6''';
               'flutter',
               [
                 'precache',
-                ...runWithOverrides(() => shorebirdFlutter.precacheArgs),
+                ...runWithOverrides(
+                  () => shorebirdFlutter.precacheArgs(FlutterArtifacts.forHost),
+                ),
               ],
               workingDirectory: p.join(flutterDirectory.parent.path, revision),
+              environment: any(named: 'environment'),
             ),
           ).called(1);
           verify(
@@ -2052,6 +2985,414 @@ origin/flutter_release/3.10.6''';
           // Once for the installation and once for the precache.
           verify(progress.complete).called(2);
           expect(precacheStamp.existsSync(), isTrue);
+        });
+      });
+
+      group('with per-platform artifacts', () {
+        late Directory projectRoot;
+        late ShorebirdProcessResult pubGetResult;
+        ShorebirdEnv? envDuringPubGet;
+
+        /// The `flutter precache` arguments of every precache run.
+        List<List<String>> precacheRuns() => verify(
+          () => process.run(
+            'flutter',
+            captureAny(that: contains('precache')),
+            workingDirectory: any(named: 'workingDirectory'),
+            environment: any(named: 'environment'),
+          ),
+        ).captured.cast<List<String>>();
+
+        void verifyNoPrecache() => verifyNever(
+          () => process.run(
+            'flutter',
+            any(that: contains('precache')),
+            workingDirectory: any(named: 'workingDirectory'),
+            environment: any(named: 'environment'),
+          ),
+        );
+
+        void verifyNoPubGet() => verifyNever(
+          () => process.run('flutter', [
+            'pub',
+            'get',
+          ], workingDirectory: any(named: 'workingDirectory')),
+        );
+
+        void writeStamp(String contents) {
+          createCheckout();
+          precacheStamp.writeAsStringSync(contents);
+        }
+
+        /// Writes the package config pub get leaves in [directory], listing
+        /// [packages] (name to directory).
+        void writePackageConfig(
+          Map<String, Directory> packages, {
+          Directory? directory,
+        }) {
+          File(
+              p.join(
+                (directory ?? projectRoot).path,
+                '.dart_tool',
+                'package_config.json',
+              ),
+            )
+            ..createSync(recursive: true)
+            ..writeAsStringSync(
+              jsonEncode({
+                'configVersion': 2,
+                'packages': [
+                  for (final MapEntry(:key, :value) in packages.entries)
+                    {'name': key, 'rootUri': value.uri.toString()},
+                ],
+              }),
+            );
+        }
+
+        /// A package directory, with an Android Gradle file that references
+        /// `flutter.jar` if [legacy].
+        Directory createPackage(String name, {bool legacy = false}) {
+          final package = Directory(p.join(projectRoot.path, 'packages', name))
+            ..createSync(recursive: true);
+          File(p.join(package.path, 'android', 'build.gradle'))
+            ..createSync(recursive: true)
+            ..writeAsStringSync(
+              legacy
+                  ? r"compileOnly files('$flutterRoot/bin/cache/artifacts/engine/android-arm/flutter.jar')"
+                  : "implementation 'io.flutter:flutter_embedding_release'",
+            );
+          return package;
+        }
+
+        Future<void> installForBuild(ReleaseType releaseType) =>
+            runWithOverrides(
+              () => shorebirdFlutter.installRevisionForBuild(
+                revision: revision,
+                releaseType: releaseType,
+              ),
+            );
+
+        setUp(() {
+          envDuringPubGet = null;
+          projectRoot = Directory(
+            p.join(Directory.systemTemp.createTempSync().path, 'app'),
+          )..createSync();
+          pubGetResult = MockShorebirdProcessResult();
+          when(() => pubGetResult.exitCode).thenReturn(ExitCode.success.code);
+          when(() => pubGetResult.stderr).thenReturn('');
+          when(
+            () => shorebirdEnv.getShorebirdProjectRoot(),
+          ).thenReturn(projectRoot);
+          when(
+            () => process.run(
+              'flutter',
+              ['pub', 'get'],
+              workingDirectory: any(named: 'workingDirectory'),
+            ),
+          ).thenAnswer((_) async {
+            envDuringPubGet = read(shorebirdEnvRef);
+            writePackageConfig({'plain': createPackage('plain')});
+            return pubGetResult;
+          });
+        });
+
+        test('records what it fetched in the stamp', () async {
+          await runWithOverrides(
+            () => shorebirdFlutter.installRevision(
+              revision: revision,
+              artifacts: {FlutterArtifacts.android},
+            ),
+          );
+
+          expect(precacheRuns(), [
+            ['precache', '--universal'],
+          ]);
+          expect(precacheStamp.readAsLinesSync(), ['android', 'universal']);
+          // Published by rename, so nothing is left beside it.
+          expect(
+            targetDirectory.listSync().map((e) => p.basename(e.path)),
+            isNot(contains(endsWith('.tmp'))),
+          );
+        });
+
+        test('keeps what a concurrent install recorded meanwhile', () async {
+          when(
+            () => process.run(
+              'flutter',
+              any(that: contains('precache')),
+              workingDirectory: any(named: 'workingDirectory'),
+              environment: any(named: 'environment'),
+            ),
+          ).thenAnswer((_) async {
+            precacheStamp.writeAsStringSync('ios\nuniversal\n');
+            return precacheProcessResult;
+          });
+
+          await runWithOverrides(
+            () => shorebirdFlutter.installRevision(
+              revision: revision,
+              artifacts: {FlutterArtifacts.android},
+            ),
+          );
+
+          expect(precacheStamp.readAsLinesSync(), [
+            'android',
+            'ios',
+            'universal',
+          ]);
+        });
+
+        test('never fetches iOS off macOS', () async {
+          await runWithOverrides(
+            () => shorebirdFlutter.installRevision(
+              revision: revision,
+              artifacts: {FlutterArtifacts.ios},
+            ),
+          );
+
+          expect(precacheRuns(), [
+            ['precache', '--universal'],
+          ]);
+          expect(precacheStamp.readAsLinesSync(), ['universal']);
+        });
+
+        test('takes an empty stamp from an older CLI as the Android '
+            'artifacts it fetched', () async {
+          writeStamp('');
+
+          await runWithOverrides(
+            () => shorebirdFlutter.installRevision(
+              revision: revision,
+              artifacts: {FlutterArtifacts.androidLegacyFlutterJar},
+            ),
+          );
+
+          verifyNoPrecache();
+        });
+
+        group('on macOS', () {
+          setUp(() {
+            platform = platform.copyWith(
+              operatingSystem: NativePlatform.macOS,
+            );
+          });
+
+          test('an iOS build after an Android one still fetches iOS, '
+              'without cloning again', () async {
+            writeStamp('android\nuniversal\n');
+
+            await runWithOverrides(
+              () => shorebirdFlutter.installRevision(
+                revision: revision,
+                artifacts: {FlutterArtifacts.ios},
+              ),
+            );
+
+            expect(precacheRuns(), [
+              ['precache', '--universal', '--ios'],
+            ]);
+            verifyNever(
+              () => git.clone(
+                url: any(named: 'url'),
+                outputDirectory: any(named: 'outputDirectory'),
+                args: any(named: 'args'),
+              ),
+            );
+            expect(precacheStamp.readAsLinesSync(), [
+              'android',
+              'ios',
+              'universal',
+            ]);
+          });
+
+          test('does nothing when the stamp already records it', () async {
+            writeStamp('android\nios\nuniversal\n');
+
+            await runWithOverrides(
+              () => shorebirdFlutter.installRevision(revision: revision),
+            );
+
+            verifyNoPrecache();
+          });
+
+          test('takes an empty stamp from an older CLI as everything it '
+              'fetched', () async {
+            writeStamp('');
+
+            await runWithOverrides(
+              () => shorebirdFlutter.installRevision(
+                revision: revision,
+                artifacts: {
+                  FlutterArtifacts.androidLegacyFlutterJar,
+                  FlutterArtifacts.ios,
+                },
+              ),
+            );
+
+            verifyNoPrecache();
+          });
+        });
+
+        group('installRevisionForBuild', () {
+          test('runs pub get with this Flutter when nothing is resolved yet, '
+              'and fetches no internal Android artifacts', () async {
+            await installForBuild(ReleaseType.android);
+
+            expect(precacheRuns(), [
+              ['precache', '--universal'],
+            ]);
+            verify(
+              () => process.run('flutter', [
+                'pub',
+                'get',
+              ], workingDirectory: projectRoot.path),
+            ).called(1);
+            verify(
+              () => logger.progress(any(that: contains('flutter pub get'))),
+            ).called(1);
+            expect(envDuringPubGet, same(targetShorebirdEnv));
+            expect(envDuringPubGet!.flutterRevision, revision);
+          });
+
+          test('skips pub get for an app with no plugins', () async {
+            // Flutter deletes .flutter-plugins-dependencies then.
+            writePackageConfig({});
+
+            await installForBuild(ReleaseType.android);
+
+            verifyNoPubGet();
+            expect(precacheRuns(), [
+              ['precache', '--universal'],
+            ]);
+          });
+
+          test('finds the package config of a pub workspace', () async {
+            writePackageConfig({}, directory: projectRoot.parent);
+
+            await installForBuild(ReleaseType.android);
+
+            verifyNoPubGet();
+          });
+
+          test('runs pub get when a resolved package is missing', () async {
+            writePackageConfig({
+              'gone': Directory(p.join(projectRoot.path, 'gone')),
+            });
+
+            await installForBuild(ReleaseType.android);
+
+            verify(
+              () => process.run('flutter', [
+                'pub',
+                'get',
+              ], workingDirectory: projectRoot.path),
+            ).called(1);
+          });
+
+          test('fetches them for an app with a package that references '
+              'flutter.jar', () async {
+            writePackageConfig({
+              'plain': createPackage('plain'),
+              'legacy_plugin': createPackage('legacy_plugin', legacy: true),
+            });
+
+            await installForBuild(ReleaseType.android);
+
+            expect(precacheRuns(), [
+              ['precache', '--universal'],
+              ['precache', '--universal', '--android'],
+            ]);
+            verify(
+              () => logger.info(
+                "legacy_plugin references flutter.jar, so Flutter's internal "
+                'Android artifacts are downloaded too.',
+              ),
+            ).called(1);
+            verifyNoPubGet();
+            expect(precacheStamp.readAsLinesSync(), [
+              'android',
+              'androidLegacyFlutterJar',
+              'universal',
+            ]);
+          });
+
+          test('does not look at packages once they are fetched', () async {
+            writeStamp('android\nandroidLegacyFlutterJar\nuniversal\n');
+
+            await installForBuild(ReleaseType.android);
+
+            verifyNoPrecache();
+            verifyNoPubGet();
+          });
+
+          test('does not look at packages for an iOS build', () async {
+            await installForBuild(ReleaseType.ios);
+
+            expect(precacheRuns(), [
+              ['precache', '--universal'],
+            ]);
+            verifyNoPubGet();
+          });
+
+          test('goes on to the build when pub get throws', () async {
+            when(
+              () => process.run(
+                'flutter',
+                ['pub', 'get'],
+                workingDirectory: any(named: 'workingDirectory'),
+              ),
+            ).thenThrow(const ProcessException('flutter', ['pub', 'get']));
+
+            await expectLater(installForBuild(ReleaseType.android), completes);
+            verify(() => progress.fail('flutter pub get failed')).called(1);
+          });
+
+          test('goes on to the build when pub get fails', () async {
+            when(() => pubGetResult.exitCode).thenReturn(1);
+            when(
+              () => process.run(
+                'flutter',
+                ['pub', 'get'],
+                workingDirectory: any(named: 'workingDirectory'),
+              ),
+            ).thenAnswer((_) async => pubGetResult);
+
+            await expectLater(installForBuild(ReleaseType.android), completes);
+            verify(() => progress.fail('flutter pub get failed')).called(1);
+            expect(precacheRuns(), [
+              ['precache', '--universal'],
+            ]);
+          });
+        });
+
+        group('ensureLegacyFlutterJarArtifacts', () {
+          test('without runPubGet, skips the check when nothing is '
+              'resolved', () async {
+            writeStamp('android\nuniversal\n');
+
+            await runWithOverrides(
+              () => shorebirdFlutter.ensureLegacyFlutterJarArtifacts(
+                revision: revision,
+                runPubGet: false,
+              ),
+            );
+
+            verifyNoPubGet();
+            verifyNoPrecache();
+          });
+
+          test('does nothing outside a project', () async {
+            when(() => shorebirdEnv.getShorebirdProjectRoot()).thenReturn(null);
+
+            await runWithOverrides(
+              () => shorebirdFlutter.ensureLegacyFlutterJarArtifacts(
+                revision: revision,
+              ),
+            );
+
+            verifyNoPubGet();
+            verifyNoPrecache();
+          });
         });
       });
     });
@@ -2070,7 +3411,7 @@ origin/flutter_release/3.10.6''';
       });
 
       group('when version is null', () {
-        test('returns unknown for the version', () {
+        test('returns the revision alone', () {
           expect(
             runWithOverrides(
               () => shorebirdFlutter.formatVersion(
@@ -2078,7 +3419,7 @@ origin/flutter_release/3.10.6''';
                 revision: '771d07b2cf97cf107bae6eeedcf41bdc9db772fa',
               ),
             ),
-            equals('unknown (771d07b2cf)'),
+            equals('revision 771d07b2cf'),
           );
         });
       });
@@ -2292,4 +3633,11 @@ origin/flutter_release/3.10.6''';
       });
     });
   });
+}
+
+/// A temp directory in which nothing can be created.
+class _ReadOnlyDirectory extends Fake implements Directory {
+  @override
+  Directory createTempSync([String? prefix]) =>
+      throw const FileSystemException('read-only file system');
 }

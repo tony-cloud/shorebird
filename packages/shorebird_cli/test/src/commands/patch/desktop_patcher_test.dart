@@ -257,6 +257,51 @@ void main() {
           ),
         ).called(1);
       });
+
+      test('forwards bundleAssets and confirmAssetChanges', () async {
+        const diffStatus = DiffStatus(
+          hasAssetChanges: false,
+          hasNativeChanges: false,
+        );
+        final tempDir = Directory.systemTemp.createTempSync();
+        final releaseArchive = File(p.join(tempDir.path, 'release.zip'));
+        final patchArchive = File(p.join(tempDir.path, 'patch.zip'));
+        when(
+          () => patchDiffChecker.confirmUnpatchableDiffsIfNecessary(
+            localArchive: any(named: 'localArchive'),
+            releaseArchive: any(named: 'releaseArchive'),
+            archiveDiffer: any(named: 'archiveDiffer'),
+            allowAssetChanges: any(named: 'allowAssetChanges'),
+            allowNativeChanges: any(named: 'allowNativeChanges'),
+            bundleAssets: any(named: 'bundleAssets'),
+            confirmAssetChanges: any(named: 'confirmAssetChanges'),
+          ),
+        ).thenAnswer((_) async => diffStatus);
+
+        patcher
+          ..bundleAssets = true
+          ..confirmAssetChanges = false;
+
+        await runWithOverrides(
+          () => patcher.assertUnpatchableDiffs(
+            releaseArtifact: MockReleaseArtifact(),
+            releaseArchive: releaseArchive,
+            patchArchive: patchArchive,
+          ),
+        );
+
+        verify(
+          () => patchDiffChecker.confirmUnpatchableDiffsIfNecessary(
+            localArchive: patchArchive,
+            releaseArchive: releaseArchive,
+            archiveDiffer: const LinuxBundleDiffer(),
+            allowAssetChanges: false,
+            allowNativeChanges: false,
+            bundleAssets: true,
+            confirmAssetChanges: false,
+          ),
+        ).called(1);
+      });
     });
 
     group('buildPatchArtifact', () {
@@ -432,6 +477,48 @@ void main() {
 
           expect(extractedReleaseTo, isNotNull);
           expect(extractedReleaseTo!.existsSync(), isFalse);
+        });
+      });
+
+      group('when the release artifact is damaged', () {
+        setUp(() {
+          when(
+            () => artifactManager.extractZip(
+              zipFile: any(named: 'zipFile'),
+              outputDirectory: any(named: 'outputDirectory'),
+            ),
+          ).thenThrow(
+            ArchiveException('zip: end of central directory not found'),
+          );
+        });
+
+        test('fails progress and exits naming the fix', () async {
+          await expectLater(
+            () => runWithOverrides(
+              () => patcher.createPatchArtifacts(
+                appId: 'app-id',
+                releaseId: 42,
+                releaseArtifact: releaseArtifact,
+              ),
+            ),
+            exitsWithError(
+              message:
+                  'The release artifact downloaded from Shorebird is '
+                  'damaged: zip: end of central directory not found',
+              hint: allOf(
+                startsWith('Re-run to download it again.'),
+                endsWith('Run: shorebird release linux'),
+              ),
+              exitCode: ExitCode.software,
+            ),
+          );
+          verify(() => progress.fail()).called(1);
+          verifyNever(
+            () => artifactManager.createDiff(
+              releaseArtifactPath: any(named: 'releaseArtifactPath'),
+              patchArtifactPath: any(named: 'patchArtifactPath'),
+            ),
+          );
         });
       });
 

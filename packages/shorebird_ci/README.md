@@ -11,6 +11,12 @@ the repo evolves.
 dart pub global activate shorebird_ci
 ```
 
+Generated workflows pin the shorebird_ci version that generated them,
+so a new release doesn't change your CI until you rerun `generate`.
+`verify` fails if the version you are running is not the one the
+workflow pins, so a local pass means a CI pass rather than a different
+tool's opinion.
+
 ## Quick Start
 
 ```sh
@@ -31,8 +37,9 @@ You run these locally:
 | Command | Purpose |
 |---|---|
 | `generate` | Write `.github/workflows/shorebird_ci.yaml` (plus reusable workflows in `--style static`) |
-| `verify` | Check that every package has CI coverage, and that any `required` aggregator stays in sync with the rest of the workflow |
-| `update_actions` | Rewrite `uses:` pins in workflow files to current latest majors. `generate` already calls this after writing; run it standalone to bump pins in hand-maintained workflows |
+| `verify` | Check that every package has CI coverage, that any `required` aggregator stays in sync with the rest of the workflow, and that the running shorebird_ci is the one the workflow pins |
+| `update_actions` | Pin `uses:` refs in workflow files to each action's latest release by commit SHA (`owner/repo@<sha> # v1.2.3`). `generate` already calls this after writing; run it standalone to pin hand-maintained workflows |
+| `check_coverage` | Fail when line coverage in lcov tracefiles (default `coverage/lcov.info`) is below `--min` (default 100). `--exclude "**/*.g.dart"` leaves out generated sources; several tracefiles, as from test shards, are merged |
 
 CI runs these inside the generated workflow. You don't usually invoke
 them by hand:
@@ -45,25 +52,74 @@ them by hand:
 ## How the generated workflow works
 
 Two stages. A `setup` job checks out the repo with full history (needed
-for the diff against `origin/main`), installs Dart, `pub global
+for the diff; see [What each event tests](#what-each-event-tests)), installs Dart, `pub global
 activate`s `shorebird_ci`, runs `verify` as a sanity check, then runs
 `affected_packages` to compute which packages the PR touches. A matrix
 job fans out over only those packages, running per entry: checkout,
 SDK setup, `pub get` (plus any nested subpackages), format, analyze,
 bloc lint (if `bloc_lint` is a dependency), tests (with coverage if
-Codecov is configured), integration tests (if Flutter and an
-`integration_test/` directory exists), Codecov upload.
+Codecov is configured), integration tests (if Flutter with an
+`integration_test/` directory; see `integration_tests` under
+[Configuration](#configuration)), Codecov upload.
 
 A `cspell` job is added if a cspell config file is present at the repo
 root.
+
+A `zizmor` job lints every workflow in `.github/workflows/`, the
+generated ones and your own, with [zizmor](https://docs.zizmor.sh/),
+which finds GitHub Actions security mistakes such as template
+injection and credentials left on disk. It downloads the zizmor
+release this version of `shorebird_ci` pins from zizmor's GitHub
+releases and checks its SHA-256 before running it, rather than using a
+third-party action. It runs offline, with a read-only token that
+checkout doesn't keep and no secrets. To accept a finding, ignore it
+in `.github/zizmor.yml` or with a `# zizmor: ignore[<audit>]` comment
+([zizmor's docs](https://docs.zizmor.sh/usage/#ignoring-results)).
+`generate` runs the same zizmor once after writing and prints what it
+finds, so the job's first run isn't a surprise.
 
 Auto-detected: Dart vs. Flutter, Dart workspaces, Codecov, cspell,
 nested subpackages, `bloc_lint`, integration tests, pinned Flutter
 versions. Adding or removing packages requires no workflow changes;
 the setup job discovers them at runtime.
 
-`generate` also writes `.github/dependabot.yml` (if missing) so action
+Every action is pinned to a commit SHA, with its release tag in a
+trailing comment (`actions/checkout@<sha> # v7.0.1`). Whoever controls
+an action's repo can move a tag to new code; they can't move a commit.
+`generate` also writes `.github/dependabot.yml` (if missing), and
+Dependabot updates the SHA and the comment together, so action
 versions stay current over time.
+
+### What each event tests
+
+Each event diffs against a different base, so every run tests what that
+event changed and nothing more:
+
+| Event | Diffed against | Catches |
+|---|---|---|
+| `pull_request` | `origin/main` | what the PR breaks on its own |
+| `merge_group` | the queue entry's base commit (`merge_group.base_sha`), which includes the entries queued ahead of it | two PRs that each pass but break `main` together, before they land |
+| `push` to `main` | the commit `main` was at before the push (`github.event.before`) | the same, after they land, in repositories without a merge queue |
+| `workflow_dispatch` | nothing: every package runs | |
+
+A push whose previous commit is all zeros (a new branch), or isn't in
+the clone (a force push that dropped the only copy of the old head),
+runs every package, with a notice. After any other force push the run
+diffs the old tree against the new one, which is still what changed.
+
+Pushes are tested by default. A repository that would rather spend
+those CI minutes elsewhere opts out with `test_pushes: false` (under
+[Configuration](#configuration)); the workflow then has no `push:`
+trigger and a comment saying so, and `verify` reports it. A repository
+with a
+[merge queue](https://docs.github.com/en/repositories/configuring-branches-and-merges-in-your-repository/configuring-pull-request-merges/managing-a-merge-queue)
+is the usual one to opt out: the queue lands the exact commit its
+`merge_group` run tested, so the push run tests the same packages on
+the same tree again.
+
+Workflows generated before this diffed pushes against `origin/main`,
+which a push has already moved to `HEAD`, so a push to `main` tested
+nothing. `verify` fails on such a workflow; run `generate` again.
 
 ### Manual runs and the empty-diff case
 
@@ -72,14 +128,14 @@ a run from the **Run workflow** button in the Actions tab. Manual runs
 bypass the affected-packages diff and execute CI against every
 package, which is what you want when:
 
-- You just pushed an initial commit to `main` and the diff vs.
-  `origin/main` is empty.
 - You want to force a full re-check after editing CI configuration.
 - Something looks off and you want a baseline green run.
 
-For normal `push: main` events where the diff is empty, setup emits a
-GitHub notice pointing at the manual button so a green-but-skipped run
-isn't confused for a full pass.
+When a run's diff touches no package, setup emits a GitHub notice
+pointing at the manual button so a green-but-skipped run isn't
+confused for a full pass. `affected_packages` itself warns on stderr
+when `--base` and `--head` are the same commit, since that diff is
+empty by construction.
 
 ### Subpackage double-coverage
 
@@ -120,8 +176,9 @@ is set: generation fails if any package's slug resolves to `required`
 Pass the name of the GitHub Actions secret holding your Codecov upload
 token. The codecov-action step gets `token: ${{ secrets.<NAME> }}` in
 both `--style static` and `--style dynamic` (the default). In static,
-`secrets: inherit` is also emitted on each reusable workflow call so
-the secret is reachable from inside the reusable workflow.
+each reusable workflow call is passed that one secret by name, and the
+reusable workflow declares it, so the pub and test steps never see the
+repository's other secrets as `secrets: inherit` would give them.
 
 ```sh
 shorebird_ci generate --codecov-token-secret CODECOV_TOKEN
@@ -133,11 +190,20 @@ it.
 
 ### `--no-update-actions`
 
-By default, `generate` queries GitHub for current latest majors and
-bumps action pins after writing the workflow. `--no-update-actions`
-skips the network call and leaves the static pins in the template
-as-is. Use it in offline environments. Once you push, Dependabot picks
+By default, `generate` queries GitHub for each action's latest release
+and pins it by SHA after writing the workflow. `--no-update-actions`
+skips the network call and leaves the SHA pins built into this version
+of `shorebird_ci` as-is. Use it in offline environments. Once you push, Dependabot picks
 up bumps on its weekly schedule.
+
+### `--no-zizmor`
+
+Skips `generate`'s run of zizmor over `.github/workflows/` after
+writing. That run uses a `zizmor` on `PATH` if it's the version the
+generated job pins, and otherwise downloads that release to a per-user
+cache (`~/.cache/shorebird_ci/zizmor`, or `%LOCALAPPDATA%` on
+Windows), checking its SHA-256. Its findings never fail `generate`.
+The generated `zizmor` job is emitted either way.
 
 ### `--style static`
 
@@ -170,11 +236,71 @@ packages):
 shorebird_ci verify --ignore e2e,other_package
 ```
 
+## Configuration
+
+Anything that changes what `generate` writes and isn't a fact it can
+read out of the repository goes in a `shorebird_ci:` block, so
+`verify` can rebuild the workflows and tell a hand edit from
+generated output. A flag passed on the command line leaves nothing
+behind, so the next `generate` run drops it.
+
+Per package, in the package's own `pubspec.yaml`:
+
+```yaml
+shorebird_ci:
+  min_coverage: 99.7
+  runners: [ubuntu-latest, macos-latest]
+  needs_redis: true
+  integration_tests: false
+  report_on: lib,routes
+  coverage_excludes: "lib/generated/**"
+  total_shards: 4
+  inputs: ["openapi.yaml"]
+```
+
+`integration_tests` turns `flutter test integration_test` on or off
+for a Flutter package with files under `integration_test/`. Left out,
+it is on when the package also has a `linux/` directory, since the
+Linux desktop is the only device a hosted `ubuntu-latest` runner has.
+Each leg runs the tests on its runner's desktop (`-d linux`, `-d
+macos`, `-d windows`), and skips them with a notice when the package
+has no directory for that platform. On Linux the step installs GTK's
+dev packages and runs the tests under `xvfb-run`. Pull requests always
+run on `ubuntu-latest`, as does every leg in the dynamic style, so
+`true` on a package without `linux/` runs them only on the push legs
+of a `--style static` workflow's `runners:`, and never in the dynamic
+style.
+
+Repository-wide, in the repository root's `pubspec.yaml`:
+
+```yaml
+shorebird_ci:
+  required: true
+  fatal_infos: true
+  codecov_token_secret: CODECOV_TOKEN
+  test_pushes: false
+```
+
+Each repository-wide key mirrors the flag of the same name, and a flag
+still wins where both are set. `test_pushes: false` has no flag: it
+leaves the `push:` trigger out, and `verify` rebuilds workflows from
+this block alone, so a flag typed once would be undone. See [What each
+event tests](#what-each-event-tests).
+
 ## Customization
 
-The generated file is a normal YAML file, not a locked artifact. Edit
-freely. The tool's ongoing role is `verify`, not regeneration. Common
-edits the tool doesn't make for you:
+`verify` fails when a workflow `generate --style static` wrote is not
+what it writes now, naming the line. That holds per file rather than
+per repository, so an orchestrator sitting beside a dynamic workflow
+is still rebuilt and compared. Change the repository or the
+`shorebird_ci:` blocks above and re-run `generate` rather than
+patching the file. An action ref is the exception: `generate`'s own
+update step moves every pin past the ones built into it, and
+Dependabot keeps moving them, so a bumped SHA is not drift.
+
+A `--style dynamic` workflow is a normal YAML file, not a locked
+artifact. Edit freely: the tool's ongoing role there is `verify`, not
+regeneration. Common edits the tool doesn't make for you:
 
 - **Branch name.** The workflow triggers on `pull_request` and `push`
   against `main` only. Repos using `master`, `trunk`, etc. need to
@@ -201,3 +327,6 @@ When `verify` reports missing packages (only possible in repos using
 deps computed. You decide which workflow file and which filter group
 to add it to; read the existing structure and make the call.
 
+When `verify` reports `REGENERATE`, don't patch the line it names. Either
+the repository has drifted from the declaration or the declaration is
+missing: find which, fix that, and re-run `generate`.

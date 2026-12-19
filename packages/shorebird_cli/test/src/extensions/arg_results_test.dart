@@ -10,8 +10,10 @@ import 'package:scoped_deps/scoped_deps.dart';
 import 'package:shorebird_cli/src/code_signer.dart';
 import 'package:shorebird_cli/src/common_arguments.dart';
 import 'package:shorebird_cli/src/extensions/arg_results.dart';
+import 'package:shorebird_cli/src/flutter_build_options.dart';
 import 'package:shorebird_cli/src/logging/logging.dart';
 import 'package:shorebird_cli/src/release_type.dart';
+import 'package:shorebird_cli/src/shorebird_documentation.dart';
 import 'package:test/test.dart';
 
 import '../fakes.dart';
@@ -221,7 +223,67 @@ void main() {
           CommonArguments.obfuscateArg.name,
           negatable: false,
         )
-        ..addFlag('verbose', abbr: 'v');
+        ..addFlag('verbose', abbr: 'v')
+        ..addFlutterBuildOptions();
+    });
+
+    group('flutter build options', () {
+      test('forwards flags given without --', () {
+        final result = parser.parse([
+          'android',
+          '--no-tree-shake-icons',
+          '--pub',
+          '--ignore-deprecation',
+        ]);
+        expect(result.forwardedArgs, [
+          '--ignore-deprecation',
+          '--pub',
+          '--no-tree-shake-icons',
+        ]);
+      });
+
+      test('forwards every value of an option, commas intact', () {
+        final result = parser.parse([
+          'android',
+          '-P',
+          'a=1,2',
+          '--android-project-arg=b=3',
+          '--code-size-directory',
+          'sizes',
+        ]);
+        expect(result.forwardedArgs, [
+          '--android-project-arg=a=1,2',
+          '--android-project-arg=b=3',
+          '--code-size-directory=sizes',
+        ]);
+      });
+
+      test('keeps args after -- alongside them', () {
+        final result = parser.parse([
+          'android',
+          '--no-pub',
+          '--',
+          '--extra-gen-snapshot-options=--foo',
+        ]);
+        expect(result.forwardedArgs, [
+          '--extra-gen-snapshot-options=--foo',
+          '--no-pub',
+        ]);
+      });
+
+      test('forwards nothing for options not passed', () {
+        final result = parser.parse(['android']);
+        expect(result.forwardedArgs, isEmpty);
+      });
+
+      test('are hidden from --help', () {
+        expect(parser.usage, isNot(contains('tree-shake-icons')));
+      });
+
+      test('none is registered twice', () {
+        final names = flutterBuildOptions.map((o) => o.name);
+        expect(names.toSet(), hasLength(names.length));
+      });
     });
 
     test('returns an empty list when rest is empty', () {
@@ -561,6 +623,77 @@ void main() {
           );
         },
       );
+
+      group('key size', () {
+        late ShorebirdLogger logger;
+        late ArgResults result;
+
+        setUp(() {
+          logger = MockShorebirdLogger();
+          result = parser.parse([
+            '--${CommonArguments.publicKeyArg.name}=${publicKeyFile.path}',
+          ]);
+        });
+
+        Future<void> resolve() => runScoped(
+          result.warnIfPublicKeyBelowRecommended,
+          values: {
+            codeSignerRef.overrideWith(() => codeSigner),
+            loggerRef.overrideWith(() => logger),
+          },
+        );
+
+        test('warns once about a key under 3072 bits', () async {
+          when(() => codeSigner.publicKeyBits(any())).thenReturn(2048);
+
+          await resolve();
+          await resolve();
+
+          verify(
+            () => logger.warn(
+              any(
+                that: allOf(
+                  contains('2048-bit RSA'),
+                  contains('at least 3072 bits'),
+                  contains(
+                    '$docsUrl/code-push/guides/patch-signing/',
+                  ),
+                ),
+              ),
+            ),
+          ).called(1);
+        });
+
+        test('says nothing about a 3072-bit key', () async {
+          when(() => codeSigner.publicKeyBits(any())).thenReturn(3072);
+
+          await resolve();
+
+          verifyNever(() => logger.warn(any()));
+        });
+
+        test('says nothing when the size is unknown', () async {
+          when(() => codeSigner.publicKeyBits(any())).thenReturn(null);
+
+          await resolve();
+
+          verifyNever(() => logger.warn(any()));
+        });
+
+        test('says nothing when resolving the key for a patch', () async {
+          when(() => codeSigner.publicKeyBits(any())).thenReturn(2048);
+
+          await runScoped(
+            result.resolvePublicKeyPem,
+            values: {
+              codeSignerRef.overrideWith(() => codeSigner),
+              loggerRef.overrideWith(() => logger),
+            },
+          );
+
+          verifyNever(() => logger.warn(any()));
+        });
+      });
 
       group('when the public key is malformed', () {
         late ShorebirdLogger logger;

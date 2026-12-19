@@ -5,15 +5,13 @@ import 'package:mason_logger/mason_logger.dart';
 import 'package:path/path.dart' as p;
 import 'package:shorebird_cli/src/artifact_builder/artifact_builder.dart';
 import 'package:shorebird_cli/src/artifact_manager.dart';
-import 'package:shorebird_cli/src/code_push_client_wrapper.dart';
 import 'package:shorebird_cli/src/commands/release/apple_releaser_mixin.dart';
 import 'package:shorebird_cli/src/commands/release/releaser.dart';
 import 'package:shorebird_cli/src/doctor.dart';
 import 'package:shorebird_cli/src/extensions/arg_results.dart';
-import 'package:shorebird_cli/src/logging/logging.dart';
+import 'package:shorebird_cli/src/release_artifact_source.dart';
 import 'package:shorebird_cli/src/release_type.dart';
 import 'package:shorebird_cli/src/shorebird_env.dart';
-import 'package:shorebird_cli/src/third_party/flutter_tools/lib/flutter_tools.dart';
 import 'package:shorebird_cli/src/validators/validators.dart';
 import 'package:shorebird_code_push_client/shorebird_code_push_client.dart';
 
@@ -50,23 +48,27 @@ class IosFrameworkReleaser extends Releaser with AppleReleaserMixin {
 
   @override
   Future<void> assertArgsAreValid() async {
-    if (!argResults.wasParsed('release-version')) {
-      logger.err('Missing required argument: --release-version');
-      throw ProcessExit(ExitCode.usage.code);
-    }
+    assertReleaseVersionProvided();
   }
 
   @override
   Future<FileSystemEntity> buildReleaseArtifacts() async {
+    await assertReleaseVersionCanBeBuiltIn();
     await runReleaseBuild(
       (buildArgs, base64PublicKey) => artifactBuilder.buildIosFramework(
+        releaseVersion: _releaseVersion,
+        appId: moduleAppId,
         target: target,
         // `release` parses `--no-codesign` itself (for ipa builds), so it
         // isn't forwarded with the rest.
         args: [...buildArgs, if (!argResults.appleCodesign) '--no-codesign'],
         base64PublicKey: base64PublicKey,
         ddMaxBytes: ddMaxBytes,
+        applyLegacyDdDefault: true,
       ),
+    );
+    await assertModuleCarriesAppId(
+      () async => artifactManager.readAppXcframeworkShorebirdYaml(),
     );
 
     // Copy release xcframework to a new directory to avoid overwriting with
@@ -101,23 +103,24 @@ class IosFrameworkReleaser extends Releaser with AppleReleaserMixin {
   @override
   Future<String> getReleaseVersion({
     required FileSystemEntity releaseArtifactRoot,
-  }) async {
-    return argResults['release-version'] as String;
-  }
+  }) async => _releaseVersion;
+
+  String get _releaseVersion =>
+      (argResults['release-version'] as String).trim();
 
   @override
-  Future<void> uploadReleaseArtifacts({
-    required Release release,
-    required String appId,
-  }) async {
-    await codePushClientWrapper.createIosFrameworkReleaseArtifacts(
-      appId: appId,
-      releaseId: release.id,
-      appFrameworkPath: p.join(releaseDirectory.path, 'App.xcframework'),
-      signing: signing,
-      preservePackage: release.selectionProtocol == 3,
-    );
-  }
+  Future<List<ReleaseArtifactSource>> releaseArtifactSources() async => [
+    ReleaseArtifactSource(
+      path: p.join(releaseDirectory.absolute.path, 'App.xcframework'),
+      packaging: selectionProtocol == 3
+          ? ReleaseArtifactPackaging.ditto
+          : ReleaseArtifactPackaging.zip,
+      name: 'xcframework',
+      arch: 'xcframework',
+      platform: ReleasePlatform.ios,
+      canSideload: false,
+    ),
+  ];
 
   @override
   String get postReleaseInstructions {

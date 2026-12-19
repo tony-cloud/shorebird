@@ -1,8 +1,10 @@
 import 'dart:io';
 
 import 'package:mason_logger/mason_logger.dart';
+import 'package:path/path.dart' as p;
 import 'package:shorebird_cli/src/artifact_builder/artifact_builder.dart';
 import 'package:shorebird_cli/src/code_push_client_wrapper.dart';
+import 'package:shorebird_cli/src/command_error.dart';
 import 'package:shorebird_cli/src/commands/build_preconditions.dart';
 import 'package:shorebird_cli/src/commands/release/release.dart';
 import 'package:shorebird_cli/src/commands/release/releaser.dart';
@@ -10,11 +12,10 @@ import 'package:shorebird_cli/src/doctor.dart';
 import 'package:shorebird_cli/src/logging/logging.dart';
 import 'package:shorebird_cli/src/metadata/metadata.dart';
 import 'package:shorebird_cli/src/platform/platform.dart';
+import 'package:shorebird_cli/src/release_artifact_source.dart';
 import 'package:shorebird_cli/src/release_type.dart';
 import 'package:shorebird_cli/src/shorebird_android_artifacts.dart';
-import 'package:shorebird_cli/src/shorebird_documentation.dart';
-import 'package:shorebird_cli/src/third_party/flutter_tools/lib/flutter_tools.dart';
-import 'package:shorebird_code_push_client/shorebird_code_push_client.dart';
+import 'package:shorebird_cli/src/shorebird_env.dart';
 
 /// {@template android_releaser}
 /// Functions to create an Android release.
@@ -27,6 +28,10 @@ class AndroidReleaser extends Releaser {
     required super.target,
   });
 
+  /// The architectures the built app bundle actually produced, once
+  /// [releaseArtifactSources] has inspected it.
+  Set<Arch>? _preparedArchitectures;
+
   @override
   FileSystemEntity get nativeSelectionPackage =>
       shorebirdAndroidArtifacts.findAab(project: projectRoot, flavor: flavor);
@@ -36,6 +41,15 @@ class AndroidReleaser extends Releaser {
 
   @override
   ReleaseType get releaseType => ReleaseType.android;
+
+  @override
+  Map<Arch, String> get debugInfoFileNames => {
+    for (final arch in AndroidArch.availableAndroidArchs)
+      arch: 'app.${arch.targetPlatformCliArg}.symbols',
+  };
+
+  @override
+  Set<Arch> get builtArchitectures => _preparedArchitectures ?? architectures;
 
   @override
   String get supplementPlatformSubdir => 'android';
@@ -68,23 +82,21 @@ class AndroidReleaser extends Releaser {
     assertReleaseVersionFlagNotProvided();
 
     if (generateApk && splitApk) {
-      logger
-        ..err(
-          'Shorebird does not support the split-per-abi option at this time',
-        )
-        ..info(
-          '''
-Split APKs are each given a different release version than what is specified in the pubspec.yaml.
-
-See ${link(uri: Uri.parse('https://github.com/flutter/flutter/issues/39817'))} for more information about this issue.
-Please file an issue at ${link(uri: Uri.parse(openShorebirdIssueUrl))} if you would like shorebird to support this.''',
-        );
-      throw ProcessExit(ExitCode.unavailable.code);
+      throw CommandError(
+        message:
+            'Shorebird does not support --split-per-abi: each split APK gets '
+            'a different version than the one in your pubspec.yaml.',
+        hint:
+            'Re-run without --split-per-abi. To ask for support, upvote '
+            'https://github.com/tony-cloud/shorebird/issues/1141.',
+        exitCode: ExitCode.unavailable,
+      );
     }
   }
 
   @override
   Future<FileSystemEntity> buildReleaseArtifacts() async {
+    _preparedArchitectures = null;
     final aab = await runReleaseBuild((buildArgs, base64PublicKey) async {
       final aab = await artifactBuilder.buildAppBundle(
         flavor: flavor,
@@ -123,32 +135,57 @@ Please file an issue at ${link(uri: Uri.parse(openShorebirdIssueUrl))} if you wo
           .extractReleaseVersionFromAppBundle(releaseArtifactRoot.path);
       releaseVersionProgress.complete('Release version: $releaseVersion');
     } on Exception catch (error) {
-      releaseVersionProgress.fail('$error');
-      throw ProcessExit(ExitCode.software.code);
+      releaseVersionProgress.fail();
+      throw CommandError(
+        message:
+            'Unable to read the release version from the app bundle: '
+            '$error',
+        exitCode: ExitCode.software,
+      );
     }
 
+    _explainVersionNameNotOnIos(releaseVersion);
     return releaseVersion;
   }
 
+  /// Explains, for an app that also builds for iOS, that an Android version
+  /// name iOS can't have (a flavor's `versionNameSuffix`, a pre-release
+  /// version) makes this a different Shorebird release from any iOS build,
+  /// which customers otherwise find out from the console. iOS versions are
+  /// only digits and dots: Flutter drops everything else from the build name.
+  void _explainVersionNameNotOnIos(String releaseVersion) {
+    final projectRoot = shorebirdEnv.getShorebirdProjectRoot();
+    if (projectRoot == null ||
+        !Directory(p.join(projectRoot.path, 'ios')).existsSync()) {
+      return;
+    }
+    final versionName = releaseVersion.split('+').first;
+    // An empty name is warned about by the release command.
+    if (versionName.isEmpty) return;
+    if (RegExp(r'^[0-9.]+$').hasMatch(versionName)) return;
+    logger.info(
+      '''Android's version name $versionName has characters iOS versions can't (they are only digits and dots), so an iOS release of this build will be a different Shorebird release, and each needs its own patches. To share one release across platforms, drop the versionNameSuffix in android/app/build.gradle (or build.gradle.kts) and any pre-release part of the version.''',
+    );
+  }
+
   @override
-  Future<void> uploadReleaseArtifacts({
-    required String appId,
-    required Release release,
-  }) async {
+  Future<List<ReleaseArtifactSource>> releaseArtifactSources() async {
     final aabFile = shorebirdAndroidArtifacts.findAab(
       project: projectRoot,
       flavor: flavor,
     );
-    await codePushClientWrapper.createAndroidReleaseArtifacts(
-      appId: appId,
-      releaseId: release.id,
+    final artifacts = await codePushClientWrapper.androidReleaseArtifactSources(
       projectRoot: projectRoot.path,
       aabPath: aabFile.path,
       platform: releaseType.releasePlatform,
       architectures: architectures,
       flavor: flavor,
-      signing: signing,
     );
+    _preparedArchitectures = {
+      for (final arch in architectures)
+        if (artifacts.any((artifact) => artifact.arch == arch.arch)) arch,
+    };
+    return artifacts;
   }
 
   @override

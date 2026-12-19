@@ -194,6 +194,63 @@ void main() {
     },
   );
 
+  test('command warns when base and head are the same commit', () async {
+    // A push to main diffed against origin/main, which the push already
+    // moved to HEAD, finds nothing to test. Say so rather than print a
+    // bare [] that reads as a pass.
+    createPackage(tempDir, 'packages/foo', 'foo');
+    initGitRepo(tempDir);
+
+    final err = StringBuffer();
+    final out = StringBuffer();
+    final code = await IOOverrides.runZoned(
+      () =>
+          (CommandRunner<int>(
+            'test',
+            'test',
+          )..addCommand(AffectedPackagesCommand())).run([
+            'affected_packages',
+            '--repo-root',
+            tempDir.path,
+            '--base',
+            'HEAD',
+          ]),
+      stderr: () => _BufferStdout(err),
+      stdout: () => _BufferStdout(out),
+    );
+
+    expect(code, 0);
+    expect(out.toString(), '[]\n');
+    expect(err.toString(), contains('are the same commit'));
+  });
+
+  test('command does not warn when base and head differ', () async {
+    createPackage(tempDir, 'packages/foo', 'foo');
+    initGitRepo(tempDir);
+    File(p.join(tempDir.path, 'packages/foo/x.txt')).writeAsStringSync('x');
+    commitAll(tempDir, 'change foo');
+
+    final err = StringBuffer();
+    final code = await IOOverrides.runZoned(
+      () =>
+          (CommandRunner<int>(
+            'test',
+            'test',
+          )..addCommand(AffectedPackagesCommand())).run([
+            'affected_packages',
+            '--repo-root',
+            tempDir.path,
+            '--base',
+            'HEAD~1',
+          ]),
+      stderr: () => _BufferStdout(err),
+      stdout: () => _BufferStdout(StringBuffer()),
+    );
+
+    expect(code, 0);
+    expect(err.toString(), isEmpty);
+  });
+
   test('command exits 1 when base ref is missing', () async {
     // No origin/main in the temp git repo → git diff fails with
     // "Could not access 'origin/main'". The command should report a
@@ -212,42 +269,48 @@ void main() {
   });
 
   // The two tests below exercise the --repo-root autodiscovery path
-  // (`git rev-parse --show-toplevel`) by setting Directory.current.
-  // Save+restore in try/finally so subsequent tests in this file see
-  // the original cwd. Test isolation across files is fine because each
-  // test file runs in its own isolate w/ isolate-local cwd.
+  // (`git rev-parse --show-toplevel`) from tempDir. They pass it as the
+  // command's working directory rather than setting Directory.current,
+  // which every suite in the test process shares.
   test('repoRoot autodiscovers via git rev-parse when not passed', () async {
     initGitRepo(tempDir);
     createPackage(tempDir, 'packages/foo', 'foo');
 
-    final original = Directory.current;
-    Directory.current = tempDir;
-    try {
-      final runner = CommandRunner<int>('test', 'test')
-        ..addCommand(AffectedPackagesCommand());
-      final code = await runner.run(['affected_packages', '--all']);
-      expect(code, 0);
-    } finally {
-      Directory.current = original;
-    }
+    final runner = CommandRunner<int>('test', 'test')
+      ..addCommand(AffectedPackagesCommand(workingDirectory: tempDir.path));
+    final code = await runner.run(['affected_packages', '--all']);
+    expect(code, 0);
   });
 
-  test('repoRoot falls back to "." when not inside a git repo', () async {
-    // tempDir is intentionally NOT a git repo. The autodiscovery
-    // `git rev-parse` will exit non-zero → mixin returns '.', which
-    // resolves to tempDir (our cwd) — confirmed by the friendly-error
-    // exit 1 from running git diff in a non-git tree.
-    createPackage(tempDir, 'packages/foo', 'foo');
+  test(
+    'repoRoot falls back to the working directory outside a git repo',
+    () async {
+      // tempDir is intentionally NOT a git repo. The autodiscovery
+      // `git rev-parse` exits non-zero, so the mixin returns the working
+      // directory (tempDir), confirmed by the friendly-error exit 1 from
+      // running git diff in a non-git tree.
+      createPackage(tempDir, 'packages/foo', 'foo');
 
-    final original = Directory.current;
-    Directory.current = tempDir;
-    try {
       final runner = CommandRunner<int>('test', 'test')
-        ..addCommand(AffectedPackagesCommand());
+        ..addCommand(AffectedPackagesCommand(workingDirectory: tempDir.path));
       final code = await runner.run(['affected_packages']);
       expect(code, 1);
-    } finally {
-      Directory.current = original;
-    }
-  });
+    },
+  );
+}
+
+/// Collects what's written to stdout or stderr into a [StringBuffer].
+class _BufferStdout implements Stdout {
+  _BufferStdout(this._buffer);
+
+  final StringBuffer _buffer;
+
+  @override
+  void write(Object? object) => _buffer.write(object);
+
+  @override
+  void writeln([Object? object = '']) => _buffer.writeln(object);
+
+  @override
+  dynamic noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);
 }

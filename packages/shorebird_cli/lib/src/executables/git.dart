@@ -62,6 +62,12 @@ class Git {
       executable,
       arguments,
       workingDirectory: workingDirectory,
+      // Never through `cmd /c` on Windows: cmd treats `^` as its escape
+      // character and strips it, so `<rev>^{commit}` reaches git as
+      // `<rev>{commit}`, and `&`, `|`, `<`, `>` in a path split the command.
+      // Git for Windows puts git.exe on PATH, which CreateProcessW finds
+      // without the shell.
+      runInShell: false,
     );
     if (result.exitCode != 0) {
       final stderr = '${result.stderr}';
@@ -94,16 +100,20 @@ class Git {
   }
 
   /// Checks out the git repository located at [directory] to the [revision].
+  ///
+  /// When [branch] is provided, creates or resets that local branch at
+  /// [revision] (`git checkout -B <branch> <revision>`).
   Future<void> checkout({
     required String directory,
     required String revision,
+    String? branch,
   }) async {
     await git([
       '-C',
       directory,
-      '-c',
-      'advice.detachedHead=false',
+      if (branch == null) ...['-c', 'advice.detachedHead=false'],
       'checkout',
+      if (branch != null) ...['-B', branch],
       revision,
     ]);
   }
@@ -156,6 +166,17 @@ class Git {
       revision,
     ], workingDirectory: directory);
     return '${result.stdout}'.trim();
+  }
+
+  /// The output of `git status --porcelain` for the working tree containing
+  /// [directory]: one line per changed or untracked file anywhere in it, or
+  /// empty when it is clean.
+  Future<String> statusPorcelain({required String directory}) async {
+    final result = await git([
+      'status',
+      '--porcelain',
+    ], workingDirectory: directory);
+    return '${result.stdout}';
   }
 
   /// The output of `git symbolic-ref [revision]` for the git repository located

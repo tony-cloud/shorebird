@@ -1,4 +1,4 @@
-// cspell:words precaching
+// cspell:words precached precaching refspec
 import 'dart:convert';
 import 'dart:io';
 
@@ -7,13 +7,16 @@ import 'package:mason_logger/mason_logger.dart';
 import 'package:path/path.dart' as p;
 import 'package:pub_semver/pub_semver.dart';
 import 'package:scoped_deps/scoped_deps.dart';
+import 'package:shorebird_cli/src/artifact_builder/legacy_flutter_jar.dart';
 import 'package:shorebird_cli/src/artifact_builder/shorebird_tracer.dart';
 import 'package:shorebird_cli/src/cache_pruning.dart';
 import 'package:shorebird_cli/src/executables/executables.dart';
 import 'package:shorebird_cli/src/extensions/version.dart';
+import 'package:shorebird_cli/src/flutter_pin_cache.dart';
 import 'package:shorebird_cli/src/flutter_version_constraints.dart';
 import 'package:shorebird_cli/src/logging/logging.dart';
 import 'package:shorebird_cli/src/platform.dart';
+import 'package:shorebird_cli/src/release_type.dart';
 import 'package:shorebird_cli/src/security_profile.dart';
 import 'package:shorebird_cli/src/shorebird_env.dart';
 import 'package:shorebird_cli/src/shorebird_process.dart';
@@ -24,6 +27,50 @@ final shorebirdFlutterRef = create(ShorebirdFlutter.new);
 
 /// The [ShorebirdFlutter] instance available in the current zone.
 ShorebirdFlutter get shorebirdFlutter => read(shorebirdFlutterRef);
+
+/// A set of engine artifacts that installing a Flutter revision downloads up
+/// front with `flutter precache`, so a build doesn't stall on them unannounced.
+///
+/// Every install also gets Flutter's universal artifacts (`--universal`: the
+/// Dart SDK, the patched SDK, host tools), which any build needs.
+enum FlutterArtifacts {
+  /// What an Android build needs up front: the universal artifacts alone.
+  ///
+  /// The build fetches its `gen_snapshot`s (about 30 MB) itself, and Gradle
+  /// fetches the engine from Maven. `flutter precache --android` would also
+  /// fetch the internal-build artifacts ([androidLegacyFlutterJar], about
+  /// 700 MB) that a normal build never reads, and Flutter ignores
+  /// `--no-android_internal_build` and `--android_gen_snapshot`.
+  android,
+
+  /// Flutter's internal-build Android artifacts (`--android`), which hold a
+  /// `flutter.jar` for each ABI.
+  ///
+  /// Only an app with a plugin that still references `flutter.jar` needs
+  /// them (see [LegacyFlutterJarReference]). Includes [android].
+  androidLegacyFlutterJar,
+
+  /// iOS artifacts (`--ios`). Fetched on macOS only.
+  ios;
+
+  /// What an install fetches when no build says which platform it is for
+  /// (`shorebird flutter precache`, say): Android and, on macOS, iOS.
+  static Set<FlutterArtifacts> get forHost => {
+    FlutterArtifacts.android,
+    if (platform.isMacOS) FlutterArtifacts.ios,
+  };
+
+  /// What a build of [releaseType] needs up front. Desktop builds need only
+  /// the universal artifacts and fetch their own.
+  static Set<FlutterArtifacts> forReleaseType(ReleaseType releaseType) =>
+      switch (releaseType) {
+        ReleaseType.android || ReleaseType.aar => {FlutterArtifacts.android},
+        ReleaseType.ios || ReleaseType.iosFramework => {FlutterArtifacts.ios},
+        ReleaseType.linux ||
+        ReleaseType.macos ||
+        ReleaseType.windows => const {},
+      };
+}
 
 /// {@template shorebird_flutter}
 /// Helps manage the Flutter installation used by Shorebird.
@@ -39,8 +86,16 @@ class ShorebirdFlutter {
   /// is pinned to.
   static const fvmExecutable = 'fvm';
 
-  /// Arguments to pass to `flutter precache`.
-  List<String> get precacheArgs => ['--android', if (platform.isMacOS) '--ios'];
+  /// Arguments to pass to `flutter precache` to fetch [artifacts].
+  ///
+  /// `--universal` is named explicitly: with no platform flag at all,
+  /// precache fetches every platform the host enables.
+  List<String> precacheArgs(Set<FlutterArtifacts> artifacts) => [
+    '--universal',
+    if (artifacts.contains(FlutterArtifacts.androidLegacyFlutterJar))
+      '--android',
+    if (artifacts.contains(FlutterArtifacts.ios) && platform.isMacOS) '--ios',
+  ];
 
   bool get _managed =>
       ToolchainSecurity.load(shorebirdEnv.shorebirdRoot).profile.isHardened;
@@ -51,9 +106,142 @@ class ShorebirdFlutter {
         .path;
   }
 
+  /// The git directory that answers version and ref lookups for [revision]
+  /// (the active one by default).
+  ///
+  /// That revision's checkout when it is installed, since it already holds
+  /// every ref. Otherwise [ShorebirdEnv.flutterRefsDirectory], so a lookup
+  /// never needs a Flutter installed: a build with `--flutter-version`
+  /// resolves and installs only the Flutter it uses. That clone is fetched
+  /// again when it doesn't know [revision] (a new pin after
+  /// `shorebird upgrade`), as the launcher fetches the pinned checkout today.
+  Future<String> _gitDirectory({String? revision}) async {
+    revision ??= shorebirdEnv.flutterRevision;
+    if (isInstalled(revision: revision)) {
+      return _workingDirectory(revision: revision);
+    }
+    final refsDirectory = await _ensureRefsRepository();
+    if (!await _hasCommit(directory: refsDirectory, revision: revision)) {
+      try {
+        await git.fetch(directory: refsDirectory);
+        // A version pin may resolve to a newer revision now.
+        clearFlutterPinCache();
+      } on Exception catch (error) {
+        logger.detail('Failed to fetch Flutter versions: $error');
+      }
+    }
+    return refsDirectory;
+  }
+
+  /// Whether the git repository at [directory] has commit [revision].
+  Future<bool> _hasCommit({
+    required String directory,
+    required String revision,
+  }) async {
+    try {
+      await git.revParse(revision: '$revision^{commit}', directory: directory);
+      return true;
+    } on ProcessException {
+      return false;
+    }
+  }
+
+  /// Clones [ShorebirdEnv.flutterRefsDirectory] if it isn't there yet, and
+  /// returns its path.
+  ///
+  /// The clone is bare and treeless: commits and refs only (about 60 MB), the
+  /// least that `for-each-ref --contains` and `rev-parse` of a hash need.
+  /// Like an install, it is cloned into a staging directory and published by
+  /// rename, so an interrupted clone is never mistaken for a finished one.
+  Future<String> _ensureRefsRepository() async {
+    final refsDirectory = shorebirdEnv.flutterRefsDirectory;
+    if (refsDirectory.existsSync()) return refsDirectory.path;
+
+    _reclaimStaleDirectories(
+      parent: refsDirectory.parent,
+      prefix: '${p.basename(refsDirectory.path)}.',
+    );
+    final progress = logger.progress('Cloning the Flutter version index');
+    final stagingDirectory = Directory(_reclaimablePath(refsDirectory.path));
+    try {
+      await git.clone(
+        url: shorebirdEnv.flutterGitUrl,
+        outputDirectory: stagingDirectory.path,
+        args: [
+          '--bare',
+          '--filter=tree:0',
+          // The refs a checkout has, so lookups read the same names
+          // whichever directory answers them.
+          '--config',
+          'remote.origin.fetch=+refs/heads/*:refs/remotes/origin/*',
+        ],
+      );
+      // Git before 2.27 ignores a fetch refspec set with `--config` for the
+      // clone's own fetch, which would leave refs/remotes/origin empty.
+      await git.fetch(directory: stagingDirectory.path);
+      stagingDirectory.renameSync(refsDirectory.path);
+      // Its refs may be newer than those that answered the cached pins.
+      clearFlutterPinCache();
+      progress.complete();
+    } catch (error) {
+      deleteIgnoringErrors(stagingDirectory);
+      // A peer publishing first is not a failure: its clone is as good.
+      if (refsDirectory.existsSync()) {
+        progress.complete();
+        return refsDirectory.path;
+      }
+      progress.fail('Failed to clone the Flutter version index');
+      rethrow;
+    }
+    return refsDirectory.path;
+  }
+
   /// Marker written once `flutter precache` has succeeded for an installed
-  /// revision.
+  /// revision. Each line names a [FlutterArtifacts] it fetched, or
+  /// [_universalStampEntry]; every stamp written has that entry.
+  ///
+  /// An empty one was written by a CLI that always ran
+  /// `flutter precache --android`, plus `--ios` on macOS, so it stands for
+  /// all of those ([_legacyStampEntries]).
   static const precacheStampName = '.shorebird_precache';
+
+  static const _universalStampEntry = 'universal';
+
+  /// What an empty [precacheStampName] stands for.
+  Set<String> get _legacyStampEntries => {
+    _universalStampEntry,
+    FlutterArtifacts.android.name,
+    FlutterArtifacts.androidLegacyFlutterJar.name,
+    if (platform.isMacOS) FlutterArtifacts.ios.name,
+  };
+
+  /// The entries [stamp] records, or null if there is no stamp to read.
+  Set<String>? _readPrecacheStamp(File stamp) {
+    final String contents;
+    try {
+      contents = stamp.readAsStringSync();
+    } on FileSystemException {
+      return null;
+    }
+    final entries = LineSplitter.split(
+      contents,
+    ).map((line) => line.trim()).where((line) => line.isNotEmpty).toSet();
+    return entries.isEmpty ? _legacyStampEntries : entries;
+  }
+
+  /// [artifacts] as the stamp entries that say they are fetched.
+  Set<String> _stampEntries(Set<FlutterArtifacts> artifacts) => {
+    _universalStampEntry,
+    for (final artifact in artifacts) artifact.name,
+    // The internal-build artifacts come with the rest of `--android`.
+    if (artifacts.contains(FlutterArtifacts.androidLegacyFlutterJar))
+      FlutterArtifacts.android.name,
+  };
+
+  /// Local branch name checked out for cached Flutter revisions so
+  /// `flutter_tools` resolves feature flags with `stable` defaults instead of
+  /// `[user-branch]`.
+  static const flutterBranchName = 'stable';
 
   /// Suffix identifying a directory an install is still writing into.
   static const _stagingSuffix = '.tmp';
@@ -99,9 +287,8 @@ class ShorebirdFlutter {
     required String revision,
     required String? version,
   }) async {
-    final installProgress = logger.progress(
-      'Installing Flutter $version (${shortRevisionString(revision)})',
-    );
+    final flutterLabel = formatVersion(revision: revision, version: version);
+    final installProgress = logger.progress('Installing Flutter $flutterLabel');
 
     // Carries this instant, so no earlier run's staging directory can share
     // the name and no directory has to be cleared before the clone.
@@ -128,10 +315,12 @@ class ShorebirdFlutter {
             ],
           );
 
-          // Checkout the correct revision.
+          // Check out on a local `stable` branch so flutter_tools resolves
+          // feature flags with stable defaults instead of `[user-branch]`.
           await git.checkout(
             directory: stagingDirectory.path,
             revision: revision,
+            branch: flutterBranchName,
           );
 
           stagingDirectory.renameSync(targetDirectory.path);
@@ -152,8 +341,7 @@ class ShorebirdFlutter {
         return;
       }
 
-      final short = shortRevisionString(revision);
-      installProgress.fail('Failed to install Flutter $version ($short)');
+      installProgress.fail('Failed to install Flutter $flutterLabel');
       logger.err('$error');
       deleteIgnoringErrors(stagingDirectory);
       rethrow;
@@ -217,6 +405,22 @@ class ShorebirdFlutter {
     return !File(p.join(directory.path, 'bin', launcher)).existsSync();
   }
 
+  /// The directory Flutter [revision] is installed in, whether or not it is
+  /// there yet.
+  Directory installDirectory({required String revision}) =>
+      Directory(_workingDirectory(revision: revision));
+
+  /// Whether [revision] has a finished checkout in [installDirectory].
+  ///
+  /// [_cloneAndCheckout] publishes a checkout only once it is complete, and a
+  /// directory without the Flutter launcher is an older, interrupted install.
+  /// This does not ask for [precacheStampName]: the pinned revision is
+  /// installed by the shell bootstrap, which never runs precache.
+  bool isInstalled({required String revision}) {
+    final directory = installDirectory(revision: revision);
+    return directory.existsSync() && !_isUnusableInstall(directory);
+  }
+
   /// Moves an unusable install out of the way so a fresh one can take its
   /// place, and hands the remains to [_reclaimStrandedStagingDirectories].
   ///
@@ -242,6 +446,63 @@ class ShorebirdFlutter {
     }
   }
 
+  /// Ensures an existing Flutter checkout sits on local branch
+  /// [flutterBranchName] at [revision] and clears any stale
+  /// `bin/cache/flutter.version.json` left from a detached checkout.
+  Future<void> _ensureStableBranch(
+    Directory targetDirectory, {
+    required String revision,
+  }) async {
+    String? branch;
+    try {
+      branch = await git.currentBranch(directory: targetDirectory);
+    } on ProcessException {
+      // `git symbolic-ref HEAD` exits non-zero when HEAD is detached.
+      branch = null;
+    }
+
+    if (branch != flutterBranchName) {
+      await git.checkout(
+        directory: targetDirectory.path,
+        revision: revision,
+        branch: flutterBranchName,
+      );
+      _clearStaleVersionFile(targetDirectory, force: true);
+    } else {
+      _clearStaleVersionFile(targetDirectory, force: false);
+    }
+  }
+
+  /// Removes `bin/cache/flutter.version.json` when [force] is true or when the
+  /// cached file does not record channel [flutterBranchName].
+  void _clearStaleVersionFile(
+    Directory targetDirectory, {
+    required bool force,
+  }) {
+    final versionFile = File(
+      p.join(targetDirectory.path, 'bin', 'cache', 'flutter.version.json'),
+    );
+    if (!versionFile.existsSync()) return;
+    if (!force) {
+      try {
+        final decoded = jsonDecode(versionFile.readAsStringSync());
+        if (decoded is Map<String, dynamic> &&
+            decoded['channel'] == flutterBranchName) {
+          return;
+        }
+      } on Object {
+        // Unreadable or malformed; remove so Flutter regenerates it.
+      }
+    }
+    try {
+      versionFile.deleteSync();
+    } on PathNotFoundException {
+      // Already removed (e.g. by a concurrent process).
+    } on FileSystemException catch (error) {
+      logger.detail('Failed to remove ${versionFile.path}: $error');
+    }
+  }
+
   /// Install the provided Flutter [revision].
   ///
   /// Installing is two steps, each with its own durable record, so an
@@ -264,9 +525,24 @@ class ShorebirdFlutter {
   /// Flutter's stamp-based cache will otherwise trust a partial extraction and
   /// surface the missing artifact later as an opaque Gradle error (see
   /// shorebirdtech/shorebird#3783).
-  Future<void> installRevision({required String revision}) async {
-    final targetDirectory = Directory(_workingDirectory(revision: revision));
+  ///
+  /// Precache fetches [artifacts] ([FlutterArtifacts.forHost] by default),
+  /// and only those the stamp doesn't already record, so a later build for
+  /// another platform on the same install still gets its own.
+  Future<void> installRevision({
+    required String revision,
+    Set<FlutterArtifacts>? artifacts,
+  }) async {
     final managed = _managed;
+    final wanted = {...artifacts ?? FlutterArtifacts.forHost};
+    // The protected Android resolver prepares the signed Maven closure
+    // during --android, including for builds without a legacy flutter.jar.
+    if (managed && wanted.contains(FlutterArtifacts.android)) {
+      wanted.add(FlutterArtifacts.androidLegacyFlutterJar);
+    }
+    if (!platform.isMacOS) wanted.remove(FlutterArtifacts.ios);
+    final wantedEntries = _stampEntries(wanted);
+    final targetDirectory = Directory(_workingDirectory(revision: revision));
     if (managed &&
         (!targetDirectory.existsSync() ||
             _isUnusableInstall(targetDirectory))) {
@@ -308,10 +584,15 @@ class ShorebirdFlutter {
     if (!managed) _reclaimStrandedStagingDirectories(targetDirectory);
 
     final isUnusable = _isUnusableInstall(targetDirectory);
+    final precached = isUnusable ? null : _readPrecacheStamp(precacheStamp);
     if (!isUnusable &&
         targetDirectory.existsSync() &&
-        precacheStamp.existsSync()) {
-      if (!managed) markUsed(targetDirectory);
+        precached != null &&
+        precached.containsAll(wantedEntries)) {
+      if (!managed) {
+        await _ensureStableBranch(targetDirectory, revision: revision);
+        markUsed(targetDirectory);
+      }
       return;
     }
 
@@ -320,7 +601,7 @@ class ShorebirdFlutter {
     // whenever the revision being installed is the active one.
     final version = await getVersionForRevision(flutterRevision: revision);
 
-    if (isUnusable) {
+    if (!managed && isUnusable) {
       logger.info(
         '''Flutter ${shortRevisionString(revision)} is incompletely installed. Reinstalling it.''',
       );
@@ -329,19 +610,35 @@ class ShorebirdFlutter {
 
     final isCheckedOut = targetDirectory.existsSync();
 
-    if (!isCheckedOut) {
+    if (!managed && !isCheckedOut) {
       await _cloneAndCheckout(
         targetDirectory: targetDirectory,
         revision: revision,
         version: version,
       );
+    } else if (!managed) {
+      await _ensureStableBranch(targetDirectory, revision: revision);
     }
 
     final precacheProgress = logger.progress(
       'Running ${lightCyan.wrap('flutter precache')}',
     );
 
-    final precacheArguments = ['precache', ...precacheArgs];
+    // Fetch only what the stamp lacks: `--android` is 700 MB that an
+    // earlier precache may have fetched already.
+    final missing = wanted
+        .where((artifact) => !(precached?.contains(artifact.name) ?? false))
+        .toSet();
+    final precacheArguments = [
+      if (managed) '--no-version-check',
+      'precache',
+      ...precacheArgs(missing),
+      if (managed &&
+          const {'1', 'true'}.contains(
+            platform.environment['SHOREBIRD_ARTIFACT_OFFLINE'],
+          ))
+        '--offline',
+    ];
 
     // Flutter's launcher derives FLUTTER_ROOT from its own script path, so
     // `workingDirectory` cannot aim precache at [revision]. The vended binary
@@ -352,24 +649,50 @@ class ShorebirdFlutter {
       flutterRevisionOverride: revision,
     );
 
+    // A Flutter fork that traces its artifact downloads writes one span
+    // per download here; older ones ignore the variable. The command's
+    // trace file doesn't exist yet (ArtifactBuilder.prepareBuildTrace
+    // makes it after install), so the spans go through shorebirdTracer.
+    // Without a temp directory precache runs untraced: telemetry never
+    // fails an install.
+    final downloadTraceDir = _createTempDirectoryOrNull(
+      'shorebird_precache_trace',
+    );
+    final downloadTrace = downloadTraceDir == null
+        ? null
+        : File(p.join(downloadTraceDir.path, 'trace.json'));
+
     final ShorebirdProcessResult result;
     try {
       // Traced: precache downloads the engine artifacts for every target
       // platform (hundreds of MB) from FLUTTER_STORAGE_BASE_URL. It runs
-      // in the flutter subprocess, and its downloads happen before
-      // flutter_tools installs its own BuildTracer, so this span is the
-      // only record of that time anywhere in the trace.
+      // in the flutter subprocess, so this span is its whole time; the
+      // download spans it writes to [downloadTrace] break it down.
       result = await shorebirdTracer.setupSpan(
         phase: SetupPhase.flutterPrecache,
         args: {'argv': precacheArguments.join(' ')},
-        body: () => runScoped(
-          () => process.run(
-            executable,
-            precacheArguments,
-            workingDirectory: targetDirectory.path,
-          ),
-          values: {shorebirdEnvRef.overrideWith(() => targetShorebirdEnv)},
-        ),
+        body: () async {
+          try {
+            return await runScoped(
+              () => process.run(
+                executable,
+                precacheArguments,
+                workingDirectory: targetDirectory.path,
+                environment: {
+                  TraceEnvironment.downloadTraceFile: ?downloadTrace?.path,
+                },
+              ),
+              values: {shorebirdEnvRef.overrideWith(() => targetShorebirdEnv)},
+            );
+          } finally {
+            // A failed precache's downloads are kept too: they say where
+            // it got to.
+            if (downloadTraceDir != null) {
+              shorebirdTracer.mergeEventsFromFile(downloadTrace!);
+              _deleteQuietly(downloadTraceDir);
+            }
+          }
+        },
       );
     } on Exception catch (error) {
       precacheProgress.fail('Failed to precache Flutter $version');
@@ -393,7 +716,17 @@ class ShorebirdFlutter {
       throw exception;
     }
     try {
-      precacheStamp.createSync();
+      // Re-read: a concurrent install may have recorded more meanwhile.
+      final entries = {
+        ...?_readPrecacheStamp(precacheStamp),
+        ...wantedEntries,
+      }.toList()..sort();
+      // Published by rename: an empty stamp reads as an older CLI's, which
+      // fetched everything, so a reader must never see this one half
+      // written.
+      File('${precacheStamp.path}.$pid.tmp')
+        ..writeAsStringSync('${entries.join('\n')}\n')
+        ..renameSync(precacheStamp.path);
     } on FileSystemException catch (error) {
       precacheProgress.fail('Failed to precache Flutter $version');
       final exception = CacheCorruptedException(
@@ -405,6 +738,116 @@ class ShorebirdFlutter {
     }
     precacheProgress.complete();
     if (!managed) markUsed(targetDirectory);
+  }
+
+  /// Installs Flutter [revision] with what a [releaseType] build of the
+  /// current project needs up front (see [FlutterArtifacts.forReleaseType]),
+  /// including [ensureLegacyFlutterJarArtifacts] for an Android build.
+  Future<void> installRevisionForBuild({
+    required String revision,
+    required ReleaseType releaseType,
+  }) async {
+    final artifacts = FlutterArtifacts.forReleaseType(releaseType);
+    await installRevision(revision: revision, artifacts: artifacts);
+    if (artifacts.contains(FlutterArtifacts.android)) {
+      await ensureLegacyFlutterJarArtifacts(revision: revision);
+    }
+  }
+
+  /// Fetches [FlutterArtifacts.androidLegacyFlutterJar] for installed
+  /// Flutter [revision] if a package of the current project references
+  /// `flutter.jar` (see [LegacyFlutterJarReference]), without which its
+  /// Gradle build fails.
+  ///
+  /// That is decided before the build, from the packages pub get resolved.
+  /// When nothing is resolved yet (a fresh CI clone), [runPubGet] runs
+  /// `flutter pub get` first, as the build would; otherwise the check is
+  /// skipped. A failed pub get is the build's to report.
+  Future<void> ensureLegacyFlutterJarArtifacts({
+    required String revision,
+    bool runPubGet = true,
+  }) async {
+    if (_managed) return;
+    final projectRoot = shorebirdEnv.getShorebirdProjectRoot();
+    if (projectRoot == null) return;
+    final stamp = File(
+      p.join(_workingDirectory(revision: revision), precacheStampName),
+    );
+    final precached = _readPrecacheStamp(stamp) ?? const {};
+    if (precached.contains(FlutterArtifacts.androidLegacyFlutterJar.name)) {
+      return;
+    }
+    var plugins = LegacyFlutterJarReference.findInPackageConfig(projectRoot);
+    if (plugins == null && runPubGet) {
+      await _pubGet(revision: revision, projectRoot: projectRoot);
+      plugins = LegacyFlutterJarReference.findInPackageConfig(projectRoot);
+    }
+    if (plugins == null || plugins.isEmpty) return;
+    final verb = plugins.length == 1 ? 'references' : 'reference';
+    logger.info(
+      "${plugins.join(', ')} $verb flutter.jar, so Flutter's internal "
+      'Android artifacts are downloaded too.',
+    );
+    await installRevision(
+      revision: revision,
+      artifacts: {
+        FlutterArtifacts.android,
+        FlutterArtifacts.androidLegacyFlutterJar,
+      },
+    );
+  }
+
+  /// Runs `flutter pub get` with Flutter [revision] in [projectRoot]. Never
+  /// throws.
+  Future<void> _pubGet({
+    required String revision,
+    required Directory projectRoot,
+  }) async {
+    // Read outside the override: inside it, shorebirdEnv is the override.
+    final targetEnv = shorebirdEnv.copyWith(flutterRevisionOverride: revision);
+    final progress = logger.progress(
+      'Running ${lightCyan.wrap('flutter pub get')}',
+    );
+    try {
+      final result = await runScoped(
+        () => process.run(executable, [
+          'pub',
+          'get',
+        ], workingDirectory: projectRoot.path),
+        values: {shorebirdEnvRef.overrideWith(() => targetEnv)},
+      );
+      if (result.exitCode == ExitCode.success.code) {
+        progress.complete();
+      } else {
+        progress.fail('flutter pub get failed');
+        logger.detail('${result.stderr}');
+      }
+    } on Exception catch (error) {
+      progress.fail('flutter pub get failed');
+      logger.detail('$error');
+    }
+  }
+
+  /// A new temp directory named after [prefix], or null if one can't be
+  /// made (a read-only or full TMPDIR).
+  Directory? _createTempDirectoryOrNull(String prefix) {
+    try {
+      return Directory.systemTemp.createTempSync(prefix);
+    } on FileSystemException {
+      return null;
+    }
+  }
+
+  /// Deletes [directory], ignoring a failure: it's a temp directory, and
+  /// a leftover one costs nothing.
+  void _deleteQuietly(Directory directory) {
+    try {
+      directory.deleteSync(recursive: true);
+      // coverage:ignore-start
+    } on FileSystemException {
+      // Left for the OS to clear.
+    }
+    // coverage:ignore-end
   }
 
   /// The installed revision whose Dart SDK is running this process, or null
@@ -486,13 +929,36 @@ class ShorebirdFlutter {
     return removed;
   }
 
+  /// The variable that has the `flutter` and `dart` shims in Shorebird's
+  /// `bin` (bin/internal/flutter_shim.sh) skip their pin and run the next
+  /// `flutter` or `dart` on PATH, skipping their own directory and each
+  /// directory it lists (colon-separated).
+  static const flutterShimGuardVariable = 'SHOREBIRD_FLUTTER_SHIM_GUARD';
+
+  /// [flutterShimGuardVariable] for a process this CLI starts: what it was
+  /// already, and this CLI's `bin`.
+  String _flutterShimGuard() {
+    final bin = p.join(shorebirdEnv.shorebirdRoot.path, 'bin');
+    final inherited = platform.environment[flutterShimGuardVariable];
+    return inherited == null || inherited.isEmpty ? bin : '$inherited:$bin';
+  }
+
   /// Returns the current system Flutter version.
   /// Throws a [ProcessException] if the version check fails.
   /// Returns `null` if the version check succeeds but the version cannot be
   /// parsed.
   Future<String?> getSystemVersion() async {
+    if (_managed) return null;
     const args = ['--version'];
-    final result = await process.run(executable, args, useVendedFlutter: false);
+    final result = await process.run(
+      executable,
+      args,
+      useVendedFlutter: false,
+      // The `flutter` on PATH may be the shim beside this CLI, which would
+      // otherwise run the project's pinned Flutter: the guard has it run the
+      // next one on PATH instead.
+      environment: {flutterShimGuardVariable: _flutterShimGuard()},
+    );
 
     if (result.exitCode != 0) {
       throw ProcessException(
@@ -522,6 +988,7 @@ class ShorebirdFlutter {
   /// Returns `null` if the version check succeeds but the version cannot be
   /// parsed.
   Future<String?> getFvmVersion() async {
+    if (_managed) return null;
     final projectRoot = shorebirdEnv.getShorebirdProjectRoot()?.path;
 
     final pinnedVersion = await _getFvmPinnedVersion(projectRoot);
@@ -657,8 +1124,13 @@ class ShorebirdFlutter {
   /// Given a revision and a version, formats them into a single string.
   ///
   /// e.g. 3.16.3 and b9b2390296b9b2390296 -> 3.16.3 (b9b2390296)
+  ///
+  /// A revision no release version names (a commit passed as
+  /// `--flutter-version`) is shown as `revision b9b2390296`, so messages read
+  /// "Flutter revision b9b2390296" rather than "Flutter unknown (...)".
   String formatVersion({required String revision, required String? version}) {
-    return '${version ?? 'unknown'} (${shortRevisionString(revision)})';
+    final short = shortRevisionString(revision);
+    return version == null ? 'revision $short' : '$version ($short)';
   }
 
   /// Regenerates version metadata before compiling an interpreter baseline.
@@ -695,15 +1167,16 @@ class ShorebirdFlutter {
     }
   }
 
-  /// Returns the current Shorebird Flutter version and revision.
-  /// Returns unknown if the version check fails.
+  /// Returns the current Shorebird Flutter version and revision, or only the
+  /// revision when it maps to no version or the version lookup fails (the
+  /// revision is what was built with either way).
   Future<String> getVersionAndRevision() async {
-    late final String? version;
+    String? version;
 
     try {
       version = await getVersionString();
     } on Exception {
-      version = 'unknown';
+      version = null;
     }
 
     return formatVersion(
@@ -753,7 +1226,7 @@ class ShorebirdFlutter {
       contains: flutterRevision,
       format: '%(refname:short)',
       pattern: 'refs/remotes/origin/flutter_release/*',
-      directory: _workingDirectory(),
+      directory: await _gitDirectory(),
     );
 
     return LineSplitter.split(result)
@@ -772,7 +1245,49 @@ class ShorebirdFlutter {
   ///
   /// Returns the full hash if valid, or null if it's neither a valid semver
   /// version nor a valid git hash that exists locally.
-  Future<String?> resolveFlutterRevision(String versionOrHash) async {
+  Future<String?> resolveFlutterRevision(String versionOrHash) =>
+      _resolveFlutterRevision(versionOrHash, _gitDirectory);
+
+  /// Like [resolveFlutterRevision], but reads only a git directory already on
+  /// disk (the pinned checkout, else the refs repository) and never clones or
+  /// fetches one, for a command that reports what is installed without
+  /// downloading. Returns null when neither is on disk.
+  ///
+  /// `shorebird flutter precache` leaves the refs it resolved in one of them,
+  /// so a version it installed resolves here.
+  Future<String?> resolveInstalledFlutterRevision(String versionOrHash) async {
+    if (_managed) return resolveFlutterRevision(versionOrHash);
+    final directory = _gitDirectoryOnDisk();
+    if (directory == null) return null;
+    return _resolveFlutterRevision(versionOrHash, () async => directory);
+  }
+
+  /// Like [getVersions], but reads only a git directory already on disk, as
+  /// [resolveInstalledFlutterRevision] does. Returns null when there is none.
+  Future<List<String>?> getInstalledVersions() async {
+    if (_managed) return getVersions();
+    final directory = _gitDirectoryOnDisk();
+    if (directory == null) return null;
+    return _getVersions(directory);
+  }
+
+  /// The pinned checkout, else the refs repository, whichever is on disk
+  /// first; null when neither is.
+  String? _gitDirectoryOnDisk() {
+    final pinned = shorebirdEnv.flutterRevision;
+    if (isInstalled(revision: pinned)) {
+      return _workingDirectory(revision: pinned);
+    }
+    if (shorebirdEnv.flutterRefsDirectory.existsSync()) {
+      return shorebirdEnv.flutterRefsDirectory.path;
+    }
+    return null;
+  }
+
+  Future<String?> _resolveFlutterRevision(
+    String versionOrHash,
+    Future<String> Function() gitDirectory,
+  ) async {
     if (_managed) {
       final revision = shorebirdEnv.flutterRevision;
       final isSelected =
@@ -782,7 +1297,7 @@ class ShorebirdFlutter {
     }
     final parsedVersion = tryParseVersion(versionOrHash);
     if (parsedVersion != null) {
-      return getRevisionForVersion(versionOrHash);
+      return _getRevisionForVersion(versionOrHash, gitDirectory);
     }
 
     // If we were unable to parse the version, check if it's a valid git hash.
@@ -794,7 +1309,7 @@ class ShorebirdFlutter {
     try {
       final fullHash = await git.revParse(
         revision: versionOrHash,
-        directory: _workingDirectory(),
+        directory: await gitDirectory(),
       );
       return fullHash;
     } on ProcessException {
@@ -852,11 +1367,18 @@ class ShorebirdFlutter {
 
   /// Fetches the latest remote refs for the Flutter clone so that
   /// release branch pointers (e.g. `flutter_release/3.38.5`) are up to date.
-  Future<void> fetchRemoteRefs() async {
+  ///
+  /// A failed fetch logs a warning and leaves the refs on disk in use, unless
+  /// [allowStale] is false, in which case it throws.
+  Future<void> fetchRemoteRefs({bool allowStale = true}) async {
     if (_managed) return;
     try {
-      await git.fetch(directory: _workingDirectory());
+      await git.fetch(directory: await _gitDirectory());
+      // A version pin may resolve to a newer revision now, and the shims
+      // must follow it on their next run, as `shorebird release` does.
+      clearFlutterPinCache();
     } on Exception {
+      if (!allowStale) rethrow;
       logger.warn(
         'Failed to fetch latest Flutter versions. '
         'Resolving with potentially stale data.',
@@ -866,7 +1388,13 @@ class ShorebirdFlutter {
 
   /// Returns the git revision for the provided [version].
   /// e.g. 3.16.3 -> b9b23902966504a9778f4c07e3a3487fa84dcb2a
-  Future<String?> getRevisionForVersion(String version) async {
+  Future<String?> getRevisionForVersion(String version) =>
+      _getRevisionForVersion(version, _gitDirectory);
+
+  Future<String?> _getRevisionForVersion(
+    String version,
+    Future<String> Function() gitDirectory,
+  ) async {
     if (_managed) {
       return version == shorebirdEnv.installedFlutterVersion
           ? shorebirdEnv.flutterRevision
@@ -875,7 +1403,7 @@ class ShorebirdFlutter {
     try {
       final result = await git.revParse(
         revision: 'refs/remotes/origin/flutter_release/$version',
-        directory: _workingDirectory(),
+        directory: await gitDirectory(),
       );
       return LineSplitter.split(result).toList().firstOrNull;
     } on ProcessException {
@@ -883,20 +1411,38 @@ class ShorebirdFlutter {
     }
   }
 
-  /// Get the list of Flutter versions for the given [revision].
+  /// Get the list of Flutter versions for the given [revision], oldest
+  /// first.
+  ///
+  /// Only full releases (`X.Y.Z`) are listed. Branches with a suffix, such as
+  /// side versions (`3.47.9-sb.1`), release candidates (`3.38.10-rc`) or
+  /// upstream pre-releases, stay usable by name with `--flutter-version` but
+  /// aren't offered here. Versions are sorted by version number, not by name,
+  /// so `3.47.10` comes after `3.47.9`.
   Future<List<String>> getVersions({String? revision}) async {
     if (_managed) {
       return revision == null || revision == shorebirdEnv.flutterRevision
           ? [shorebirdEnv.installedFlutterVersion]
           : [];
     }
+    return _getVersions(await _gitDirectory(revision: revision));
+  }
+
+  Future<List<String>> _getVersions(String directory) async {
     final result = await git.forEachRef(
       format: '%(refname:short)',
       pattern: 'refs/remotes/origin/flutter_release/*',
-      directory: _workingDirectory(revision: revision),
+      directory: directory,
     );
-    return LineSplitter.split(
-      result,
-    ).map((e) => e.replaceFirst('origin/flutter_release/', '')).toList();
+    final versions = <Version>[];
+    for (final line in LineSplitter.split(result)) {
+      final name = line.replaceFirst('origin/flutter_release/', '');
+      if (!_fullReleasePattern.hasMatch(name)) continue;
+      versions.add(Version.parse(name));
+    }
+    versions.sort();
+    return versions.map((v) => v.toString()).toList();
   }
+
+  static final _fullReleasePattern = RegExp(r'^\d+\.\d+\.\d+$');
 }

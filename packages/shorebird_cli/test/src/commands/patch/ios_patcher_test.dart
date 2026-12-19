@@ -1,9 +1,12 @@
+// cspell:words chkstk movz posthog
 import 'dart:convert';
 import 'dart:io';
+import 'dart:typed_data';
 
 import 'package:archive/archive.dart';
 import 'package:args/args.dart';
 import 'package:crypto/crypto.dart';
+import 'package:macho/macho.dart';
 import 'package:mason_logger/mason_logger.dart';
 import 'package:mocktail/mocktail.dart';
 import 'package:open_aot_patch_tools/open_aot_patch_tools.dart' as open_patch;
@@ -37,6 +40,7 @@ import 'package:shorebird_cli/src/shorebird_env.dart';
 import 'package:shorebird_cli/src/shorebird_flutter.dart';
 import 'package:shorebird_cli/src/shorebird_process.dart';
 import 'package:shorebird_cli/src/shorebird_validator.dart';
+import 'package:shorebird_cli/src/split_debug_info.dart';
 import 'package:shorebird_cli/src/validators/validators.dart';
 import 'package:shorebird_cli/src/version.dart';
 import 'package:shorebird_code_push_client/shorebird_code_push_client.dart';
@@ -202,6 +206,15 @@ void main() {
     group('supplementaryReleaseArtifactArch', () {
       test('is "ios_supplement"', () {
         expect(patcher.supplementaryReleaseArtifactArch, 'ios_supplement');
+      });
+    });
+
+    group('debugInfoFileNames', () {
+      test('names the arm64 file the patch build writes', () {
+        expect(
+          patcher.debugInfoFileNames,
+          equals({Arch.arm64: 'app.ios-arm64.symbols'}),
+        );
       });
     });
 
@@ -394,63 +407,42 @@ $body
     });
 
     group('assertUnpatchableDiffs', () {
-      for (final lock in <String?>[null, 'same-lock', 'different-lock']) {
-        test(
-          'uses native confirmation with release Podfile.lock $lock',
-          () async {
-            when(() => shorebirdEnv.iosPodfileLockHash).thenReturn('same-lock');
-            when(
-              () => patchDiffChecker.confirmUnpatchableDiffsIfNecessary(
-                localArchive: any(named: 'localArchive'),
-                releaseArchive: any(named: 'releaseArchive'),
-                archiveDiffer: any(named: 'archiveDiffer'),
-                allowAssetChanges: any(named: 'allowAssetChanges'),
-                allowNativeChanges: any(named: 'allowNativeChanges'),
-              ),
-            ).thenThrow(UnpatchableChangeException());
-            await expectLater(
-              () => runWithOverrides(
-                () => patcher.assertUnpatchableDiffs(
-                  releaseArtifact: ReleaseArtifact(
-                    id: 0,
-                    releaseId: 0,
-                    arch: 'aarch64',
-                    platform: ReleasePlatform.ios,
-                    hash: '#',
-                    size: 42,
-                    url: 'https://example.com',
-                    podfileLockHash: lock,
-                    canSideload: true,
-                  ),
-                  releaseArchive: File('old.zip'),
-                  patchArchive: File('new.zip'),
-                ),
-              ),
-              throwsA(isA<UnpatchableChangeException>()),
-            );
-          },
-        );
-      }
+      const podfileLockHash = 'podfile-lock-hash';
 
-      test('keeps allowed native status and explains a changed lock', () async {
-        when(() => argResults['allow-native-diffs']).thenReturn(true);
-        when(() => shorebirdEnv.iosPodfileLockHash).thenReturn('new-lock');
-        const status = DiffStatus(
-          hasAssetChanges: false,
-          hasNativeChanges: true,
-        );
+      setUp(() {
         when(
-          () => patchDiffChecker.confirmUnpatchableDiffsIfNecessary(
-            localArchive: any(named: 'localArchive'),
-            releaseArchive: any(named: 'releaseArchive'),
-            archiveDiffer: any(named: 'archiveDiffer'),
-            allowAssetChanges: any(named: 'allowAssetChanges'),
-            allowNativeChanges: true,
-          ),
-        ).thenAnswer((_) async => status);
-        final result = await runWithOverrides(
-          () => patcher.assertUnpatchableDiffs(
-            releaseArtifact: const ReleaseArtifact(
+          () => shorebirdEnv.iosPodfileLockHash,
+        ).thenReturn(podfileLockHash);
+      });
+
+      group('when no native changes are detected', () {
+        const noChangeDiffStatus = DiffStatus(
+          hasAssetChanges: false,
+          hasNativeChanges: false,
+        );
+
+        setUp(() {
+          when(
+            () => patchDiffChecker.confirmUnpatchableDiffsIfNecessary(
+              localArchive: any(named: 'localArchive'),
+              releaseArchive: any(named: 'releaseArchive'),
+              archiveDiffer: any(named: 'archiveDiffer'),
+              allowAssetChanges: any(named: 'allowAssetChanges'),
+              allowNativeChanges: any(named: 'allowNativeChanges'),
+              bundleAssets: any(named: 'bundleAssets'),
+              confirmAssetChanges: any(named: 'confirmAssetChanges'),
+              warnOnlyOnNativeDiffsInCi: any(
+                named: 'warnOnlyOnNativeDiffsInCi',
+              ),
+              nativeChangeWarning: any(named: 'nativeChangeWarning'),
+            ),
+          ).thenAnswer((_) async => noChangeDiffStatus);
+        });
+
+        test(
+          'returns diff status without warning when Podfile.lock matches',
+          () async {
+            const releaseArtifact = ReleaseArtifact(
               id: 0,
               releaseId: 0,
               arch: 'aarch64',
@@ -458,18 +450,584 @@ $body
               hash: '#',
               size: 42,
               url: 'https://example.com',
-              podfileLockHash: 'old-lock',
+              podfileLockHash: podfileLockHash,
               canSideload: true,
-            ),
-            releaseArchive: File('old.zip'),
-            patchArchive: File('new.zip'),
-          ),
+            );
+
+            final diffStatus = await runWithOverrides(
+              () => patcher.assertUnpatchableDiffs(
+                releaseArtifact: releaseArtifact,
+                releaseArchive: File(''),
+                patchArchive: File(''),
+              ),
+            );
+            expect(diffStatus, equals(noChangeDiffStatus));
+            verifyNever(() => logger.warn(any()));
+            verifyNever(() => logger.info(any()));
+          },
         );
-        expect(result, same(status));
-        verify(
-          () => logger.warn(any(that: contains('ios/Podfile.lock'))),
-        ).called(1);
-        verifyNever(() => logger.confirm(any(), hint: any(named: 'hint')));
+
+        test(
+          'logs informational note and does not fail when Podfile.lock changed '
+          'but compiled native binaries are identical',
+          () async {
+            const releaseArtifact = ReleaseArtifact(
+              id: 0,
+              releaseId: 0,
+              arch: 'aarch64',
+              platform: ReleasePlatform.ios,
+              hash: '#',
+              size: 42,
+              url: 'https://example.com',
+              podfileLockHash: 'non-matching podfile-lock-hash',
+              canSideload: true,
+            );
+
+            final diffStatus = await runWithOverrides(
+              () => patcher.assertUnpatchableDiffs(
+                releaseArtifact: releaseArtifact,
+                releaseArchive: File(''),
+                patchArchive: File(''),
+              ),
+            );
+            expect(diffStatus, equals(noChangeDiffStatus));
+            verify(
+              () => logger.info(
+                'Your ios/Podfile.lock changed from the release, but all '
+                'compiled native binaries are identical.',
+              ),
+            ).called(1);
+            verifyNever(() => logger.warn(any()));
+          },
+        );
+
+        test('forwards bundleAssets and confirmAssetChanges', () async {
+          patcher
+            ..bundleAssets = true
+            ..confirmAssetChanges = false;
+
+          const releaseArtifact = ReleaseArtifact(
+            id: 0,
+            releaseId: 0,
+            arch: 'aarch64',
+            platform: ReleasePlatform.ios,
+            hash: '#',
+            size: 42,
+            url: 'https://example.com',
+            podfileLockHash: podfileLockHash,
+            canSideload: true,
+          );
+
+          await runWithOverrides(
+            () => patcher.assertUnpatchableDiffs(
+              releaseArtifact: releaseArtifact,
+              releaseArchive: File(''),
+              patchArchive: File(''),
+            ),
+          );
+
+          verify(
+            () => patchDiffChecker.confirmUnpatchableDiffsIfNecessary(
+              localArchive: any(named: 'localArchive'),
+              releaseArchive: any(named: 'releaseArchive'),
+              archiveDiffer: any(named: 'archiveDiffer'),
+              allowAssetChanges: any(named: 'allowAssetChanges'),
+              allowNativeChanges: any(named: 'allowNativeChanges'),
+              bundleAssets: true,
+              confirmAssetChanges: false,
+              warnOnlyOnNativeDiffsInCi: false,
+            ),
+          ).called(1);
+        });
+      });
+
+      group('when native changes are detected', () {
+        const nativeChangeDiffStatus = DiffStatus(
+          hasAssetChanges: false,
+          hasNativeChanges: true,
+        );
+
+        setUp(() {
+          when(
+            () => patchDiffChecker.confirmUnpatchableDiffsIfNecessary(
+              localArchive: any(named: 'localArchive'),
+              releaseArchive: any(named: 'releaseArchive'),
+              archiveDiffer: any(named: 'archiveDiffer'),
+              allowAssetChanges: any(named: 'allowAssetChanges'),
+              allowNativeChanges: any(named: 'allowNativeChanges'),
+              bundleAssets: any(named: 'bundleAssets'),
+              confirmAssetChanges: any(named: 'confirmAssetChanges'),
+              warnOnlyOnNativeDiffsInCi: any(
+                named: 'warnOnlyOnNativeDiffsInCi',
+              ),
+              nativeChangeWarning: any(named: 'nativeChangeWarning'),
+            ),
+          ).thenAnswer((_) async => nativeChangeDiffStatus);
+        });
+
+        test(
+          'does not pass Podfile.lock warning when Podfile.lock matches',
+          () async {
+            const releaseArtifact = ReleaseArtifact(
+              id: 0,
+              releaseId: 0,
+              arch: 'aarch64',
+              platform: ReleasePlatform.ios,
+              hash: '#',
+              size: 42,
+              url: 'https://example.com',
+              podfileLockHash: podfileLockHash,
+              canSideload: true,
+            );
+
+            final diffStatus = await runWithOverrides(
+              () => patcher.assertUnpatchableDiffs(
+                releaseArtifact: releaseArtifact,
+                releaseArchive: File(''),
+                patchArchive: File(''),
+              ),
+            );
+            expect(diffStatus, equals(nativeChangeDiffStatus));
+            verify(
+              () => patchDiffChecker.confirmUnpatchableDiffsIfNecessary(
+                localArchive: any(named: 'localArchive'),
+                releaseArchive: any(named: 'releaseArchive'),
+                archiveDiffer: any(named: 'archiveDiffer'),
+                allowAssetChanges: any(named: 'allowAssetChanges'),
+                allowNativeChanges: any(named: 'allowNativeChanges'),
+                bundleAssets: any(named: 'bundleAssets'),
+                confirmAssetChanges: any(named: 'confirmAssetChanges'),
+                warnOnlyOnNativeDiffsInCi: false,
+              ),
+            ).called(1);
+            verifyNever(() => logger.warn(any()));
+          },
+        );
+
+        test(
+          'passes Podfile.lock nativeChangeWarning when Podfile.lock also '
+          'differs',
+          () async {
+            const releaseArtifact = ReleaseArtifact(
+              id: 0,
+              releaseId: 0,
+              arch: 'aarch64',
+              platform: ReleasePlatform.ios,
+              hash: '#',
+              size: 42,
+              url: 'https://example.com',
+              podfileLockHash: 'non-matching podfile-lock-hash',
+              canSideload: true,
+            );
+
+            final diffStatus = await runWithOverrides(
+              () => patcher.assertUnpatchableDiffs(
+                releaseArtifact: releaseArtifact,
+                releaseArchive: File(''),
+                patchArchive: File(''),
+              ),
+            );
+            expect(diffStatus, equals(nativeChangeDiffStatus));
+            verify(
+              () => patchDiffChecker.confirmUnpatchableDiffsIfNecessary(
+                localArchive: any(named: 'localArchive'),
+                releaseArchive: any(named: 'releaseArchive'),
+                archiveDiffer: any(named: 'archiveDiffer'),
+                allowAssetChanges: any(named: 'allowAssetChanges'),
+                allowNativeChanges: any(named: 'allowNativeChanges'),
+                bundleAssets: any(named: 'bundleAssets'),
+                confirmAssetChanges: any(named: 'confirmAssetChanges'),
+                nativeChangeWarning: '''
+Your ios/Podfile.lock is different from the one used to build the release.
+This may indicate that the patch contains native changes, which cannot be applied with a patch. Proceeding may result in unexpected behavior or crashes.''',
+              ),
+            ).called(1);
+            verifyNever(() => logger.warn(any()));
+          },
+        );
+
+        test(
+          'does not pass Podfile.lock warning when release has no '
+          'podfileLockHash',
+          () async {
+            const releaseArtifact = ReleaseArtifact(
+              id: 0,
+              releaseId: 0,
+              arch: 'aarch64',
+              platform: ReleasePlatform.ios,
+              hash: '#',
+              size: 42,
+              url: 'https://example.com',
+              canSideload: true,
+            );
+
+            final diffStatus = await runWithOverrides(
+              () => patcher.assertUnpatchableDiffs(
+                releaseArtifact: releaseArtifact,
+                releaseArchive: File(''),
+                patchArchive: File(''),
+              ),
+            );
+            expect(diffStatus, equals(nativeChangeDiffStatus));
+            verify(
+              () => patchDiffChecker.confirmUnpatchableDiffsIfNecessary(
+                localArchive: any(named: 'localArchive'),
+                releaseArchive: any(named: 'releaseArchive'),
+                archiveDiffer: any(named: 'archiveDiffer'),
+                allowAssetChanges: any(named: 'allowAssetChanges'),
+                allowNativeChanges: any(named: 'allowNativeChanges'),
+                bundleAssets: any(named: 'bundleAssets'),
+                confirmAssetChanges: any(named: 'confirmAssetChanges'),
+                warnOnlyOnNativeDiffsInCi: false,
+              ),
+            ).called(1);
+            verifyNever(() => logger.warn(any()));
+          },
+        );
+      });
+
+      group('end-to-end with real PatchDiffChecker and synthetic archives', () {
+        late Directory tempDir;
+
+        setUp(() {
+          tempDir = Directory.systemTemp.createTempSync('ios_patch_diff_e2e_');
+          when(() => shorebirdEnv.canAcceptUserInput).thenReturn(false);
+        });
+
+        tearDown(() {
+          tempDir.deleteSync(recursive: true);
+        });
+
+        File writeSyntheticArchive(
+          String fileName,
+          Map<String, List<int>> files,
+        ) {
+          final archive = Archive();
+          for (final entry in files.entries) {
+            archive.addFile(
+              ArchiveFile(entry.key, entry.value.length, entry.value),
+            );
+          }
+          final file = File(p.join(tempDir.path, fileName))
+            ..writeAsBytesSync(ZipEncoder().encode(archive));
+          return file;
+        }
+
+        Uint8List xmlPlist(String version) => Uint8List.fromList(
+          utf8.encode('''
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>CFBundleShortVersionString</key><string>$version</string>
+  <key>CFBundleVersion</key><string>1</string>
+</dict>
+</plist>
+'''),
+        );
+
+        R runWithRealPatchDiffChecker<R>(R Function() body) {
+          return runWithOverrides(
+            () => runScoped(
+              body,
+              values: {
+                patchDiffCheckerRef.overrideWith(PatchDiffChecker.new),
+              },
+            ),
+          );
+        }
+
+        test(
+          'safe mock: Podfile.lock header bump with LC_UUID and unused '
+          '___chkstk_darwin on Runner logs informational note and succeeds',
+          () async {
+            const runnerPath = 'Products/Applications/Runner.app/Runner';
+            const posthogBinPath =
+                'Products/Applications/Runner.app/Frameworks/PostHog.framework/PostHog';
+            const posthogPlistPath =
+                'Products/Applications/Runner.app/Frameworks/PostHog.framework/Info.plist';
+
+            final releaseRunner = MachOBuilder.buildThin(
+              uuid: MachOBuilder.defaultUuid,
+              textInstructions: [Arm64Encoder.movz(0, 1), Arm64Encoder.ret()],
+              symbols: const [MachOSymbolSpec(name: '_main')],
+            );
+            final patchRunner = MachOBuilder.buildThin(
+              uuid: MachOBuilder.alternateUuid,
+              textInstructions: [Arm64Encoder.movz(0, 1), Arm64Encoder.ret()],
+              symbols: const [
+                MachOSymbolSpec(name: '_main'),
+                MachOSymbolSpec.undefined('___chkstk_darwin'),
+              ],
+            );
+            final posthogBin = MachOBuilder.buildThin(
+              fileType: MachOFileType.dylib,
+              textInstructions: [Arm64Encoder.movz(0, 7), Arm64Encoder.ret()],
+            );
+
+            final releaseZip = writeSyntheticArchive('release.zip', {
+              runnerPath: releaseRunner,
+              posthogBinPath: posthogBin,
+              posthogPlistPath: xmlPlist('3.71.6'),
+            });
+            final patchZip = writeSyntheticArchive('patch.zip', {
+              runnerPath: patchRunner,
+              posthogBinPath: posthogBin,
+              posthogPlistPath: xmlPlist('3.71.6'),
+            });
+
+            const releaseArtifact = ReleaseArtifact(
+              id: 0,
+              releaseId: 0,
+              arch: 'aarch64',
+              platform: ReleasePlatform.ios,
+              hash: '#',
+              size: 42,
+              url: 'https://example.com',
+              podfileLockHash: 'cocoapods-1.15.2-hash',
+              canSideload: true,
+            );
+
+            final status = await runWithRealPatchDiffChecker(
+              () => patcher.assertUnpatchableDiffs(
+                releaseArtifact: releaseArtifact,
+                releaseArchive: releaseZip,
+                patchArchive: patchZip,
+              ),
+            );
+
+            expect(status.hasNativeChanges, isFalse);
+            verify(
+              () => logger.info(
+                'Your ios/Podfile.lock changed from the release, but all '
+                'compiled native binaries are identical.',
+              ),
+            ).called(1);
+          },
+        );
+
+        test(
+          'adversarial mock: unchanged Podfile.lock with local Swift/SPM '
+          'instruction change blocks CI while printing the symbol '
+          'diff',
+          () async {
+            const runnerPath = 'Products/Applications/Runner.app/Runner';
+
+            final releaseRunner = MachOBuilder.buildThin(
+              textInstructions: [Arm64Encoder.movz(0, 1), Arm64Encoder.ret()],
+              symbols: const [MachOSymbolSpec(name: '_AppDelegate_init')],
+              functionStartOffsets: const [0],
+            );
+            final patchRunner = MachOBuilder.buildThin(
+              textInstructions: [Arm64Encoder.movz(0, 2), Arm64Encoder.ret()],
+              symbols: const [MachOSymbolSpec(name: '_AppDelegate_init')],
+              functionStartOffsets: const [0],
+            );
+
+            final releaseZip = writeSyntheticArchive('release_local.zip', {
+              runnerPath: releaseRunner,
+            });
+            final patchZip = writeSyntheticArchive('patch_local.zip', {
+              runnerPath: patchRunner,
+            });
+
+            const releaseArtifact = ReleaseArtifact(
+              id: 0,
+              releaseId: 0,
+              arch: 'aarch64',
+              platform: ReleasePlatform.ios,
+              hash: '#',
+              size: 42,
+              url: 'https://example.com',
+              podfileLockHash: podfileLockHash,
+              canSideload: true,
+            );
+
+            await expectLater(
+              () => runWithRealPatchDiffChecker(
+                () => patcher.assertUnpatchableDiffs(
+                  releaseArtifact: releaseArtifact,
+                  releaseArchive: releaseZip,
+                  patchArchive: patchZip,
+                ),
+              ),
+              throwsA(isA<UnpatchableChangeException>()),
+            );
+            verify(
+              () => logger.info(any(that: contains('_AppDelegate_init'))),
+            ).called(1);
+          },
+        );
+
+        test(
+          'adversarial mock: Podfile.lock and embedded PostHog.framework '
+          'selector + Info.plist version change blocks patch and prints '
+          'framework version and selector diff',
+          () async {
+            const posthogBinPath =
+                'Products/Applications/Runner.app/Frameworks/PostHog.framework/PostHog';
+            const posthogPlistPath =
+                'Products/Applications/Runner.app/Frameworks/PostHog.framework/Info.plist';
+
+            final releasePosthog = MachOBuilder.buildThin(
+              fileType: MachOFileType.dylib,
+              objcSelectors: const ['setupWithConfig:'],
+            );
+            final patchPosthog = MachOBuilder.buildThin(
+              fileType: MachOFileType.dylib,
+              objcSelectors: const [
+                'setupWithConfig:',
+                'captureEvent:properties:',
+              ],
+            );
+
+            final releaseZip = writeSyntheticArchive('release_pod.zip', {
+              posthogBinPath: releasePosthog,
+              posthogPlistPath: xmlPlist('3.71.6'),
+            });
+            final patchZip = writeSyntheticArchive('patch_pod.zip', {
+              posthogBinPath: patchPosthog,
+              posthogPlistPath: xmlPlist('3.71.7'),
+            });
+
+            const releaseArtifact = ReleaseArtifact(
+              id: 0,
+              releaseId: 0,
+              arch: 'aarch64',
+              platform: ReleasePlatform.ios,
+              hash: '#',
+              size: 42,
+              url: 'https://example.com',
+              podfileLockHash: 'old-podfile-lock-hash',
+              canSideload: true,
+            );
+
+            await expectLater(
+              () => runWithRealPatchDiffChecker(
+                () => patcher.assertUnpatchableDiffs(
+                  releaseArtifact: releaseArtifact,
+                  releaseArchive: releaseZip,
+                  patchArchive: patchZip,
+                ),
+              ),
+              throwsA(
+                isA<UnpatchableChangeException>().having(
+                  (e) => e.changes,
+                  'changes',
+                  {UnpatchableChange.native},
+                ),
+              ),
+            );
+
+            verify(
+              () => logger.info(
+                any(
+                  that: contains(
+                    'Objective-C selector added: captureEvent:properties:',
+                  ),
+                ),
+              ),
+            ).called(1);
+            verify(
+              () => logger.info(
+                any(
+                  that: allOf(
+                    contains('Framework versions differ from the release:'),
+                    contains('  PostHog.framework 3.71.6+1 -> 3.71.7+1'),
+                  ),
+                ),
+              ),
+            ).called(1);
+            verify(
+              () => logger.warn(
+                '''
+Your ios/Podfile.lock is different from the one used to build the release.
+This may indicate that the patch contains native changes, which cannot be applied with a patch. Proceeding may result in unexpected behavior or crashes.''',
+              ),
+            ).called(1);
+          },
+        );
+
+        test(
+          'blocks data and Swift changes in CI regardless of Podfile.lock',
+          () async {
+            const runnerPath = 'Products/Applications/Runner.app/Runner';
+            final releaseRunner = MachOBuilder.buildThin(
+              constSections: {
+                '__const': Uint8List.fromList([1, 2, 3, 4]),
+              },
+            );
+            final layoutNoiseRunner = MachOBuilder.buildThin(
+              constSections: {
+                '__const': Uint8List.fromList([1, 2, 3, 5]),
+              },
+            );
+            final swiftSectionAddedRunner = MachOBuilder.buildThin(
+              constSections: {
+                '__const': Uint8List.fromList([1, 2, 3, 4]),
+              },
+              swiftSections: {
+                '__swift5_types': Uint8List.fromList([9, 8, 7, 6]),
+              },
+            );
+            const matchingLockArtifact = ReleaseArtifact(
+              id: 0,
+              releaseId: 0,
+              arch: 'aarch64',
+              platform: ReleasePlatform.ios,
+              hash: '#',
+              size: 42,
+              url: 'https://example.com',
+              podfileLockHash: podfileLockHash,
+              canSideload: true,
+            );
+            const changedLockArtifact = ReleaseArtifact(
+              id: 0,
+              releaseId: 0,
+              arch: 'aarch64',
+              platform: ReleasePlatform.ios,
+              hash: '#',
+              size: 42,
+              url: 'https://example.com',
+              podfileLockHash: 'different-podfile-lock-hash',
+              canSideload: true,
+            );
+
+            final releaseZip = writeSyntheticArchive('release_layout.zip', {
+              runnerPath: releaseRunner,
+            });
+            final layoutZip = writeSyntheticArchive('patch_layout.zip', {
+              runnerPath: layoutNoiseRunner,
+            });
+            final swiftAddZip = writeSyntheticArchive('patch_swift_add.zip', {
+              runnerPath: swiftSectionAddedRunner,
+            });
+
+            for (final patch in [layoutZip, swiftAddZip]) {
+              await expectLater(
+                () => runWithRealPatchDiffChecker(
+                  () => patcher.assertUnpatchableDiffs(
+                    releaseArtifact: matchingLockArtifact,
+                    releaseArchive: releaseZip,
+                    patchArchive: patch,
+                  ),
+                ),
+                throwsA(isA<UnpatchableChangeException>()),
+              );
+            }
+
+            await expectLater(
+              () => runWithRealPatchDiffChecker(
+                () => patcher.assertUnpatchableDiffs(
+                  releaseArtifact: changedLockArtifact,
+                  releaseArchive: releaseZip,
+                  patchArchive: layoutZip,
+                ),
+              ),
+              throwsA(isA<UnpatchableChangeException>()),
+            );
+          },
+        );
       });
     });
 
@@ -539,6 +1097,7 @@ $body
               appDillPath: any(named: 'appDillPath'),
               outFilePath: any(named: 'outFilePath'),
               genSnapshotArtifact: any(named: 'genSnapshotArtifact'),
+              additionalArgs: any(named: 'additionalArgs'),
             ),
           ).thenThrow(exception);
         });
@@ -565,6 +1124,7 @@ $body
               target: any(named: 'target'),
               base64PublicKey: any(named: 'base64PublicKey'),
               ddMaxBytes: any(named: 'ddMaxBytes'),
+              releaseSupplementDir: any(named: 'releaseSupplementDir'),
             ),
           ).thenAnswer((_) async => AppleBuildResult(kernelFile: kernelFile));
           when(() => artifactManager.getXcarchiveDirectory()).thenReturn(
@@ -591,6 +1151,77 @@ $body
                 File(invocation.namedArguments[#outFilePath] as String)
                   ..createSync(recursive: true),
           );
+        });
+
+        group('when the release has TFA facts', () {
+          setUp(() {
+            final releaseSupplementDirectory = Directory.systemTemp
+                .createTempSync();
+            File(
+              p.join(releaseSupplementDirectory.path, 'App.tfa_facts.json'),
+            ).writeAsStringSync('facts');
+            patcher.releaseSupplementDirectory = releaseSupplementDirectory;
+          });
+
+          test('builds against a stable copy of them', () async {
+            try {
+              await runWithOverrides(patcher.buildPatchArtifact);
+            } on Exception {
+              // ignore
+            }
+            final staged = p.join(
+              projectRoot.path,
+              'build',
+              'ios',
+              'shorebird_release',
+            );
+            verify(
+              () => artifactBuilder.buildIpa(
+                codesign: any(named: 'codesign'),
+                args: any(named: 'args'),
+                flavor: any(named: 'flavor'),
+                target: any(named: 'target'),
+                base64PublicKey: any(named: 'base64PublicKey'),
+                ddMaxBytes: any(named: 'ddMaxBytes'),
+                releaseSupplementDir: staged,
+              ),
+            ).called(1);
+            expect(
+              File(p.join(staged, 'App.tfa_facts.json')).readAsStringSync(),
+              'facts',
+            );
+          });
+        });
+
+        test('builds without the release supplement when it has no TFA '
+            'facts', () async {
+          patcher.releaseSupplementDirectory = Directory.systemTemp
+              .createTempSync();
+          final staged = Directory(
+            p.join(projectRoot.path, 'build', 'ios', 'shorebird_release'),
+          )..createSync(recursive: true);
+          try {
+            await runWithOverrides(patcher.buildPatchArtifact);
+          } on Exception {
+            // ignore
+          }
+          expect(
+            verify(
+              () => artifactBuilder.buildIpa(
+                codesign: any(named: 'codesign'),
+                args: any(named: 'args'),
+                flavor: any(named: 'flavor'),
+                target: any(named: 'target'),
+                base64PublicKey: any(named: 'base64PublicKey'),
+                ddMaxBytes: any(named: 'ddMaxBytes'),
+                releaseSupplementDir: captureAny(
+                  named: 'releaseSupplementDir',
+                ),
+              ),
+            ).captured.single,
+            isNull,
+          );
+          expect(staged.existsSync(), isFalse);
         });
 
         group('when --split-debug-info is provided', () {
@@ -624,6 +1255,37 @@ $body
                   '--dwarf-stack-traces',
                   '--resolve-dwarf-paths',
                   '--save-debugging-info=${splitDebugInfoFile.path}',
+                  '--strip',
+                ],
+              ),
+            ).called(1);
+          });
+        });
+
+        group('when the default --split-debug-info is added', () {
+          test('saves the patch snapshot symbols there', () async {
+            patcher.extraBuildArgs = [
+              '--split-debug-info=$defaultSplitDebugInfoPath',
+            ];
+            try {
+              await runWithOverrides(patcher.buildPatchArtifact);
+            } on Exception {
+              // ignore
+            }
+            final symbolsPath = p.join(
+              p.absolute(defaultSplitDebugInfoPath),
+              'app.ios-arm64.symbols',
+            );
+            verify(
+              () => artifactBuilder.buildElfAotSnapshot(
+                appDillPath: any(named: 'appDillPath'),
+                outFilePath: any(named: 'outFilePath'),
+                genSnapshotArtifact: any(named: 'genSnapshotArtifact'),
+                additionalArgs: [
+                  '--dwarf-stack-traces',
+                  '--resolve-dwarf-paths',
+                  '--save-debugging-info=$symbolsPath',
+                  '--strip',
                 ],
               ),
             ).called(1);
@@ -1935,7 +2597,7 @@ $body
             ).thenReturn(null);
           });
 
-          test('logs error and exits with code 70', () async {
+          test('exits with an error saying the .app is missing', () async {
             await expectLater(
               () => runWithOverrides(
                 () => patcher.createPatchArtifacts(
@@ -1944,20 +2606,53 @@ $body
                   releaseArtifact: releaseArtifactFile,
                 ),
               ),
-              exitsWithCode(ExitCode.software),
+              exitsWithError(
+                message:
+                    'The release .xcarchive downloaded from Shorebird has no '
+                    'Products/Applications/*.app directory.',
+                hint: allOf(
+                  startsWith('Re-run to download it again.'),
+                  endsWith('Run: shorebird release ios'),
+                ),
+                exitCode: ExitCode.software,
+              ),
             );
+          });
+        });
 
-            verify(
-              () => logger.err(
-                'The release .xcarchive downloaded from Shorebird has no '
-                'Products/Applications/*.app directory.',
+        group('when the release artifact is damaged', () {
+          setUp(() {
+            when(
+              () => artifactManager.extractZip(
+                zipFile: any(named: 'zipFile'),
+                outputDirectory: any(named: 'outputDirectory'),
               ),
-            ).called(1);
-            verify(
-              () => logger.info(
-                any(that: startsWith('Re-run to download it again.')),
+            ).thenThrow(
+              ArchiveException('zip: end of central directory not found'),
+            );
+          });
+
+          test('fails progress and exits naming the fix', () async {
+            await expectLater(
+              () => runWithOverrides(
+                () => patcher.createPatchArtifacts(
+                  appId: appId,
+                  releaseId: releaseId,
+                  releaseArtifact: releaseArtifactFile,
+                ),
               ),
-            ).called(1);
+              exitsWithError(
+                message:
+                    'The release artifact downloaded from Shorebird is '
+                    'damaged: zip: end of central directory not found',
+                hint: allOf(
+                  startsWith('Re-run to download it again.'),
+                  endsWith('Run: shorebird release ios'),
+                ),
+                exitCode: ExitCode.software,
+              ),
+            );
+            verify(() => progress.fail()).called(1);
           });
         });
       });
@@ -1987,33 +2682,35 @@ $body
           when(() => artifactManager.getXcarchiveDirectory()).thenReturn(null);
         });
 
-        test('names the expected archive path and exits 70', () async {
+        test('exits with an error naming the expected archive path', () async {
           await expectLater(
             () => runWithOverrides(
               () => patcher.extractReleaseVersionFromArtifact(File('')),
             ),
-            exitsWithCode(ExitCode.software),
-          );
-          verify(
-            () => logger.err(
-              '''No .xcarchive found in ${p.join(projectRoot.path, 'build', 'ios', 'archive')} after the build.''',
+            exitsWithError(
+              message:
+                  'No .xcarchive found in '
+                  '${p.join(projectRoot.path, 'build', 'ios', 'archive')}, '
+                  'where `flutter build ipa` writes it.',
+              hint: 'Re-run with --verbose to see the build output.',
+              exitCode: ExitCode.software,
             ),
-          ).called(1);
+          );
         });
       });
 
       group('when Info.plist does not exist', () {
-        test('logs error and hint and exits with code 70', () async {
+        test('exits with an error and the hint', () async {
           await expectLater(
             () => runWithOverrides(
               () => patcher.extractReleaseVersionFromArtifact(File('')),
             ),
-            exitsWithCode(ExitCode.software),
+            exitsWithError(
+              message: 'No Info.plist file found at ${infoPlist.path}',
+              hint: passReleaseVersionHint,
+              exitCode: ExitCode.software,
+            ),
           );
-          verify(
-            () => logger.err('No Info.plist file found at ${infoPlist.path}'),
-          ).called(1);
-          verify(() => logger.info(passReleaseVersionHint)).called(1);
         });
       });
 
@@ -2030,23 +2727,17 @@ $body
 ''');
         });
 
-        test('exits with code 70 and logs error', () async {
+        test('exits with an error and the hint', () async {
           await expectLater(
             runWithOverrides(
               () => patcher.extractReleaseVersionFromArtifact(File('')),
             ),
-            exitsWithCode(ExitCode.software),
+            exitsWithError(
+              message: startsWith('Failed to determine release version'),
+              hint: passReleaseVersionHint,
+              exitCode: ExitCode.software,
+            ),
           );
-          verify(
-            () => logger.err(
-              any(that: startsWith('Failed to determine release version')),
-            ),
-          ).called(1);
-          verify(
-            () => logger.info(
-              any(that: startsWith('Pass --release-version=<version>')),
-            ),
-          ).called(1);
         });
       });
 

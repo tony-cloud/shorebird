@@ -15,6 +15,7 @@ class UpdateReleaseRequest {
     this.metadata,
     this.notes,
     this.selectionArches,
+    this.patchGroups,
   });
 
   /// Converts a `Map<String, dynamic>` to a [UpdateReleaseRequest].
@@ -29,6 +30,7 @@ class UpdateReleaseRequest {
         notes: json['notes'] as String?,
         selectionArches: (json['selection_arches'] as List<dynamic>?)
             ?.cast<String>(),
+        patchGroups: (json['patch_groups'] as List?)?.cast<String>(),
       ),
     );
   }
@@ -62,6 +64,10 @@ class UpdateReleaseRequest {
   /// Exact registered runtime architecture set for v2 activation.
   final List<String>? selectionArches;
 
+  /// Optional patch group names to attach to the release. If null or empty,
+  /// patch group membership is not modified.
+  final List<String>? patchGroups;
+
   /// Converts a [UpdateReleaseRequest] to a `Map<String, dynamic>`.
   Map<String, dynamic> toJson() {
     return {
@@ -70,6 +76,7 @@ class UpdateReleaseRequest {
       'metadata': ?metadata,
       'notes': ?notes,
       'selection_arches': ?selectionArches,
+      'patch_groups': ?patchGroups,
     };
   }
 
@@ -79,7 +86,8 @@ class UpdateReleaseRequest {
     platform,
     mapHash(metadata),
     notes,
-    Object.hashAll(selectionArches ?? const <String>[]),
+    listHash(selectionArches),
+    listHash(patchGroups),
   ]);
 
   @override
@@ -90,6 +98,7 @@ class UpdateReleaseRequest {
         platform == other.platform &&
         mapsEqual(metadata, other.metadata) &&
         listsEqual(selectionArches, other.selectionArches) &&
-        notes == other.notes;
+        notes == other.notes &&
+        listsEqual(patchGroups, other.patchGroups);
   }
 }

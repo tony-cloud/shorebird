@@ -3,6 +3,7 @@ import 'dart:ffi' show Abi;
 import 'dart:io';
 import 'dart:typed_data';
 
+import 'package:archive/archive.dart';
 import 'package:path/path.dart' as p;
 import 'package:platform/platform.dart';
 import 'package:shorebird_cli/src/abi.dart';
@@ -314,4 +315,17 @@ String writeDiversificationProfile() {
   return (File(
     p.join(dir.path, 'diversification-profile.json'),
   )..writeAsStringSync(jsonEncode(profile))).path;
+}
+
+/// A zip holding one deflated [entryName] of 4096 bytes, with the start of
+/// that entry's deflate stream overwritten so reading its content fails.
+List<int> damagedZipBytes({String entryName = 'lib/libapp.so'}) {
+  final bytes = ZipEncoder().encode(
+    Archive()..addFile(ArchiveFile.string(entryName, 'a' * 4096)),
+  );
+  // The deflate stream follows the 30-byte local file header and the name.
+  for (var i = 30 + entryName.length; i < 38 + entryName.length; i++) {
+    bytes[i] = 0xff;
+  }
+  return bytes;
 }

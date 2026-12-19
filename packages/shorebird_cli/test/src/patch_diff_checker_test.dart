@@ -1,10 +1,12 @@
-// cspell:words Ljava LGreeter
+// cspell:words adrp libnative Ljava LGreeter methname movz objc posthog
 import 'dart:convert';
 import 'dart:io';
 
 import 'package:archive/archive.dart';
 import 'package:dex/dex.dart';
+import 'package:elf/elf.dart';
 import 'package:http/http.dart' as http;
+import 'package:macho/macho.dart';
 import 'package:mason_logger/mason_logger.dart';
 import 'package:mocktail/mocktail.dart';
 import 'package:scoped_deps/scoped_deps.dart';
@@ -190,7 +192,7 @@ void main() {
                 throwsA(isA<UnpatchableChangeException>()),
               );
               verify(
-                () => logger.warn(
+                () => logger.err(
                   'Your app contains native changes, '
                   'which cannot be applied with a patch.',
                 ),
@@ -280,7 +282,7 @@ void main() {
               throwsA(isA<UnpatchableChangeException>()),
             );
             verify(
-              () => logger.warn(
+              () => logger.err(
                 'Your app contains native changes, '
                 'which cannot be applied with a patch.',
               ),
@@ -315,6 +317,31 @@ void main() {
           );
         });
       }
+      group('when an archive cannot be read', () {
+        setUp(() {
+          when(
+            () => archiveDiffer.changedFiles(any(), any()),
+          ).thenThrow(const FormatException('damaged'));
+        });
+
+        test('fails progress and rethrows', () async {
+          await expectLater(
+            () => runWithOverrides(
+              () => patchDiffChecker.confirmUnpatchableDiffsIfNecessary(
+                localArchive: localArtifact,
+                releaseArchive: releaseArtifact,
+                archiveDiffer: archiveDiffer,
+                allowAssetChanges: false,
+                allowNativeChanges: false,
+              ),
+            ),
+            throwsA(isA<FormatException>()),
+          );
+
+          verify(() => progress.fail()).called(1);
+          verifyNever(() => progress.complete());
+        });
+      });
 
       group('when native diffs are detected', () {
         setUp(() {
@@ -559,7 +586,7 @@ void main() {
             () => logger.info(
               any(
                 that: contains(
-                  "If you don't know why you're seeing this error",
+                  "If you don't know why you're seeing this,",
                 ),
               ),
             ),
@@ -603,13 +630,264 @@ void main() {
                 that: allOf(
                   contains('Dependency versions differ from the release:'),
                   contains('  io.branch.sdk.android:library 5.21.2 -> 5.21.3'),
-                  contains('Gradle dependency locking'),
+                  contains('''
+  dependencies {
+    constraints {
+      implementation("io.branch.sdk.android:library") { version { strictly("5.21.2") } }
+    }
+  }
+Remove these lines before your next release'''),
+                  contains('commit the lockfile with each release'),
                   contains('safe to pass --allow-native-diffs for this patch.'),
                 ),
               ),
             ),
           ).called(1);
         });
+
+        test('writes one constraint per module, none for an added or '
+            'removed library', () async {
+          when(() => archiveDiffer.changedFiles(any(), any())).thenAnswer(
+            (_) async => const AndroidFileSetDiff(
+              addedPaths: {},
+              removedPaths: {},
+              changedPaths: {'base/dex/classes3.dex'},
+              dependencyVersionChanges: [
+                DependencyVersionChange(
+                  name: 'com.example:added',
+                  oldVersion: null,
+                  newVersion: '1.0.0',
+                ),
+                DependencyVersionChange(
+                  name: 'com.example:removed',
+                  oldVersion: '2.0.0',
+                  newVersion: null,
+                ),
+                DependencyVersionChange(
+                  name: 'com.posthog:posthog',
+                  oldVersion: '6.46.2',
+                  newVersion: '6.46.3',
+                ),
+                DependencyVersionChange(
+                  name: 'com.posthog:posthog-android',
+                  oldVersion: '3.71.6',
+                  newVersion: '3.71.7',
+                ),
+                DependencyVersionChange(
+                  name: 'com.posthog:posthog-android:aar',
+                  oldVersion: '3.71.6',
+                  newVersion: '3.71.7',
+                ),
+              ],
+            ),
+          );
+
+          await runWithOverrides(
+            () => patchDiffChecker.confirmUnpatchableDiffsIfNecessary(
+              localArchive: localArtifact,
+              releaseArchive: releaseArtifact,
+              archiveDiffer: archiveDiffer,
+              allowAssetChanges: false,
+              allowNativeChanges: true,
+            ),
+          );
+
+          verify(
+            () => logger.info(
+              any(
+                that: allOf(
+                  contains('''
+    constraints {
+      implementation("com.posthog:posthog") { version { strictly("6.46.2") } }
+      implementation("com.posthog:posthog-android") { version { strictly("3.71.6") } }
+    }'''),
+                  isNot(contains('com.example:added")')),
+                  isNot(contains('com.example:removed")')),
+                ),
+              ),
+            ),
+          ).called(1);
+        });
+
+        test('with only added or removed libraries, gives the general '
+            'advice', () async {
+          when(() => archiveDiffer.changedFiles(any(), any())).thenAnswer(
+            (_) async => const AndroidFileSetDiff(
+              addedPaths: {},
+              removedPaths: {},
+              changedPaths: {'base/dex/classes3.dex'},
+              dependencyVersionChanges: [
+                DependencyVersionChange(
+                  name: 'com.example:added',
+                  oldVersion: null,
+                  newVersion: '1.0.0',
+                ),
+                DependencyVersionChange(
+                  name: 'com.example:removed',
+                  oldVersion: '2.0.0',
+                  newVersion: null,
+                ),
+              ],
+            ),
+          );
+
+          await runWithOverrides(
+            () => patchDiffChecker.confirmUnpatchableDiffsIfNecessary(
+              localArchive: localArtifact,
+              releaseArchive: releaseArtifact,
+              archiveDiffer: archiveDiffer,
+              allowAssetChanges: false,
+              allowNativeChanges: true,
+            ),
+          );
+
+          verify(
+            () => logger.info(
+              any(
+                that: allOf(
+                  contains(
+                    'Pin dependency versions (or use Gradle dependency '
+                    'locking)',
+                  ),
+                  isNot(contains('constraints {')),
+                ),
+              ),
+            ),
+          ).called(1);
+        });
+
+        test('names ELF symbol and code diffs for native .so files', () async {
+          const soPath = 'base/lib/arm64-v8a/libnative.so';
+          const androidDiff = AndroidFileSetDiff(
+            addedPaths: {},
+            removedPaths: {},
+            changedPaths: {soPath},
+            elfDiffResults: {
+              soPath: ElfDiffResult(
+                differences: [
+                  ElfDifference(
+                    kind: ElfDifferenceKind.functionCodeChanged,
+                    description:
+                        'Function code changed in '
+                        'Java_com_example_Native_compute',
+                  ),
+                ],
+              ),
+            },
+          );
+
+          when(
+            () => archiveDiffer.changedFiles(any(), any()),
+          ).thenAnswer((_) async => androidDiff);
+          when(
+            () => archiveDiffer.nativeFileSetDiff(any()),
+          ).thenReturn(androidDiff);
+
+          await runWithOverrides(
+            () => patchDiffChecker.confirmUnpatchableDiffsIfNecessary(
+              localArchive: localArtifact,
+              releaseArchive: releaseArtifact,
+              archiveDiffer: archiveDiffer,
+              allowAssetChanges: false,
+              allowNativeChanges: true,
+            ),
+          );
+
+          verify(
+            () => logger.info(
+              any(
+                that: contains(
+                  'Function code changed in Java_com_example_Native_compute',
+                ),
+              ),
+            ),
+          ).called(1);
+        });
+
+        test(
+          'names Mach-O symbol/selector diffs and framework version changes',
+          () async {
+            const runnerPath = 'Products/Applications/Runner.app/Runner';
+            const posthogPath =
+                'Products/Applications/Runner.app/Frameworks/PostHog.framework/PostHog';
+            const appleDiff = AppleFileSetDiff(
+              addedPaths: {},
+              removedPaths: {},
+              changedPaths: {runnerPath, posthogPath},
+              machODiffResults: {
+                runnerPath: MachODiffResult(
+                  differences: [
+                    MachODifference(
+                      kind: MachODifferenceKind.functionCodeChanged,
+                      description:
+                          'Function code changed in _AppDelegate_handleChannel',
+                    ),
+                  ],
+                ),
+                posthogPath: MachODiffResult(
+                  differences: [
+                    MachODifference(
+                      kind: MachODifferenceKind.objcSelectorAdded,
+                      description:
+                          'Objective-C selector added: '
+                          'captureEvent:properties:',
+                    ),
+                  ],
+                ),
+              },
+              frameworkVersionChanges: [
+                DependencyVersionChange(
+                  name: 'PostHog.framework',
+                  oldVersion: '3.71.6',
+                  newVersion: '3.71.7',
+                ),
+              ],
+            );
+
+            when(
+              () => archiveDiffer.changedFiles(any(), any()),
+            ).thenAnswer((_) async => appleDiff);
+            when(
+              () => archiveDiffer.nativeFileSetDiff(any()),
+            ).thenReturn(appleDiff);
+
+            await runWithOverrides(
+              () => patchDiffChecker.confirmUnpatchableDiffsIfNecessary(
+                localArchive: localArtifact,
+                releaseArchive: releaseArtifact,
+                archiveDiffer: archiveDiffer,
+                allowAssetChanges: false,
+                allowNativeChanges: true,
+              ),
+            );
+
+            verify(
+              () => logger.info(
+                any(that: contains('_AppDelegate_handleChannel')),
+              ),
+            ).called(1);
+            verify(
+              () => logger.info(
+                any(
+                  that: contains(
+                    'Objective-C selector added: captureEvent:properties:',
+                  ),
+                ),
+              ),
+            ).called(1);
+            verify(
+              () => logger.info(
+                any(
+                  that: allOf(
+                    contains('Framework versions differ from the release:'),
+                    contains('  PostHog.framework 3.71.6 -> 3.71.7'),
+                    contains('Podfile.lock / Package.resolved'),
+                  ),
+                ),
+              ),
+            ).called(1);
+          },
+        );
 
         test('prompts user if allowNativeChanges is false', () async {
           await runWithOverrides(
@@ -683,15 +961,225 @@ void main() {
                 allowNativeChanges: false,
               ),
             ),
-            throwsA(isA<UnpatchableChangeException>()),
+            throwsA(
+              isA<UnpatchableChangeException>().having(
+                (e) => e.changes,
+                'changes',
+                {UnpatchableChange.native},
+              ),
+            ),
           );
 
           verifyNever(
             () => logger.confirm(any(), hint: any(named: 'hint')),
           );
+          // The CLI can't prompt, so the change fails the patch: an error.
           verify(
-            () => logger.info(yellow.wrap(allowNativeDiffsHint)),
+            () => logger.err(
+              'Your app contains native changes, which cannot be applied with '
+              'a patch.',
+            ),
           ).called(1);
+          verifyNever(() => logger.warn(any()));
+        });
+
+        group('when warnOnlyOnNativeDiffsInCi is true', () {
+          const runnerPath = 'Products/Applications/Runner.app/Runner';
+
+          AppleFileSetDiff appleDiffWith(
+            List<MachODifference> differences, {
+            List<DependencyVersionChange> frameworkVersionChanges = const [],
+            Set<String> addedPaths = const {},
+            Set<String> changedPaths = const {runnerPath},
+          }) => AppleFileSetDiff(
+            addedPaths: addedPaths,
+            removedPaths: const {},
+            changedPaths: changedPaths,
+            machODiffResults: {
+              runnerPath: MachODiffResult(differences: differences),
+            },
+            frameworkVersionChanges: frameworkVersionChanges,
+          );
+
+          Future<DiffStatus> runCheck(
+            FileSetDiff diff, {
+            bool canPrompt = false,
+            bool warnOnlyOnNativeDiffsInCi = true,
+            bool allowNativeChanges = false,
+          }) {
+            when(() => shorebirdEnv.canAcceptUserInput).thenReturn(canPrompt);
+            when(
+              () => archiveDiffer.changedFiles(any(), any()),
+            ).thenAnswer((_) async => diff);
+            when(() => archiveDiffer.nativeFileSetDiff(any())).thenReturn(diff);
+            return runWithOverrides(
+              () => patchDiffChecker.confirmUnpatchableDiffsIfNecessary(
+                localArchive: localArtifact,
+                releaseArchive: releaseArtifact,
+                archiveDiffer: archiveDiffer,
+                allowAssetChanges: false,
+                allowNativeChanges: allowNativeChanges,
+                warnOnlyOnNativeDiffsInCi: warnOnlyOnNativeDiffsInCi,
+              ),
+            );
+          }
+
+          test(
+            'warns loudly and continues in CI on Apple Mach-O native diffs',
+            () async {
+              final status = await runCheck(
+                appleDiffWith(const [
+                  MachODifference(
+                    kind: MachODifferenceKind.functionCodeChanged,
+                    description: 'Function code changed in _foo',
+                    codeDiff: MachOCodeDiff(
+                      oldRegion: [
+                        MachOCanonicalInstruction(
+                          address: 0,
+                          tokens: 'movz,x0,#0x1,',
+                        ),
+                      ],
+                      newRegion: [
+                        MachOCanonicalInstruction(
+                          address: 0,
+                          tokens: 'movz,x0,#0x2,',
+                        ),
+                      ],
+                    ),
+                  ),
+                ]),
+              );
+
+              expect(status.hasNativeChanges, isTrue);
+              expect(
+                status.nativeDiffSummary,
+                equals({
+                  'breaking_counts': {'functionCodeChanged': 1},
+                  'safe_counts': <String, int>{},
+                  'is_layout_noise_only': false,
+                  'warned_only': true,
+                }),
+              );
+              verify(
+                () => logger.warn(
+                  'Your app contains native changes, which cannot be applied '
+                  'with a patch.',
+                ),
+              ).called(1);
+              verify(
+                () => logger.warn(
+                  'Continuing without prompting because Apple native diffs are '
+                  'currently warn-only in non-interactive environments. '
+                  'Verify that your Dart code does not rely on these native '
+                  'changes.',
+                ),
+              ).called(1);
+              verify(
+                () => logger.info(
+                  any(that: contains('Function code changed in _foo')),
+                ),
+              ).called(1);
+              verifyNever(() => logger.err(any()));
+              verifyNever(
+                () => logger.confirm(any(), hint: any(named: 'hint')),
+              );
+            },
+          );
+
+          test('still prompts interactively on Apple native diffs', () async {
+            await runCheck(
+              appleDiffWith(const [
+                MachODifference(
+                  kind: MachODifferenceKind.functionCodeChanged,
+                  description: 'Function code changed in _foo',
+                ),
+              ]),
+              canPrompt: true,
+            );
+
+            verify(
+              () =>
+                  logger.confirm('Continue anyway?', hint: any(named: 'hint')),
+            ).called(1);
+          });
+
+          test(
+            'still blocks in CI when warnOnlyOnNativeDiffsInCi is false',
+            () async {
+              await expectLater(
+                () => runCheck(
+                  appleDiffWith(const [
+                    MachODifference(
+                      kind: MachODifferenceKind.dataChanged,
+                      description:
+                          'Data section payload changed: __DATA,__const',
+                    ),
+                  ]),
+                  warnOnlyOnNativeDiffsInCi: false,
+                ),
+                throwsA(
+                  isA<UnpatchableChangeException>().having(
+                    (e) => e.changes,
+                    'changes',
+                    {UnpatchableChange.native},
+                  ),
+                ),
+              );
+            },
+          );
+
+          test(
+            'populates nativeDiffSummary even when allowNativeChanges is true',
+            () async {
+              final status = await runCheck(
+                appleDiffWith(const [
+                  MachODifference(
+                    kind: MachODifferenceKind.dataChanged,
+                    description: 'Data section payload changed: __DATA,__const',
+                  ),
+                  MachODifference(
+                    kind: MachODifferenceKind.uuidChanged,
+                    description: 'UUID changed: 0000 -> 1111',
+                  ),
+                ]),
+                allowNativeChanges: true,
+              );
+
+              expect(status.hasNativeChanges, isTrue);
+              expect(
+                status.nativeDiffSummary,
+                equals({
+                  'breaking_counts': {'dataChanged': 1},
+                  'safe_counts': {'uuidChanged': 1},
+                  'is_layout_noise_only': true,
+                  'warned_only': false,
+                }),
+              );
+            },
+          );
+
+          test(
+            'still blocks in CI for non-Apple diffs even if '
+            'warnOnlyOnNativeDiffsInCi is true',
+            () async {
+              const androidDiff = AndroidFileSetDiff(
+                addedPaths: {},
+                removedPaths: {},
+                changedPaths: {'base/dex/classes.dex'},
+              );
+
+              await expectLater(
+                () => runCheck(androidDiff),
+                throwsA(
+                  isA<UnpatchableChangeException>().having(
+                    (e) => e.changes,
+                    'changes',
+                    {UnpatchableChange.native},
+                  ),
+                ),
+              );
+            },
+          );
         });
       });
 
@@ -802,14 +1290,78 @@ void main() {
                 allowNativeChanges: false,
               ),
             ),
-            throwsA(isA<UnpatchableChangeException>()),
+            throwsA(
+              isA<UnpatchableChangeException>().having(
+                (e) => e.changes,
+                'changes',
+                {UnpatchableChange.asset},
+              ),
+            ),
           );
 
           verifyNever(
             () => logger.confirm(any(), hint: any(named: 'hint')),
           );
-          verify(() => logger.info(yellow.wrap(allowAssetDiffsHint))).called(1);
+          // The CLI can't prompt, so the change fails the patch: an error.
+          verify(
+            () => logger.err(
+              'Your app contains asset changes, which will not be included in '
+              'the patch.',
+            ),
+          ).called(1);
+          verifyNever(() => logger.warn(any()));
         });
+      });
+
+      group('when native and asset diffs are detected', () {
+        setUp(() {
+          when(
+            () => archiveDiffer.containsPotentiallyBreakingNativeDiffs(any()),
+          ).thenReturn(true);
+          when(
+            () => archiveDiffer.containsPotentiallyBreakingAssetDiffs(any()),
+          ).thenReturn(true);
+          when(() => shorebirdEnv.canAcceptUserInput).thenReturn(false);
+        });
+
+        test('reports both changes when unable to prompt', () async {
+          await expectLater(
+            () => runWithOverrides(
+              () => patchDiffChecker.confirmUnpatchableDiffsIfNecessary(
+                localArchive: localArtifact,
+                releaseArchive: releaseArtifact,
+                archiveDiffer: archiveDiffer,
+                allowAssetChanges: false,
+                allowNativeChanges: false,
+              ),
+            ),
+            throwsA(
+              isA<UnpatchableChangeException>().having(
+                (e) => e.changes,
+                'changes',
+                {UnpatchableChange.native, UnpatchableChange.asset},
+              ),
+            ),
+          );
+        });
+
+        test(
+          'warns, not errs, about allowed changes when unable to prompt',
+          () async {
+            await runWithOverrides(
+              () => patchDiffChecker.confirmUnpatchableDiffsIfNecessary(
+                localArchive: localArtifact,
+                releaseArchive: releaseArtifact,
+                archiveDiffer: archiveDiffer,
+                allowAssetChanges: true,
+                allowNativeChanges: true,
+              ),
+            );
+
+            verify(() => logger.warn(any())).called(2);
+            verifyNever(() => logger.err(any()));
+          },
+        );
       });
 
       test(
@@ -829,6 +1381,405 @@ void main() {
           );
         },
       );
+
+      group('when bundleAssets is true', () {
+        const assetsCar = 'Products/Applications/Runner.app/Assets.car';
+        const flutterAsset =
+            'Products/Applications/Runner.app/Frameworks/App.framework/'
+            'flutter_assets/assets/logo.png';
+        const appleDiffer = AppleArchiveDiffer();
+
+        void stubAppleDiff(Set<String> changedPaths) {
+          final diff = FileSetDiff(
+            addedPaths: const {},
+            removedPaths: const {},
+            changedPaths: changedPaths,
+          );
+          when(() => shorebirdEnv.canAcceptUserInput).thenReturn(false);
+          when(
+            () => archiveDiffer.changedFiles(any(), any()),
+          ).thenAnswer((_) async => diff);
+          when(
+            () => archiveDiffer.containsPotentiallyBreakingAssetDiffs(
+              any(),
+              excludeFlutterAssets: any(named: 'excludeFlutterAssets'),
+            ),
+          ).thenAnswer(
+            (i) => appleDiffer.containsPotentiallyBreakingAssetDiffs(
+              i.positionalArguments.first as FileSetDiff,
+              excludeFlutterAssets:
+                  i.namedArguments[#excludeFlutterAssets] as bool? ?? false,
+            ),
+          );
+          when(
+            () => archiveDiffer.assetsFileSetDiff(
+              any(),
+              excludeFlutterAssets: any(named: 'excludeFlutterAssets'),
+            ),
+          ).thenAnswer(
+            (i) => appleDiffer.assetsFileSetDiff(
+              i.positionalArguments.first as FileSetDiff,
+              excludeFlutterAssets:
+                  i.namedArguments[#excludeFlutterAssets] as bool? ?? false,
+            ),
+          );
+        }
+
+        test(
+          'skips asset prompt and CI block when only flutter_assets changed',
+          () async {
+            stubAppleDiff(const {flutterAsset});
+
+            final status = await runWithOverrides(
+              () => patchDiffChecker.confirmUnpatchableDiffsIfNecessary(
+                localArchive: localArtifact,
+                releaseArchive: releaseArtifact,
+                archiveDiffer: archiveDiffer,
+                allowAssetChanges: false,
+                allowNativeChanges: false,
+                bundleAssets: true,
+              ),
+            );
+
+            expect(status.hasAssetChanges, isTrue);
+            verifyNever(() => logger.warn(any()));
+            verifyNever(() => logger.err(any()));
+            verifyNever(() => logger.confirm(any(), hint: any(named: 'hint')));
+          },
+        );
+
+        test(
+          'blocks and prints only Assets.car when Assets.car changed '
+          'alongside flutter_assets',
+          () async {
+            stubAppleDiff(const {assetsCar, flutterAsset});
+
+            await expectLater(
+              () => runWithOverrides(
+                () => patchDiffChecker.confirmUnpatchableDiffsIfNecessary(
+                  localArchive: localArtifact,
+                  releaseArchive: releaseArtifact,
+                  archiveDiffer: archiveDiffer,
+                  allowAssetChanges: false,
+                  allowNativeChanges: false,
+                  bundleAssets: true,
+                ),
+              ),
+              throwsA(
+                isA<UnpatchableChangeException>().having(
+                  (e) => e.changes,
+                  'changes',
+                  {UnpatchableChange.asset},
+                ),
+              ),
+            );
+
+            verify(
+              () => logger.info(
+                any(
+                  that: allOf(
+                    contains(assetsCar),
+                    isNot(contains(flutterAsset)),
+                  ),
+                ),
+              ),
+            ).called(1);
+          },
+        );
+      });
+
+      group('when confirmAssetChanges is false', () {
+        setUp(() {
+          when(
+            () => archiveDiffer.containsPotentiallyBreakingAssetDiffs(any()),
+          ).thenReturn(true);
+        });
+
+        test(
+          'returns hasAssetChanges without prompting or throwing',
+          () async {
+            when(() => shorebirdEnv.canAcceptUserInput).thenReturn(false);
+
+            final status = await runWithOverrides(
+              () => patchDiffChecker.confirmUnpatchableDiffsIfNecessary(
+                localArchive: localArtifact,
+                releaseArchive: releaseArtifact,
+                archiveDiffer: archiveDiffer,
+                allowAssetChanges: false,
+                allowNativeChanges: false,
+                confirmAssetChanges: false,
+              ),
+            );
+
+            expect(status.hasAssetChanges, isTrue);
+            verifyNever(() => logger.warn(any()));
+            verifyNever(() => logger.err(any()));
+            verifyNever(
+              () => logger.confirm(any(), hint: any(named: 'hint')),
+            );
+          },
+        );
+      });
+
+      group('when nativeChangeWarning is provided', () {
+        const warning = 'Podfile.lock changed since the release.';
+
+        test('emits warning before interactive confirmation prompt', () async {
+          when(
+            () => archiveDiffer.containsPotentiallyBreakingNativeDiffs(any()),
+          ).thenReturn(true);
+
+          await runWithOverrides(
+            () => patchDiffChecker.confirmUnpatchableDiffsIfNecessary(
+              localArchive: localArtifact,
+              releaseArchive: releaseArtifact,
+              archiveDiffer: archiveDiffer,
+              allowAssetChanges: false,
+              allowNativeChanges: false,
+              nativeChangeWarning: warning,
+            ),
+          );
+
+          verifyInOrder([
+            () => logger.warn(warning),
+            () => logger.confirm('Continue anyway?', hint: any(named: 'hint')),
+          ]);
+        });
+
+        test('emits warning before throwing in CI', () async {
+          when(
+            () => archiveDiffer.containsPotentiallyBreakingNativeDiffs(any()),
+          ).thenReturn(true);
+          when(() => shorebirdEnv.canAcceptUserInput).thenReturn(false);
+
+          await expectLater(
+            () => runWithOverrides(
+              () => patchDiffChecker.confirmUnpatchableDiffsIfNecessary(
+                localArchive: localArtifact,
+                releaseArchive: releaseArtifact,
+                archiveDiffer: archiveDiffer,
+                allowAssetChanges: false,
+                allowNativeChanges: false,
+                nativeChangeWarning: warning,
+              ),
+            ),
+            throwsA(
+              isA<UnpatchableChangeException>().having(
+                (e) => e.changes,
+                'changes',
+                {UnpatchableChange.native},
+              ),
+            ),
+          );
+
+          verify(() => logger.warn(warning)).called(1);
+        });
+
+        test(
+          'does not emit warning when no native changes or '
+          'confirmNativeChanges is false',
+          () async {
+            await runWithOverrides(
+              () => patchDiffChecker.confirmUnpatchableDiffsIfNecessary(
+                localArchive: localArtifact,
+                releaseArchive: releaseArtifact,
+                archiveDiffer: archiveDiffer,
+                allowAssetChanges: false,
+                allowNativeChanges: false,
+                nativeChangeWarning: warning,
+              ),
+            );
+
+            when(
+              () => archiveDiffer.containsPotentiallyBreakingNativeDiffs(any()),
+            ).thenReturn(true);
+            await runWithOverrides(
+              () => patchDiffChecker.confirmUnpatchableDiffsIfNecessary(
+                localArchive: localArtifact,
+                releaseArchive: releaseArtifact,
+                archiveDiffer: archiveDiffer,
+                allowAssetChanges: false,
+                allowNativeChanges: false,
+                confirmNativeChanges: false,
+                nativeChangeWarning: warning,
+              ),
+            );
+
+            verifyNever(() => logger.warn(warning));
+          },
+        );
+      });
+    });
+
+    group('ArchiveDiffer.isFlutterAssetFilePath', () {
+      test('distinguishes flutter_assets from platform-native assets', () {
+        const appleDiffer = AppleArchiveDiffer();
+        expect(
+          appleDiffer.isFlutterAssetFilePath(
+            'Products/Applications/Runner.app/Frameworks/App.framework/'
+            'flutter_assets/assets/logo.png',
+          ),
+          isTrue,
+        );
+        expect(
+          appleDiffer.isFlutterAssetFilePath(
+            'Products/Applications/Runner.app/Assets.car',
+          ),
+          isFalse,
+        );
+
+        const androidDiffer = AndroidArchiveDiffer();
+        expect(
+          androidDiffer.isFlutterAssetFilePath(
+            'base/assets/flutter_assets/assets/logo.png',
+          ),
+          isTrue,
+        );
+        expect(
+          androidDiffer.isFlutterAssetFilePath(
+            'base/res/drawable/ic_launcher.png',
+          ),
+          isFalse,
+        );
+        expect(
+          androidDiffer.isFlutterAssetFilePath('base/assets/custom.txt'),
+          isFalse,
+        );
+      });
+    });
+
+    group('pre-patch native-diff summary', () {
+      test(
+        'attaches nativeFileSetDiff to DiffStatus when native changes exist',
+        () async {
+          const expectedNativeDiff = FileSetDiff(
+            addedPaths: {'base/dex/classes2.dex'},
+            changedPaths: {'base/dex/classes.dex'},
+            removedPaths: {'base/lib/arm64-v8a/libnative.so'},
+          );
+          when(
+            () => archiveDiffer.containsPotentiallyBreakingNativeDiffs(any()),
+          ).thenReturn(true);
+          when(
+            () => archiveDiffer.nativeFileSetDiff(any()),
+          ).thenReturn(expectedNativeDiff);
+
+          final status = await runWithOverrides(
+            () => patchDiffChecker.confirmUnpatchableDiffsIfNecessary(
+              localArchive: localArtifact,
+              releaseArchive: releaseArtifact,
+              archiveDiffer: archiveDiffer,
+              allowAssetChanges: true,
+              allowNativeChanges: true,
+            ),
+          );
+
+          expect(status.hasNativeChanges, isTrue);
+          expect(status.nativeFileSetDiff, equals(expectedNativeDiff));
+        },
+      );
+
+      test(
+        'attaches nativeFileSetDiff even when confirmNativeChanges is false',
+        () async {
+          const expectedNativeDiff = FileSetDiff(
+            addedPaths: {},
+            changedPaths: {'base/dex/classes.dex'},
+            removedPaths: {},
+          );
+          when(
+            () => archiveDiffer.containsPotentiallyBreakingNativeDiffs(any()),
+          ).thenReturn(true);
+          when(
+            () => archiveDiffer.nativeFileSetDiff(any()),
+          ).thenReturn(expectedNativeDiff);
+
+          final status = await runWithOverrides(
+            () => patchDiffChecker.confirmUnpatchableDiffsIfNecessary(
+              localArchive: localArtifact,
+              releaseArchive: releaseArtifact,
+              archiveDiffer: archiveDiffer,
+              allowAssetChanges: true,
+              allowNativeChanges: true,
+              confirmNativeChanges: false,
+            ),
+          );
+
+          expect(status.hasNativeChanges, isTrue);
+          expect(status.nativeFileSetDiff, equals(expectedNativeDiff));
+        },
+      );
+
+      test(
+        'leaves nativeFileSetDiff null when no native changes exist',
+        () async {
+          final status = await runWithOverrides(
+            () => patchDiffChecker.confirmUnpatchableDiffsIfNecessary(
+              localArchive: localArtifact,
+              releaseArchive: releaseArtifact,
+              archiveDiffer: archiveDiffer,
+              allowAssetChanges: true,
+              allowNativeChanges: true,
+            ),
+          );
+
+          expect(status.hasNativeChanges, isFalse);
+          expect(status.nativeFileSetDiff, isNull);
+        },
+      );
+
+      test('formats singular, empty, and combined native diff counts', () {
+        expect(formatNativeDiffCount(FileSetDiff.empty()), equals('0 files'));
+        expect(
+          formatNativeDiffCount(
+            const FileSetDiff(
+              addedPaths: {},
+              changedPaths: {'base/dex/classes.dex'},
+              removedPaths: {},
+            ),
+          ),
+          equals('1 file (1 changed)'),
+        );
+      });
+
+      test('formats Added, Changed, and Removed native files as skipped', () {
+        const diff = FileSetDiff(
+          addedPaths: {'base/dex/classes2.dex'},
+          changedPaths: {'base/dex/classes.dex'},
+          removedPaths: {'base/lib/arm64-v8a/libnative.so'},
+        );
+
+        expect(
+          formatPrePatchNativeDiffSummary(diff),
+          equals(
+            'Skipped native files (3 files (1 added, 1 changed, 1 removed), '
+            'waiting for next store build):\n'
+            '  Added: base/dex/classes2.dex\n'
+            '  Changed: base/dex/classes.dex\n'
+            '  Removed: base/lib/arm64-v8a/libnative.so',
+          ),
+        );
+        expect(
+          skippedNativeFilesToJson(diff),
+          equals({
+            'added': ['base/dex/classes2.dex'],
+            'changed': ['base/dex/classes.dex'],
+            'removed': ['base/lib/arm64-v8a/libnative.so'],
+          }),
+        );
+        expect(formatPrePatchNativeDiffSummary(FileSetDiff.empty()), isEmpty);
+      });
+
+      test('truncates native file list after maxPaths', () {
+        final diff = FileSetDiff(
+          addedPaths: {for (var i = 0; i < 12; i++) 'base/lib/lib$i.so'},
+          changedPaths: const {},
+          removedPaths: const {},
+        );
+        final lines = formatNativeDiffLines(diff);
+        expect(lines, hasLength(11));
+        expect(lines.last, equals('  ... and 2 more'));
+      });
     });
   });
 }

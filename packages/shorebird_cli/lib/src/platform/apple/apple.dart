@@ -1,3 +1,4 @@
+// cspell:words xcuserdata
 import 'dart:convert';
 import 'dart:io';
 
@@ -89,11 +90,16 @@ class Apple {
   /// `aot_tools` to link the two snapshots together.
   // TODO(eseidel): We should pass the entire supplement directories to
   // `aot_tools` rather than having to know the contents within `shorebird`.
+  ///
+  /// The patch's files are renamed for [patchSnapshotBaseName], the patch
+  /// snapshot's file name without its extension, which is where `aot_tools`
+  /// looks for them.
   void copySupplementFilesToSnapshotDirs({
     required Directory releaseSupplementDir,
     required Directory releaseSnapshotDir,
     required Directory patchSupplementDir,
     required Directory patchSnapshotDir,
+    String patchSnapshotBaseName = 'out',
   }) {
     // All known supplement files names seen across all Flutter versions.
     final supplementFileNames = <String>[
@@ -103,6 +109,15 @@ class Apple {
       'App.field_table.json',
       'App.dt.link',
       'App.dispatch_table.json',
+      // Stack map order: the release's is passed to the patch's final
+      // gen_snapshot pass so the patch keeps the release's stack map layout.
+      'App.sm.link',
+      // Snapshot object order: likewise, so the patch's objects keep the
+      // release's ref ids and its snapshot the release's layout.
+      'App.ref.link',
+      // Object pool keys: the patch's gen_snapshot places each pool entry in
+      // the slot the release gave the same entry.
+      'App.pool.link',
       // DD table files for cascade limiter (produced by 2-pass release build).
       'App.dd.link',
       'App.dd_callers.link',
@@ -126,6 +141,22 @@ class Apple {
       file.copySync(p.join(destDir.path, destName));
     }
 
+    // Clear stale supplements from prior builds (for example when switching
+    // from a newer Flutter that emits extra .link files to an older one that
+    // does not, where maybeCopy would otherwise leave them behind).
+    void deleteStale(Directory destDir, String name, {String? newBaseName}) {
+      final destName = newBaseName != null
+          ? name.replaceFirst('App', newBaseName)
+          : name;
+      final destFile = File(p.join(destDir.path, destName));
+      if (destFile.existsSync()) {
+        destFile.deleteSync();
+      }
+    }
+
+    for (final name in supplementFileNames) {
+      deleteStale(releaseSnapshotDir, name);
+    }
     final releaseSupplementFiles = supplementFileNames.map(
       (name) => File(p.join(releaseSupplementDir.path, name)),
     );
@@ -133,10 +164,16 @@ class Apple {
       maybeCopy(file, releaseSnapshotDir);
     }
 
+    for (final name in supplementFileNames) {
+      deleteStale(
+        patchSnapshotDir,
+        name,
+        newBaseName: patchSnapshotBaseName,
+      );
+    }
     final patchSupplementFiles = supplementFileNames.map(
       (name) => File(p.join(patchSupplementDir.path, name)),
     );
-    const patchSnapshotBaseName = 'out';
     for (final file in patchSupplementFiles) {
       maybeCopy(file, patchSnapshotDir, newBaseName: patchSnapshotBaseName);
     }
@@ -144,7 +181,13 @@ class Apple {
 
   /// Returns the set of flavors for the Xcode project associated with
   /// [platform], if this project has that platform configured.
-  Set<String>? flavors({required ApplePlatform platform}) {
+  ///
+  /// With [includeUserSchemes], schemes a developer hasn't shared (under
+  /// `xcuserdata`) count too, as they do for `flutter build`.
+  Set<String>? flavors({
+    required ApplePlatform platform,
+    bool includeUserSchemes = false,
+  }) {
     final projectRoot = shorebirdEnv.getFlutterProjectRoot()!;
     // Ideally, we would use `xcodebuild -list` to detect schemes/flavors.
     // Unfortunately, many projects contain schemes that are not flavors, and we
@@ -180,8 +223,15 @@ class Apple {
       throw Exception('Unable to detect schemes in $xcschemesDir');
     }
 
-    return xcschemesDir
-        .listSync()
+    final userSchemeFiles = <FileSystemEntity>[
+      if (includeUserSchemes)
+        for (final userDir in _subdirectories(
+          p.join(xcodeProjDirectory.path, 'xcuserdata'),
+        ))
+          ..._listIfExists(p.join(userDir.path, 'xcschemes')),
+    ];
+
+    return [...xcschemesDir.listSync(), ...userSchemeFiles]
         .whereType<File>()
         .where((e) => p.extension(e.path) == '.xcscheme')
         .where((e) => p.basenameWithoutExtension(e.path) != 'Runner')
@@ -193,6 +243,9 @@ class Apple {
   // TODO(eseidel): Move this into a "linker" class rather than Apple.
   /// Runs the linking step to minimize differences between patch and release
   /// and maximize code that can be executed on the CPU.
+  ///
+  /// [analyzeSnapshotArtifact] and [genSnapshotArtifact] are the tools for
+  /// the snapshots' target: iOS by default, or macOS arm64.
   Future<LinkResult> runLinker({
     required File kernelFile,
     required File releaseArtifact,
@@ -200,6 +253,10 @@ class Apple {
     required File aotOutputFile,
     required File vmCodeFile,
     int? ddMaxBytes,
+    String? obfuscationMapPath,
+    ShorebirdArtifact analyzeSnapshotArtifact =
+        ShorebirdArtifact.analyzeSnapshotIos,
+    ShorebirdArtifact genSnapshotArtifact = ShorebirdArtifact.genSnapshotIos,
   }) async {
     final patch = aotOutputFile;
     final buildDirectory = shorebirdEnv.buildDirectory;
@@ -210,9 +267,7 @@ class Apple {
     }
 
     final analyzeSnapshot = File(
-      await resolveShorebirdArtifactPath(
-        ShorebirdArtifact.analyzeSnapshotIos,
-      ),
+      await resolveShorebirdArtifactPath(analyzeSnapshotArtifact),
     );
 
     if (!analyzeSnapshot.existsSync()) {
@@ -220,9 +275,7 @@ class Apple {
       return const LinkResult.failure();
     }
 
-    final genSnapshot = await resolveShorebirdArtifactPath(
-      ShorebirdArtifact.genSnapshotIos,
-    );
+    final genSnapshot = await resolveShorebirdArtifactPath(genSnapshotArtifact);
 
     final linkProgress = logger.progress('Linking AOT files');
     double? linkPercentage;
@@ -327,10 +380,14 @@ $error''');
       }
       Map<String, dynamic>? linkMetadata;
       try {
-        if (dumpDebugInfoDir != null) {
+        // Flutter versions before 3.29.3 have no link_metadata command, so
+        // their patches have no link details to record or warn about.
+        if (dumpDebugInfoDir != null &&
+            await aotTools.isLinkMetadataSupported()) {
           linkMetadata = await aotTools.getLinkMetadata(
             debugDir: dumpDebugInfoDir.path,
             workingDirectory: buildDirectory.path,
+            obfuscationMapPath: obfuscationMapPath,
           );
         }
       } on Exception catch (error) {
@@ -357,6 +414,14 @@ $error''');
         dumpDebugInfoDir.deleteSync(recursive: true);
       }
     }
+  }
+
+  Iterable<Directory> _subdirectories(String path) =>
+      _listIfExists(path).whereType<Directory>();
+
+  List<FileSystemEntity> _listIfExists(String path) {
+    final directory = Directory(path);
+    return directory.existsSync() ? directory.listSync() : const [];
   }
 
   /// Parses the .xcscheme file to determine if it was created for an app

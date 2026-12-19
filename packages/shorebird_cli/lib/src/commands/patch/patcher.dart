@@ -1,5 +1,6 @@
 import 'dart:io';
 
+import 'package:archive/archive.dart' show ArchiveException;
 import 'package:args/args.dart';
 import 'package:crypto/crypto.dart';
 import 'package:mason_logger/mason_logger.dart';
@@ -7,23 +8,67 @@ import 'package:path/path.dart' as p;
 import 'package:pub_semver/pub_semver.dart';
 import 'package:shorebird_cli/src/archive_analysis/archive_differ.dart';
 import 'package:shorebird_cli/src/artifact_manager.dart';
+import 'package:shorebird_cli/src/asset_patching/asset_patch_planner.dart';
 import 'package:shorebird_cli/src/code_push_client_wrapper.dart';
 import 'package:shorebird_cli/src/code_signer.dart';
+import 'package:shorebird_cli/src/command_error.dart';
 import 'package:shorebird_cli/src/common_arguments.dart';
+import 'package:shorebird_cli/src/config/config.dart';
 import 'package:shorebird_cli/src/deployment_track.dart';
 import 'package:shorebird_cli/src/extensions/arg_results.dart';
+import 'package:shorebird_cli/src/extensions/directory.dart';
 import 'package:shorebird_cli/src/extensions/iterable.dart';
 import 'package:shorebird_cli/src/logging/logging.dart';
 import 'package:shorebird_cli/src/metadata/metadata.dart';
 import 'package:shorebird_cli/src/patch_diff_checker.dart';
 import 'package:shorebird_cli/src/platform/platform.dart';
 import 'package:shorebird_cli/src/release_type.dart';
+import 'package:shorebird_cli/src/rollout_schedule.dart';
 import 'package:shorebird_cli/src/shorebird_documentation.dart';
 import 'package:shorebird_cli/src/shorebird_env.dart';
-import 'package:shorebird_cli/src/third_party/flutter_tools/lib/flutter_tools.dart';
+import 'package:shorebird_cli/src/split_debug_info.dart';
+import 'package:shorebird_cli/src/symbols/sbsymbols.dart';
+import 'package:shorebird_cli/src/symbols/symbol_extractor.dart';
 import 'package:shorebird_code_push_client/shorebird_code_push_client.dart';
 import 'package:shorebird_code_push_protocol/selection_v3.dart';
 import 'package:shorebird_code_push_protocol/shorebird_code_push_protocol.dart';
+
+/// The hint for a [releaseType] release artifact downloaded from Shorebird
+/// that can't be read: download it again, and if that keeps failing, replace
+/// the release.
+String damagedReleaseArtifactHint(ReleaseType releaseType) =>
+    'Re-run to download it again. If this persists, the release artifact '
+    'is damaged: create a new release and patch that one. '
+    'Run: ${releaseType.releaseCommand(releaseVersion: '<new version>')}';
+
+/// Extracts [zipFile], a [releaseType] release artifact downloaded from
+/// Shorebird, to [outputDirectory].
+///
+/// If [zipFile] is not a readable zip (cut short, or damaged in storage),
+/// fails [progress] and throws a [CommandError] with
+/// [damagedReleaseArtifactHint], exiting with [ExitCode.software].
+Future<void> extractReleaseArtifact({
+  required File zipFile,
+  required Directory outputDirectory,
+  required ReleaseType releaseType,
+  Progress? progress,
+}) async {
+  try {
+    await artifactManager.extractZip(
+      zipFile: zipFile,
+      outputDirectory: outputDirectory,
+    );
+  } on ArchiveException catch (error) {
+    progress?.fail();
+    throw CommandError(
+      message:
+          'The release artifact downloaded from Shorebird is damaged: '
+          '${error.message}',
+      hint: damagedReleaseArtifactHint(releaseType),
+      exitCode: ExitCode.software,
+    );
+  }
+}
 
 /// {@template patcher}
 /// Platform-specific functionality to create a patch.
@@ -40,13 +85,20 @@ abstract class Patcher {
   /// Link percentage below which a warning is issued.
   static const double linkPercentageWarningThreshold = 90;
 
+  /// Formats [linkPercentage] to one decimal place for display.
+  ///
+  /// Truncates rather than rounds, so a value just under an integer threshold
+  /// (19.97) never reads as the threshold itself (20.0).
+  static String formatLinkPercentage(double linkPercentage) =>
+      ((linkPercentage * 10).floorToDouble() / 10).toStringAsFixed(1);
+
   /// The standard link percentage warning.
   static String lowLinkPercentageWarning(double linkPercentage) {
     return '''
-${lightCyan.wrap('shorebird patch')} was only able to share ${linkPercentage.toStringAsFixed(1)}% of Dart code with the released app.
+${lightCyan.wrap('shorebird patch')} was only able to share ${formatLinkPercentage(linkPercentage)}% of Dart code with the released app.
 This is unexpected, and means the application may execute slower than expected after patching.
 Please reach out to us over Discord or Email for help.
-More info: ${troubleshootingUrl.toLink()}.
+More info: ${linkPercentageUrl.toLink()}.
 ''';
   }
 
@@ -58,6 +110,15 @@ More info: ${troubleshootingUrl.toLink()}.
 
   /// The flavor of the release, if any.
   final String? flavor;
+
+  /// The app ID an add-to-app module (aar, ios-framework) patched with
+  /// `--flavor` is built with, as its release was (see
+  /// `Releaser.moduleAppId`). Null without `--flavor`.
+  String? get moduleAppId => flavor == null
+      ? null
+      : shorebirdEnv.getShorebirdYaml()!.getAppId(
+          flavor: flavor,
+        );
 
   /// The target script to run, if any.
   final String? target;
@@ -89,10 +150,30 @@ More info: ${troubleshootingUrl.toLink()}.
   /// [obfuscate] is true and the release's Flutter supports loading the map.
   String? obfuscationMapPath;
 
+  List<String> _extraBuildArgs = const [];
+
   /// Extra build arguments injected by the patch command. These are included
   /// in the Flutter build command args by patchers. Currently used to inject
-  /// obfuscation flags when the release was built with obfuscation.
-  List<String> extraBuildArgs = const [];
+  /// obfuscation flags when the release was built with obfuscation, and a
+  /// temporary `--split-debug-info` directory when [crashReportingEnabled] is
+  /// true on a build that did not pass one.
+  List<String> get extraBuildArgs {
+    final tempDir = _ensureTempSplitDebugInfoDirectory();
+    if (tempDir == null) return _extraBuildArgs;
+    return [..._extraBuildArgs, '--split-debug-info=${tempDir.path}'];
+  }
+
+  set extraBuildArgs(List<String> value) {
+    _extraBuildArgs = value;
+    if (splitDebugInfoDirectory(value) != null) {
+      deleteTemporaryDebugInfo();
+    }
+  }
+
+  /// The release's extracted supplement, if it has one. Set by the patch
+  /// command before building; Android patch builds read the release's object
+  /// order (`<abi>/App.ref.link`) from it.
+  Directory? releaseSupplementDirectory;
 
   /// Additional gen_snapshot arguments needed to match the release's
   /// obfuscation flags. Used by Apple patchers for
@@ -108,9 +189,6 @@ More info: ${troubleshootingUrl.toLink()}.
       // --split-debug-info already implies --dwarf-stack-traces, so we only
       // need to pass it as a standalone flag when split debug info isn't used.
       if (splitDebugInfoPath == null) '--dwarf-stack-traces',
-      // Strip DWARF debug info so obfuscated snapshots don't leak the
-      // identifiers that obfuscation was meant to hide.
-      '--strip',
     ],
   ];
 
@@ -125,11 +203,13 @@ More info: ${troubleshootingUrl.toLink()}.
   /// For example, 'aab' for Android, 'xcarchive' for iOS.
   String get primaryReleaseArtifactArch;
 
+  /// The architecture of the patch this machine builds, for a platform that
+  /// builds one architecture per machine (desktop); null where one build
+  /// covers every architecture the release has.
+  Arch? get patchArch => null;
+
   /// The identifier used for any supplementary release artifacts.
   String? get supplementaryReleaseArtifactArch => null;
-
-  /// Extracted baseline supplement selected for this exact release.
-  Directory? releaseSupplementDirectory;
 
   /// Validates downloaded release policy before building its patch.
   void preflightReleaseArtifact(File releaseArchive) {}
@@ -200,13 +280,25 @@ More info: ${troubleshootingUrl.toLink()}.
     return metadata;
   }
 
-  /// Uploads the patch artifacts to the CodePush server.
+  /// Uploads the patch artifacts to the CodePush server and publishes the
+  /// patch to [track], at [rolloutPercentage] of its devices or on the timed
+  /// schedule [rolloutSchedule] when given.
+  ///
+  /// [linkKey] links the patch to patches for other platforms created with
+  /// the same key; [gitSha] and [gitDirty] record the commit it was built
+  /// from.
   Future<CreatePatchResponse> uploadPatchArtifacts({
     required String appId,
     required int releaseId,
     required Map<String, dynamic> metadata,
     required Map<Arch, PatchArtifactBundle> artifacts,
     required DeploymentTrack track,
+    AssetPatchPlan? assetPlan,
+    double? rolloutPercentage,
+    RolloutSchedule? rolloutSchedule,
+    String? linkKey,
+    String? gitSha,
+    bool? gitDirty,
   }) {
     return codePushClientWrapper.publishPatch(
       appId: appId,
@@ -215,10 +307,27 @@ More info: ${troubleshootingUrl.toLink()}.
       platform: releaseType.releasePlatform,
       track: track,
       patchArtifactBundles: artifacts,
+      assetPlan: assetPlan,
+      signAssetManifestHash: assetPlan == null ? null : signHash,
+      rolloutPercentage: rolloutPercentage,
+      rolloutSchedule: rolloutSchedule,
+      linkKey: linkKey,
+      gitSha: gitSha,
+      gitDirty: gitDirty,
     );
   }
 
-  /// Whether to allow changes in assets (--allow-asset-diffs).
+  /// Whether changed `flutter_assets` are bundled into this patch. Set by
+  /// `shorebird patch` once the release's capabilities are known.
+  bool bundleAssets = false;
+
+  /// Whether [assertUnpatchableDiffs] should warn, prompt, or block on
+  /// unpatchable asset changes. Set to false by `shorebird patch` when
+  /// `--add-to-patch` targets an asset-capable release so it can fail
+  /// immediately with its own error without prompting first.
+  bool confirmAssetChanges = true;
+
+  /// Whether to allow changes in unpatchable assets (--allow-asset-diffs).
   bool get allowAssetDiffs => argResults['allow-asset-diffs'] == true;
 
   /// Whether to allow changes in native code (--allow-native-diffs).
@@ -241,16 +350,22 @@ More info: ${troubleshootingUrl.toLink()}.
         try {
           return await codeSigner.signWithCmd(data: hash, command: signCmd);
         } on ProcessException catch (e) {
-          logger.err(
-            'Failed to run --${CommonArguments.signCmd.name}: ${e.message}',
+          throw CommandError(
+            message:
+                'Failed to run --${CommonArguments.signCmd.name}: '
+                '${e.message}',
+            exitCode: ExitCode.software,
           );
-          throw ProcessExit(ExitCode.software.code);
         } on FormatException catch (e) {
-          logger.err(
-            '--${CommonArguments.signCmd.name} produced invalid output: '
-            '${e.message}',
+          throw CommandError(
+            message:
+                '--${CommonArguments.signCmd.name} produced invalid output: '
+                '${e.message}',
+            hint:
+                '--${CommonArguments.signCmd.name} must print a base64 '
+                'signature to stdout.',
+            exitCode: ExitCode.software,
           );
-          throw ProcessExit(ExitCode.software.code);
         }
       };
     }
@@ -282,17 +397,20 @@ More info: ${troubleshootingUrl.toLink()}.
     try {
       return await argResults.resolvePublicKeyPem();
     } on ProcessException catch (e) {
-      logger.err(
-        'Failed to run '
-        '--${CommonArguments.publicKeyCmd.name}: ${e.message}',
+      throw CommandError(
+        message:
+            'Failed to run '
+            '--${CommonArguments.publicKeyCmd.name}: ${e.message}',
+        exitCode: ExitCode.software,
       );
-      throw ProcessExit(ExitCode.software.code);
     } on FormatException catch (e) {
       final source = argResults.wasParsed(CommonArguments.publicKeyArg.name)
           ? '--${CommonArguments.publicKeyArg.name} file'
           : '--${CommonArguments.publicKeyCmd.name} output';
-      logger.err('The $source ${e.message}');
-      throw ProcessExit(ExitCode.software.code);
+      throw CommandError(
+        message: 'The $source ${e.message}',
+        exitCode: ExitCode.software,
+      );
     }
   }
 
@@ -308,12 +426,12 @@ More info: ${troubleshootingUrl.toLink()}.
     final publicKeyPem = await _resolvePublicKeyPem();
 
     if (publicKeyPem == null) {
-      logger.err(
-        'A public key is required for code signing. '
-        'Provide --${CommonArguments.publicKeyArg.name} or '
-        '--${CommonArguments.publicKeyCmd.name}.',
+      throw CommandError(
+        message: 'A public key is required for code signing.',
+        hint:
+            'Pass --${CommonArguments.publicKeyArg.name} or '
+            '--${CommonArguments.publicKeyCmd.name}.',
       );
-      throw ProcessExit(ExitCode.usage.code);
     }
 
     if (!codeSigner.verify(
@@ -321,11 +439,13 @@ More info: ${troubleshootingUrl.toLink()}.
       signature: signature,
       publicKeyPem: publicKeyPem,
     )) {
-      logger.err(
-        'Signature verification failed. The signature does not match '
-        'the provided public key.',
+      throw CommandError(
+        message:
+            'Signature verification failed: the signature does not match '
+            'the provided public key.',
+        hint: 'Pass the public key of the key pair that signs the patch.',
+        exitCode: ExitCode.software,
       );
-      throw ProcessExit(ExitCode.software.code);
     }
 
     return signature;
@@ -337,8 +457,8 @@ More info: ${troubleshootingUrl.toLink()}.
   /// The hash (and its signature) is of the full patch artifact, not of the
   /// diff, since that is what the device has after applying the patch.
   ///
-  /// If creating the diff fails, [progress] is failed with the error and the
-  /// command exits with [ExitCode.software].
+  /// If creating the diff fails, [progress] is failed and a [CommandError]
+  /// saying why is thrown, exiting with [ExitCode.software].
   Future<PatchArtifactBundle> createDiffBundle({
     required Arch arch,
     required String releaseArtifactPath,
@@ -382,8 +502,11 @@ More info: ${troubleshootingUrl.toLink()}.
         patchArtifactPath: installed.path,
       );
     } on Exception catch (error) {
-      progress.fail('$error');
-      throw ProcessExit(ExitCode.software.code);
+      progress.fail();
+      throw CommandError(
+        message: 'Failed to create the patch diff: $error',
+        exitCode: ExitCode.software,
+      );
     } finally {
       snapshot?.deleteSync(recursive: true);
     }
@@ -431,12 +554,129 @@ More info: ${troubleshootingUrl.toLink()}.
     return value == null ? null : int.tryParse(value);
   }
 
-  /// The value of `--split-debug-info-path` if specified.
-  String? get splitDebugInfoPath {
-    return argResults.findOption(
-      CommonArguments.splitDebugInfoArg.name,
-      argParser: argParser,
+  /// Whether the app has opted in to Crash Reporting, set by `shorebird patch`
+  /// from `getApp` before building. Symbol index extraction and upload both
+  /// sit behind this gate.
+  bool crashReportingEnabled = false;
+
+  /// Temporary `--split-debug-info` directory created when
+  /// [crashReportingEnabled] is true on a build that did not pass one.
+  /// Deleted when the patch finishes, even if nothing was uploaded.
+  Directory? _tempSplitDebugInfoDirectory;
+
+  String? get _configuredSplitDebugInfoPath =>
+      argResults.findOption(
+        CommonArguments.splitDebugInfoArg.name,
+        argParser: argParser,
+      ) ??
+      splitDebugInfoDirectory(_extraBuildArgs);
+
+  // Protocol 3 Apple builds execute patched bytecode. Their host's VM
+  // symbols do not describe the patch.
+  bool get _collectSymbols =>
+      crashReportingEnabled &&
+      (selectionProtocol != 3 ||
+          releaseType.releasePlatform == ReleasePlatform.android);
+
+  Directory? _ensureTempSplitDebugInfoDirectory() {
+    if (!_collectSymbols || debugInfoFileNames.isEmpty) return null;
+    if (_configuredSplitDebugInfoPath != null) return null;
+    return _tempSplitDebugInfoDirectory ??= Directory.systemTemp.createTempSync(
+      'shorebird_symbols_',
     );
+  }
+
+  /// Removes only the directory allocated by this patcher, including when
+  /// the build stops before symbol upload.
+  void deleteTemporaryDebugInfo() {
+    final directory = _tempSplitDebugInfoDirectory;
+    if (directory == null) return;
+    _tempSplitDebugInfoDirectory = null;
+    directory.deleteTemporarySync();
+  }
+
+  /// Where the patch's Dart symbols go: the `--split-debug-info` directory the
+  /// user passed, the default added to [extraBuildArgs] for an obfuscated
+  /// patch, or the temporary directory created for crash reporting symbol
+  /// extraction.
+  String? get splitDebugInfoPath =>
+      _configuredSplitDebugInfoPath ??
+      _ensureTempSplitDebugInfoDirectory()?.path;
+
+  /// The name gen_snapshot or Flutter gives each architecture's debug info in
+  /// [splitDebugInfoPath]. Empty for a patcher that does not upload symbol
+  /// indexes.
+  Map<Arch, String> get debugInfoFileNames => const {};
+
+  /// The debug info this patch's build left behind for [architectures].
+  ///
+  /// Only the files in [architectures] that exist: an architecture the build
+  /// skipped, and a build that was given no `--split-debug-info`, leave
+  /// nothing here even when an earlier build wrote to the shared directory.
+  Map<Arch, File> debugInfoFiles({required Iterable<Arch> architectures}) {
+    final directory =
+        _configuredSplitDebugInfoPath ?? _tempSplitDebugInfoDirectory?.path;
+    if (directory == null) return const {};
+    final files = <Arch, File>{};
+    for (final arch in architectures) {
+      final name = debugInfoFileNames[arch];
+      if (name == null) continue;
+      final file = File(p.join(projectRoot.path, directory, name));
+      if (file.existsSync()) files[arch] = file;
+    }
+    return files;
+  }
+
+  /// Extracts each built architecture's SBSY v1 index and uploads it for
+  /// [patchId] when [crashReportingEnabled] is true.
+  ///
+  /// `shorebird patch` calls this once the patch is published, passing the
+  /// [architectures] whose patch bundles this build produced. When
+  /// [debugInfoFiles] is provided (for example, staged copies from a
+  /// multi-release patch group build), those files are used instead of reading
+  /// from the shared `--split-debug-info` directory. A patch runs code the
+  /// release's own index does not cover, so a crash in it is named from the
+  /// index built here. The linker's own output rides along in the patch
+  /// metadata rather than here.
+  Future<void> uploadSymbolArtifacts({
+    required String appId,
+    required int patchId,
+    required Iterable<Arch> architectures,
+    Map<Arch, File>? debugInfoFiles,
+  }) async {
+    try {
+      if (!_collectSymbols) return;
+      final files =
+          debugInfoFiles ?? this.debugInfoFiles(architectures: architectures);
+      for (final MapEntry(key: arch, value: debugInfo) in files.entries) {
+        final index = symbolExtractor.writeIndex(
+          debugInfo: debugInfo,
+          output: File(p.setExtension(debugInfo.path, '.sbsymbols')),
+          image: SymbolImage.vmcode,
+        );
+        if (index != null) {
+          await codePushClientWrapper.createPatchSymbols(
+            appId: appId,
+            patchId: patchId,
+            platform: releaseType.releasePlatform,
+            arch: arch.arch,
+            format: SymbolsFormat.sbsymbols,
+            symbols: index,
+          );
+        } else {
+          logger.detail('No symbol index extracted from ${debugInfo.path}');
+        }
+      }
+    } on Exception {
+      if (selectionProtocol != 3) rethrow;
+      // The authenticated mapping is already live. A local symbol failure
+      // must not prompt the caller to publish a second patch.
+      logger.warn(
+        'Patch $patchId was published, but its crash symbols are incomplete.',
+      );
+    } finally {
+      deleteTemporaryDebugInfo();
+    }
   }
 
   /// The path to the output file for the debug info.

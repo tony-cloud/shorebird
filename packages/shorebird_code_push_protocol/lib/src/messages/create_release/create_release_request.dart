@@ -13,6 +13,7 @@ class CreateReleaseRequest {
     this.flutterVersion,
     this.displayName,
     this.selectionProtocol = 1,
+    this.patchGroups,
   });
 
   /// Converts a `Map<String, dynamic>` to a [CreateReleaseRequest].
@@ -26,6 +27,7 @@ class CreateReleaseRequest {
         flutterVersion: json['flutter_version'] as String?,
         displayName: json['display_name'] as String?,
         selectionProtocol: json['selection_protocol'] as int? ?? 1,
+        patchGroups: (json['patch_groups'] as List?)?.cast<String>(),
       ),
     );
   }
@@ -56,6 +58,9 @@ class CreateReleaseRequest {
   /// Immutable installed release protocol, defaulting to legacy v1.
   final int selectionProtocol;
 
+  /// Optional patch group names to attach to the release on creation.
+  final List<String>? patchGroups;
+
   /// Converts a [CreateReleaseRequest] to a `Map<String, dynamic>`.
   Map<String, dynamic> toJson() {
     return {
@@ -64,6 +69,7 @@ class CreateReleaseRequest {
       'flutter_version': ?flutterVersion,
       'display_name': ?displayName,
       'selection_protocol': selectionProtocol,
+      'patch_groups': ?patchGroups,
     };
   }
 
@@ -74,6 +80,7 @@ class CreateReleaseRequest {
     flutterVersion,
     displayName,
     selectionProtocol,
+    listHash(patchGroups),
   ]);
 
   @override
@@ -84,6 +91,7 @@ class CreateReleaseRequest {
         flutterRevision == other.flutterRevision &&
         flutterVersion == other.flutterVersion &&
         selectionProtocol == other.selectionProtocol &&
-        displayName == other.displayName;
+        displayName == other.displayName &&
+        listsEqual(patchGroups, other.patchGroups);
   }
 }

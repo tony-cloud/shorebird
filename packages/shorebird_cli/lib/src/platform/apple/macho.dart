@@ -1,22 +1,71 @@
 import 'dart:io';
 import 'dart:typed_data';
 
-/// Bounds-checked utilities for thin and universal Mach-O images.
-/// Layouts follow the Xcode SDK's mach-o/loader.h and mach-o/fat.h.
+import 'package:shorebird_cli/src/platform/platform.dart';
+
+const _machOHeaderSize = 32;
+const _machO64Magic = 0xfeedfacf;
+const _fatMagic = 0xcafebabe;
+const _fatMagic64 = 0xcafebabf;
+const _cpuTypeX86_64 = 0x01000007;
+const _cpuTypeArm64 = 0x0100000c;
+const _segment64LoadCommandType = 0x19;
+const _segment64CommandSize = 72;
+const _section64Size = 80;
+
+/// Utilities for interacting with Mach-O files.
+/// See https://en.wikipedia.org/wiki/Mach-O.
 class MachO {
   static const _thinMagic = {0xfeedface, 0xfeedfacf, 0xcefaedfe, 0xcffaedfe};
-  static const _fatMagic = {0xcafebabe, 0xcafebabf, 0xbebafeca, 0xbfbafeca};
+  static const _fatMagics = {0xcafebabe, 0xcafebabf, 0xbebafeca, 0xbfbafeca};
 
   /// Whether [bytes] starts with a recognized thin or universal magic.
   static bool isMachOBytes(List<int> bytes) {
     if (bytes.length < 4) return false;
     final magic =
         (bytes[0] << 24) | (bytes[1] << 16) | (bytes[2] << 8) | bytes[3];
-    return _thinMagic.contains(magic) || _fatMagic.contains(magic);
+    return _thinMagic.contains(magic) || _fatMagics.contains(magic);
   }
 
   /// Whether [file] starts with a recognized Mach-O magic.
   static bool isMachOFile(File file) => isMachOBytes(file.readAsBytesSync());
+
+  /// The architectures [file] carries slices for, or null when [file] does
+  /// not exist or is not a thin 64-bit or universal Mach-O.
+  static Set<Arch>? architectures(File file) {
+    if (!file.existsSync()) return null;
+    final raf = file.openSync();
+    final Uint8List header;
+    try {
+      header = raf.readSync(2056);
+    } finally {
+      raf.closeSync();
+    }
+    if (header.length < 8) return null;
+    final data = ByteData.sublistView(header);
+    if (data.getUint32(0, Endian.little) == _machO64Magic) {
+      final arch = _archForCpuType(data.getUint32(4, Endian.little));
+      return arch == null ? null : {arch};
+    }
+    final beMagic = data.getUint32(0);
+    if (beMagic != _fatMagic && beMagic != _fatMagic64) return null;
+    final sliceCount = data.getUint32(4);
+    if (sliceCount == 0 || sliceCount > 64) return null;
+    final entrySize = beMagic == _fatMagic64 ? 32 : 20;
+    if (8 + sliceCount * entrySize > header.length) return null;
+    final archs = <Arch>{};
+    for (var i = 0; i < sliceCount; i++) {
+      final arch = _archForCpuType(data.getUint32(8 + i * entrySize));
+      if (arch != null) archs.add(arch);
+    }
+    return archs.isEmpty ? null : archs;
+  }
+
+  static Arch? _archForCpuType(int cpuType) => switch (cpuType) {
+    _cpuTypeArm64 => Arch.arm64,
+    _cpuTypeX86_64 => Arch.x86_64,
+    _ => null,
+  };
 
   /// Validates every image and reports whether any slice has a signature.
   static bool hasCodeSignature(List<int> bytes) {
@@ -268,4 +317,43 @@ class MachO {
       }
     }
   }
+
+  /// The total size in bytes of the `__debug_info` sections in [file], or
+  /// null if [file] isn't a thin 64-bit Mach-O (an ELF, a universal binary).
+  ///
+  /// A dSYM whose `__debug_info` is 0 has no DWARF, so it names no functions.
+  static int? debugInfoSize(File file) {
+    final bytes = file.readAsBytesSync();
+    if (bytes.length < _machOHeaderSize) return null;
+    final data = ByteData.sublistView(bytes);
+    if (data.getUint32(0, Endian.little) != _machO64Magic) return null;
+
+    final numberOfLoadCommands = data.getUint32(16, Endian.little);
+    var size = 0;
+    var offset = _machOHeaderSize;
+    for (var i = 0; i < numberOfLoadCommands; i++) {
+      if (offset + 8 > bytes.length) return null;
+      final commandType = data.getUint32(offset, Endian.little);
+      final commandLength = data.getUint32(offset + 4, Endian.little);
+      if (commandLength < 8) return null;
+      if (commandType == _segment64LoadCommandType) {
+        if (offset + _segment64CommandSize > bytes.length) return null;
+        final sectionCount = data.getUint32(offset + 64, Endian.little);
+        for (var j = 0; j < sectionCount; j++) {
+          final section = offset + _segment64CommandSize + j * _section64Size;
+          if (section + _section64Size > bytes.length) return null;
+          if (_name(bytes, section) == '__debug_info') {
+            size += data.getUint64(section + 40, Endian.little);
+          }
+        }
+      }
+      offset += commandLength;
+    }
+    return size;
+  }
+
+  /// The NUL-padded 16-byte name at [offset].
+  static String _name(Uint8List bytes, int offset) => String.fromCharCodes(
+    bytes.sublist(offset, offset + 16).takeWhile((b) => b != 0),
+  );
 }

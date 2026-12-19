@@ -1,6 +1,7 @@
 import 'dart:convert';
 import 'dart:io';
 
+import 'package:clock/clock.dart';
 import 'package:collection/collection.dart';
 import 'package:http/http.dart' as http;
 import 'package:http_parser/http_parser.dart';
@@ -17,6 +18,7 @@ import 'package:shorebird_cli/src/http_client/publication_http_client.dart';
 import 'package:shorebird_cli/src/logging/logging.dart';
 import 'package:shorebird_cli/src/platform.dart';
 import 'package:shorebird_cli/src/shorebird_command.dart';
+import 'package:shorebird_cli/src/shorebird_documentation.dart';
 import 'package:shorebird_cli/src/shorebird_env.dart';
 import 'package:shorebird_cli/src/shorebird_web_console.dart';
 import 'package:shorebird_cli/src/third_party/flutter_tools/lib/flutter_tools.dart';
@@ -91,11 +93,12 @@ typedef RunProcessSync =
 
 /// The login `shorebird login` stored, sent as its access token.
 ///
-/// Refreshes the access token first when it has expired (see
-/// `Auth._currentClient`). A refresh the auth service answers with an OAuth
-/// error fails with instructions to log in again; any other failure to
-/// refresh fails as a temporary failure ([ExitCode.tempFail]), leaving the
-/// stored credentials in place.
+/// Refreshes the access token first when it expires within
+/// [accessTokenRefreshMargin] (see `Auth._currentClient`). A refresh the auth
+/// service answers with an OAuth error fails with instructions to log in
+/// again. Any other failure to refresh keeps sending the current access token
+/// while it has not expired, and once it has, fails as a temporary failure
+/// ([ExitCode.tempFail]), leaving the stored credentials in place.
 class StoredLoginSource extends CredentialSource {
   /// Creates a [StoredLoginSource] for the login [currentClient] returns,
   /// refreshed if it needs to be, available while [isLoggedIn].
@@ -245,7 +248,7 @@ class ApiKeySource extends CredentialSource {
           '(API keys start with $apiKeyPrefix).',
         )
         ..info(
-          '''CI tokens from `shorebird login:ci` are no longer supported. Create an API key at ${link(uri: ShorebirdWebConsole.baseUri)} and set it as your ${lightCyan.wrap(shorebirdTokenEnvVar)} environment variable.''',
+          '''CI tokens from `shorebird login:ci` are no longer supported. Create a service account key (${serviceAccountsUrl.toLink()}) and set it as your ${lightCyan.wrap(shorebirdTokenEnvVar)} environment variable.''',
         );
       throw ProcessExit(ExitCode.config.code);
     }
@@ -319,9 +322,11 @@ class Auth {
     Uri? authServiceUri,
     ObtainCredentialsViaLoopbackLogin? obtainCredentialsViaLoopbackLogin,
     ObtainCredentialsViaDeviceLogin? obtainCredentialsViaDeviceLogin,
+    http.Client? attemptHttpClient,
     CodePushClientBuilder? buildCodePushClient,
     RunProcessSync? runProcessSync,
   }) : _httpClient = httpClient ?? _defaultHttpClient,
+       _attemptHttpClient = attemptHttpClient ?? nonRetryingHttpClient,
        _apiKeySource = ApiKeySource.fromEnvironment(platform.environment),
        _runProcessSync = runProcessSync ?? Process.runSync,
        _credentialsDir = credentialsDir ?? shorebirdEnv.configDirectory.path,
@@ -342,6 +347,12 @@ class Auth {
 
   final http.Client _httpClient;
   late final _credentialHttpClient = _CredentialHttpClient(_httpClient);
+
+  /// Sends each attempt of an authenticated request, and the OIDC exchange,
+  /// without retrying: [AuthenticatedClient] retries itself, resolving the
+  /// `Authorization` header again for each attempt. [_httpClient] sends
+  /// everything else: unauthenticated requests and the OAuth flows.
+  final http.Client _attemptHttpClient;
   final String _credentialsDir;
   final Uri _authServiceUri;
   final ObtainCredentialsViaLoopbackLogin _obtainCredentialsViaLoopbackLogin;
@@ -433,12 +444,17 @@ class Auth {
 
   /// The HTTP client for requests to the Shorebird API: an
   /// [AuthenticatedClient] when there are credentials to send, and the plain
-  /// HTTP client otherwise.
+  /// HTTP client otherwise. It sends credentials only to the origins of the
+  /// Shorebird API and the auth service (which `shorebird account` reads).
   http.Client get client {
     if (!_credentials.isAvailable) return _httpClient;
     return AuthenticatedClient(
       credentials: _credentials,
-      httpClient: _httpClient,
+      httpClient: _attemptHttpClient,
+      trustedUris: [
+        shorebirdEnv.hostedUri ?? Uri.parse(productionEnvironment.hostedUrl),
+        _authServiceUri,
+      ],
     );
   }
 
@@ -490,7 +506,8 @@ class Auth {
   }
 
   /// The [oauth2.Client] for the stored credentials, refreshed first if its
-  /// access token has expired (or, with [force], regardless).
+  /// access token expires within [accessTokenRefreshMargin] (or, with
+  /// [force], regardless).
   ///
   /// Never presents a refresh token another shorebird process has already
   /// rotated. The auth service rotates the refresh token on every refresh and
@@ -499,10 +516,10 @@ class Auth {
   /// started from one login share that refresh token through the credentials
   /// file, and a long-running command may refresh long after another has
   /// rotated it. So before refreshing, adopt whatever the file holds now: an
-  /// access token another process stored that has not expired is used as is
-  /// (unless [force]); otherwise the refresh uses the refresh token on disk,
-  /// which is the newest one. The client's `onCredentialsRefreshed` writes
-  /// the rotated tokens back.
+  /// access token another process stored that is not about to expire is used
+  /// as is (unless [force]); otherwise the refresh uses the refresh token on
+  /// disk, which is the newest one. The client's `onCredentialsRefreshed`
+  /// writes the rotated tokens back.
   ///
   /// Two processes that refresh at the same moment both present the same
   /// token, which the grace window allows.
@@ -512,28 +529,66 @@ class Auth {
   /// credentials have expired and hold no refresh token.
   Future<oauth2.Client> _currentClient({bool force = false}) async {
     var client = _oauthClient!;
-    if (!force && !client.credentials.isExpired) return client;
+    if (!force && !_needsRefresh(client.credentials)) return client;
 
     final stored = _readCredentialsFile();
     if (stored != null &&
         stored.credentials.accessToken != client.credentials.accessToken) {
       client = _useLogin(stored);
     }
-    if (!force && !client.credentials.isExpired) return client;
+    if (!force && !_needsRefresh(client.credentials)) return client;
+    final stillValid = !force && !_hasExpired(client.credentials);
+    if (stillValid &&
+        client.credentials.accessToken == _earlyRefreshFailedFor) {
+      return client;
+    }
     if (!client.credentials.canRefresh) {
+      // Without a refresh token, send the access token until it expires.
+      if (stillValid) return client;
       throw oauth2.ExpirationException(client.credentials);
     }
     try {
       await client.refreshCredentials();
     } on _CredentialTransportException {
       rethrow;
-    } on FormatException {
-      // The OAuth parser can embed the entire response, including tokens.
-      throw const FormatException(
-        'The Shorebird auth service sent an unexpected answer.',
+    } on oauth2.AuthorizationException {
+      rethrow;
+    } on Exception catch (error) {
+      // An early refresh that could not reach the auth service leaves the
+      // current token in use until it expires, without trying again for it:
+      // an unreachable auth service could hold up every request.
+      if (!stillValid) {
+        if (error is FormatException) {
+          // The parser may include the entire response, including tokens.
+          throw const FormatException(
+            'The Shorebird auth service sent an unexpected answer.',
+          );
+        }
+        rethrow;
+      }
+      _earlyRefreshFailedFor = client.credentials.accessToken;
+      logger.detail(
+        'Could not refresh the access token early. '
+        '${_describeTransientFailure(error)} Using it until it expires.',
       );
     }
     return client;
+  }
+
+  /// Whether [credentials]' access token expires within
+  /// [accessTokenRefreshMargin], so should be refreshed before it is sent.
+  /// Credentials with no expiration never need it.
+  static bool _needsRefresh(oauth2.Credentials credentials) {
+    final expiration = credentials.expiration;
+    if (expiration == null) return false;
+    return !clock.now().isBefore(expiration.subtract(accessTokenRefreshMargin));
+  }
+
+  /// Whether [credentials]' access token has expired, as
+  /// [oauth2.Credentials.isExpired] says but by [clock].
+  static bool _hasExpired(oauth2.Credentials credentials) {
+    final expiration = credentials.expiration;
+    return expiration != null && !clock.now().isBefore(expiration);
   }
 
   /// Makes [login]'s credentials the ones this process sends.
@@ -684,6 +739,10 @@ class Auth {
 
   oauth2.Client? _oauthClient;
 
+  /// The access token an early refresh failed to replace, which is sent
+  /// until it expires without refreshing again.
+  String? _earlyRefreshFailedFor;
+
   String? _email;
 
   /// The current user's email, when it is known without asking the API:
@@ -823,7 +882,7 @@ class Auth {
             authBaseUrl: _authServiceUri,
             // The source retries with a new ID token itself; a retrying
             // client would send a used one again.
-            exchangeClient: _CredentialHttpClient(nonRetryingHttpClient),
+            exchangeClient: _CredentialHttpClient(_attemptHttpClient),
           );
     _oidcSource = oidcSource;
     if (oidcSource != null) {

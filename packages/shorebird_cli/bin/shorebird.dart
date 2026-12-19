@@ -9,13 +9,17 @@ import 'package:shorebird_cli/src/artifact_builder/build_trace_session.dart';
 import 'package:shorebird_cli/src/artifact_builder/ios_replacement_host.dart';
 import 'package:shorebird_cli/src/artifact_builder/shorebird_tracer.dart';
 import 'package:shorebird_cli/src/artifact_manager.dart';
+import 'package:shorebird_cli/src/asset_patching/asset_extractor.dart';
+import 'package:shorebird_cli/src/asset_patching/asset_patch_planner.dart';
 import 'package:shorebird_cli/src/auth/auth.dart';
 import 'package:shorebird_cli/src/broken_pipe.dart';
 import 'package:shorebird_cli/src/browser.dart';
+import 'package:shorebird_cli/src/build_history.dart';
 import 'package:shorebird_cli/src/cache.dart';
 import 'package:shorebird_cli/src/checksum_checker.dart';
 import 'package:shorebird_cli/src/code_push_client_wrapper.dart';
 import 'package:shorebird_cli/src/code_signer.dart';
+import 'package:shorebird_cli/src/commands/crashes/crashes.dart';
 import 'package:shorebird_cli/src/doctor.dart';
 import 'package:shorebird_cli/src/engine_config.dart';
 import 'package:shorebird_cli/src/executables/executables.dart';
@@ -27,6 +31,7 @@ import 'package:shorebird_cli/src/patch_diff_checker.dart';
 import 'package:shorebird_cli/src/platform.dart';
 import 'package:shorebird_cli/src/platform/platform.dart';
 import 'package:shorebird_cli/src/pubspec_editor.dart';
+import 'package:shorebird_cli/src/release_build_check.dart';
 import 'package:shorebird_cli/src/security_profile.dart';
 import 'package:shorebird_cli/src/shorebird_android_artifacts.dart';
 import 'package:shorebird_cli/src/shorebird_artifacts.dart';
@@ -36,6 +41,7 @@ import 'package:shorebird_cli/src/shorebird_flutter.dart';
 import 'package:shorebird_cli/src/shorebird_process.dart';
 import 'package:shorebird_cli/src/shorebird_validator.dart';
 import 'package:shorebird_cli/src/shorebird_version.dart';
+import 'package:shorebird_cli/src/symbols/symbol_extractor.dart';
 import 'package:shorebird_cli/src/user_config.dart';
 
 Future<void> main(List<String> args) async {
@@ -73,6 +79,8 @@ Command: shorebird ${args.join(' ')}
           appleRef,
           artifactBuilderRef,
           artifactManagerRef,
+          assetExtractorRef,
+          assetPatchPlannerRef,
           buildTraceSessionRef.overrideWith(
             () => BuildTraceSession(commandStartedAt: commandStartedAt),
           ),
@@ -80,9 +88,11 @@ Command: shorebird ${args.join(' ')}
           browserRef,
           bundletoolRef,
           cacheRef,
+          buildHistoryRef,
           checksumCheckerRef,
           codePushClientWrapperRef,
           codeSignerRef,
+          crashApiClientRef,
           devicectlRef,
           diffRef,
           dittoRef,
@@ -108,6 +118,7 @@ Command: shorebird ${args.join(' ')}
           powershellRef,
           processRef,
           pubspecEditorRef,
+          releaseBuildCheckRef,
           retryFailedRequestsRef,
           shorebirdAndroidArtifactsRef,
           shorebirdArtifactsRef,
@@ -116,6 +127,7 @@ Command: shorebird ${args.join(' ')}
           shorebirdTracerRef,
           shorebirdValidatorRef,
           shorebirdVersionRef,
+          symbolExtractorRef,
           toolchainSecurityRef,
           userConfigRef,
           windowsRef,

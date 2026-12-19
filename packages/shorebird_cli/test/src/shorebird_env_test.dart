@@ -118,6 +118,14 @@ void main() {
           equals(flutterRevision),
         );
       });
+
+      test('preserves flutterProjectRootOverride', () {
+        final tempDir = Directory.systemTemp.createTempSync();
+        final env = ShorebirdEnv(flutterProjectRootOverride: tempDir.path);
+        final copied = env.copyWith(flutterRevisionOverride: 'rev-2');
+        expect(copied.flutterRevision, equals('rev-2'));
+        expect(copied.getFlutterProjectRoot()?.path, equals(tempDir.path));
+      });
     });
 
     group('configDirectory', () {
@@ -281,6 +289,15 @@ void main() {
           expect(projectRoot!.path, equals(tempDir.path));
         },
       );
+    });
+
+    group('flutterPinsDirectory', () {
+      test('returns correct path', () {
+        expect(
+          runWithOverrides(() => shorebirdEnv.flutterPinsDirectory.path),
+          equals(p.join(shorebirdRoot.path, 'bin', 'cache', 'flutter_pins')),
+        );
+      });
     });
 
     group('dartBinaryFile', () {
@@ -654,6 +671,18 @@ security_development_exceptions: true
             getCurrentDirectory: () => tempDir,
           )?.appId,
           'test-app-id',
+        );
+      });
+    });
+
+    group('getPubspecLockFile', () {
+      test('returns correct file', () {
+        final tempDir = Directory.systemTemp.createTempSync();
+        expect(
+          runWithOverrides(
+            () => shorebirdEnv.getPubspecLockFile(cwd: tempDir).path,
+          ),
+          equals(p.join(tempDir.path, 'pubspec.lock')),
         );
       });
     });

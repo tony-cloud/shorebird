@@ -10,7 +10,6 @@ import 'package:path/path.dart' as p;
 import 'package:shorebird_code_push_client/shorebird_code_push_client.dart';
 import 'package:shorebird_code_push_client/src/version.dart';
 import 'package:shorebird_code_push_protocol/selection_v3.dart';
-import 'package:shorebird_code_push_protocol/shorebird_code_push_protocol.dart';
 
 part 'selection_v3_api.dart';
 
@@ -120,13 +119,24 @@ class CodePushUploadException extends CodePushException {
 /// A wrapper around [http.Client] that ensures all outbound requests
 /// are consistent.
 /// For example, all requests include the standard `x-version` header.
+///
+/// Every response from [_hostedUri] carrying a [CodePushClient.noticeHeader] is
+/// passed to [_onNotice]. Other hosts, such as signed storage URLs, are not
+/// ours to speak for.
 class _CodePushHttpClient extends http.BaseClient {
-  _CodePushHttpClient(this._client, this._hostedUri, this._headers);
+  _CodePushHttpClient(
+    this._client,
+    this._hostedUri,
+    this._headers,
+    this._onNotice,
+  );
 
   final http.Client _client;
   final Uri _hostedUri;
 
   final Map<String, String> _headers;
+
+  final void Function(String notice)? _onNotice;
 
   @override
   Future<http.StreamedResponse> send(http.BaseRequest request) async {
@@ -144,6 +154,10 @@ class _CodePushHttpClient extends http.BaseClient {
         message: 'CodePush refused a redirect (HTTP ${response.statusCode}).',
         statusCode: response.statusCode,
       );
+    }
+    final notice = response.headers[CodePushClient.noticeHeader];
+    if (notice != null && notice.isNotEmpty) {
+      parseNotices(notice).forEach((n) => _onNotice?.call(n));
     }
     return response;
   }
@@ -190,12 +204,14 @@ class CodePushClient {
     http.Client Function()? storageHttpClientFactory,
     Uri? hostedUri,
     Map<String, String>? customHeaders,
+    void Function(String notice)? onNotice,
     @visibleForTesting
     Duration uploadRetryBaseDelay = const Duration(seconds: 1),
   }) : _httpClient = _CodePushHttpClient(
          httpClient ?? http.Client(),
          hostedUri ?? defaultHostedUri,
          {...standardHeaders, ...?customHeaders},
+         onNotice,
        ),
        _uploadHttpClient = uploadHttpClient,
        _storageHttpClientFactory =
@@ -205,6 +221,17 @@ class CodePushClient {
 
   /// Default URL for the open self-hosted Shorebird server.
   static final Uri defaultHostedUri = Uri.parse('http://localhost:8080');
+
+  /// The response header carrying notices for the customer, such as a warning
+  /// that patches are near the account's install limit. Its value is an
+  /// RFC 9651 Structured Field List of Strings, one sentence per notice, to
+  /// show as is; `onNotice` receives each (see [parseNotices]).
+  ///
+  /// A header, rather than a field on each response, so any response can
+  /// carry one and clients that predate it ignore it: the way Heroku's CLI
+  /// shows `Warning-Message` and npm shows `npm-notice`. Lowercase, as
+  /// `package:http` reports header names.
+  static const noticeHeader = 'shorebird-notice';
 
   /// The standard headers applied to all requests.
   @visibleForTesting
@@ -302,11 +329,84 @@ class CodePushClient {
     final response = await _httpClient.get(Uri.parse('$_v1/plan'));
 
     if (!response.isSuccess) {
-      throw _parseErrorResponse(response.statusCode, response.body);
+      final error = _parseErrorResponse(response.statusCode, response.body);
+      // A self-hosted server can provide identity without a billing service.
+      if (response.statusCode == HttpStatus.notImplemented &&
+          error.code == 'billing_unavailable') {
+        return null;
+      }
+      throw error;
     }
 
     final json = jsonDecode(response.body) as Map<String, dynamic>;
     return json['level'] as String?;
+  }
+
+  /// The plan the currently logged-in user's own account is on, with its
+  /// overage settings.
+  Future<Plan> getPlan() async {
+    final response = await _httpClient.get(Uri.parse('$_v1/plan'));
+
+    if (!response.isSuccess) {
+      throw _parseErrorResponse(response.statusCode, response.body);
+    }
+
+    return Plan.fromJson(json.decode(response.body) as Map<String, dynamic>);
+  }
+
+  /// Changes the overage settings on the billing account the currently
+  /// logged-in user owns. A null argument leaves that setting unchanged;
+  /// [removeOverageSpendCap] removes the spending cap.
+  Future<void> updateOverageSettings({
+    bool? patchOverageEnabled,
+    bool? appOverageEnabled,
+    int? overageSpendCapCents,
+    bool removeOverageSpendCap = false,
+  }) async {
+    final response = await _httpClient.patch(
+      Uri.parse('$_v1/users/me'),
+      body: json.encode(
+        UpdateUserRequest(
+          patchOverageEnabled: patchOverageEnabled,
+          appOverageEnabled: appOverageEnabled,
+          overageSpendCapCents: overageSpendCapCents,
+          removeOverageSpendCap: removeOverageSpendCap ? true : null,
+        ).toJson(),
+      ),
+    );
+
+    if (!response.isSuccess) {
+      throw _parseErrorResponse(response.statusCode, response.body);
+    }
+  }
+
+  /// Creates a Stripe billing portal session on the currently logged-in
+  /// user's own Stripe customer and returns its URL. Stripe sends the
+  /// person to [returnUrl] when they leave. With [paymentMethodUpdate], the
+  /// portal opens straight on the payment method form.
+  Future<Uri> createBillingPortalSession({
+    required Uri returnUrl,
+    bool paymentMethodUpdate = false,
+  }) async {
+    final response = await _httpClient.post(
+      Uri.parse('$_v1/users/me/billing/portal'),
+      body: json.encode(
+        CreateBillingPortalSessionRequest(
+          returnUrl: returnUrl,
+          flow: paymentMethodUpdate
+              ? CreateBillingPortalSessionRequest.flowValue
+              : null,
+        ).toJson(),
+      ),
+    );
+
+    if (!response.isSuccess) {
+      throw _parseErrorResponse(response.statusCode, response.body);
+    }
+
+    return CreateBillingPortalSession200Response.fromJson(
+      json.decode(response.body) as Map<String, dynamic>,
+    ).url;
   }
 
   /// Sets the currently logged-in user's display name to [displayName].
@@ -439,6 +539,28 @@ class CodePushClient {
     final body = await response.stream.bytesToString();
 
     if (!response.isSuccess) {
+      // A signing mismatch must stop publication. Keep upload grants and
+      // other private registration data out of the error.
+      if (response.statusCode == HttpStatus.conflict) {
+        try {
+          final error = jsonDecode(body);
+          if (error is Map<String, dynamic> &&
+              error['code'] == conflictingSigningErrorCode) {
+            const message =
+                'The release was signed with a different key on this platform.';
+            throw const CodePushConflictException(
+              message: message,
+              statusCode: HttpStatus.conflict,
+              response: ErrorResponse(
+                code: conflictingSigningErrorCode,
+                message: message,
+              ),
+            );
+          }
+        } on FormatException {
+          // The generic error below omits the response body.
+        }
+      }
       throw _parseErrorResponse(response.statusCode, null);
     }
 
@@ -454,6 +576,10 @@ class CodePushClient {
       uploadMethod: decoded.uploadMethod,
     );
   }
+
+  /// A different release signing key is already in use for this platform.
+  static const conflictingSigningErrorCode =
+      'release_artifacts_create_conflicting_signing';
 
   static const _invalidArtifactRegistration = CodePushUploadException(
     message: 'The server returned an invalid artifact registration.',
@@ -571,10 +697,18 @@ class CodePushClient {
     var failures = 0;
     try {
       var offset = 0;
-      while (offset < total) {
-        final end = offset + chunkSize < total ? offset + chunkSize : total;
-        await raf.setPosition(offset);
-        final chunk = await raf.read(end - offset);
+      while (offset < total || total == 0) {
+        final List<int> chunk;
+        final String contentRange;
+        if (total == 0) {
+          chunk = const [];
+          contentRange = 'bytes */0';
+        } else {
+          final end = offset + chunkSize < total ? offset + chunkSize : total;
+          await raf.setPosition(offset);
+          chunk = await raf.read(end - offset);
+          contentRange = 'bytes $offset-${end - 1}/$total';
+        }
 
         final http.StreamedResponse response;
         try {
@@ -582,14 +716,16 @@ class CodePushClient {
             http.Request('PUT', sessionUri)
               ..followRedirects = false
               ..bodyBytes = chunk
-              ..headers['content-range'] = 'bytes $offset-${end - 1}/$total',
+              ..headers['content-range'] = contentRange,
           );
         } on Exception {
           // Network failure mid-chunk: back off, ask GCS how far it got, and
           // resume from there.
           if (++failures > _maxUploadFailures) rethrow;
           await _backoff(failures);
-          offset = await _queryResumeOffset(client, sessionUri, total);
+          if (total > 0) {
+            offset = await _queryResumeOffset(client, sessionUri, total);
+          }
           continue;
         }
 
@@ -619,7 +755,9 @@ class CodePushClient {
           // rather than re-sending bytes it has already persisted.
           if (++failures > _maxUploadFailures) throw _uploadFailed(response);
           await _backoff(failures);
-          offset = await _queryResumeOffset(client, sessionUri, total);
+          if (total > 0) {
+            offset = await _queryResumeOffset(client, sessionUri, total);
+          }
         } else {
           throw _uploadFailed(response);
         }
@@ -722,14 +860,26 @@ class CodePushClient {
   }
 
   /// Create a new patch for the given [releaseId].
+  ///
+  /// Patches for other platforms created on the release with the same
+  /// [linkKey] can share its number. [gitSha] and [gitDirty] record the commit
+  /// the patch was built from.
   Future<CreatePatchResponse> createPatch({
     required String appId,
     required int releaseId,
     required Json metadata,
+    ReleasePlatform? platform,
+    String? linkKey,
+    String? gitSha,
+    bool? gitDirty,
   }) async {
     final request = CreatePatchRequest(
       releaseId: releaseId,
       metadata: metadata,
+      platform: platform,
+      linkKey: linkKey,
+      gitSha: gitSha,
+      gitDirty: gitDirty,
     );
     final response = await _httpClient.post(
       Uri.parse('$_v1/apps/$appId/patches'),
@@ -744,6 +894,210 @@ class CodePushClient {
     return CreatePatchResponse.fromJson(body);
   }
 
+  /// Registers one architecture's symbol file for [releaseId] and uploads
+  /// the compressed bytes at [symbolsPath].
+  Future<void> createReleaseSymbols({
+    required String appId,
+    required int releaseId,
+    required ReleasePlatform platform,
+    required String arch,
+    required SymbolsFormat format,
+    required SymbolsCompression compression,
+    required String symbolsPath,
+  }) => _createSymbols(
+    uri: Uri.parse('$_v1/apps/$appId/releases/$releaseId/symbols'),
+    platform: platform,
+    arch: arch,
+    format: format,
+    compression: compression,
+    symbolsPath: symbolsPath,
+  );
+
+  /// Registers one architecture's symbol file for [patchId] and uploads the
+  /// compressed bytes at [symbolsPath].
+  Future<void> createPatchSymbols({
+    required String appId,
+    required int patchId,
+    required ReleasePlatform platform,
+    required String arch,
+    required SymbolsFormat format,
+    required SymbolsCompression compression,
+    required String symbolsPath,
+  }) => _createSymbols(
+    uri: Uri.parse('$_v1/apps/$appId/patches/$patchId/symbols'),
+    platform: platform,
+    arch: arch,
+    format: format,
+    compression: compression,
+    symbolsPath: symbolsPath,
+  );
+
+  /// POSTs a [CreateSymbolsRequest] to [uri] and PUTs [symbolsPath] to the
+  /// session the server opens.
+  ///
+  /// A symbol file has no artifact row, so the response carries only the
+  /// session URI: the server addresses the object by the platform, arch and
+  /// format declared here, and a second upload of the same three replaces
+  /// the first.
+  Future<void> _createSymbols({
+    required Uri uri,
+    required ReleasePlatform platform,
+    required String arch,
+    required SymbolsFormat format,
+    required SymbolsCompression compression,
+    required String symbolsPath,
+  }) async {
+    final request = CreateSymbolsRequest(
+      platform: platform,
+      arch: arch,
+      format: format,
+      compression: compression,
+      size: await File(symbolsPath).length(),
+    );
+    final response = await _httpClient.post(
+      uri,
+      body: json.encode(request.toJson()),
+    );
+
+    if (!response.isSuccess) {
+      throw _parseErrorResponse(response.statusCode, response.body);
+    }
+
+    final decoded = _decodePrivateResponse(
+      () => response.body,
+      CreateSymbolsResponse.fromJson,
+      invalidResponse: _invalidArtifactRegistration,
+    );
+
+    await _uploadArtifact(
+      url: decoded.url,
+      uploadMethod: ArtifactUploadMethod.resumable,
+      artifactPath: symbolsPath,
+    );
+  }
+
+  /// Requests resumable upload sessions for the patch asset [blobs] belonging
+  /// to [patchId].
+  Future<CreatePatchAssetUploadsResponse> createPatchAssetUploads({
+    required String appId,
+    required int patchId,
+    required List<PatchAssetBlobUploadRequest> blobs,
+  }) async {
+    final request = CreatePatchAssetUploadsRequest(blobs: blobs);
+    final response = await _httpClient.post(
+      Uri.parse('$_v1/apps/$appId/patches/$patchId/assets/uploads'),
+      body: json.encode(request.toJson()),
+    );
+
+    if (!response.isSuccess) {
+      throw _parseErrorResponse(response.statusCode, response.body);
+    }
+
+    return _decodePrivateResponse(
+      () => response.body,
+      CreatePatchAssetUploadsResponse.fromJson,
+      invalidResponse: _invalidArtifactRegistration,
+    );
+  }
+
+  /// Uploads the asset blob file at [path] to [upload], the resumable session
+  /// returned by [createPatchAssetUploads].
+  Future<void> uploadPatchAssetBlob({
+    required PatchAssetBlobUpload upload,
+    required String path,
+  }) => _uploadArtifact(
+    url: upload.url,
+    uploadMethod: ArtifactUploadMethod.resumable,
+    artifactPath: path,
+  );
+
+  /// Commits the Flutter asset manifest [assets] for [patchId].
+  ///
+  /// When the release uses customer signing, pass the base64-encoded
+  /// [hashSignature] over the canonical manifest SHA-256 hash.
+  Future<CommitPatchAssetManifestResponse> commitPatchAssets({
+    required String appId,
+    required int patchId,
+    required Map<String, PatchAssetManifestEntry> assets,
+    String? hashSignature,
+  }) async {
+    final request = CommitPatchAssetManifestRequest(
+      assets: assets,
+      hashSignature: hashSignature,
+    );
+    final response = await _httpClient.post(
+      Uri.parse('$_v1/apps/$appId/patches/$patchId/assets/commit'),
+      body: json.encode(request.toJson()),
+    );
+
+    if (!response.isSuccess) {
+      throw _parseErrorResponse(response.statusCode, response.body);
+    }
+
+    final body = json.decode(response.body) as Map<String, dynamic>;
+    return CommitPatchAssetManifestResponse.fromJson(body);
+  }
+
+  /// Records a `shorebird release` or `shorebird patch` run of the app with
+  /// the provided [appId] in its build history.
+  Future<CreateBuildRunResponse> createBuildRun({
+    required String appId,
+    required CreateBuildRunRequest request,
+  }) async {
+    final response = await _httpClient.post(
+      Uri.parse('$_v1/apps/$appId/runs'),
+      body: json.encode(request.toJson()),
+    );
+
+    if (!response.isSuccess) {
+      throw _parseErrorResponse(response.statusCode, response.body);
+    }
+
+    return _decodePrivateResponse(
+      () => response.body,
+      CreateBuildRunResponse.fromJson,
+      invalidResponse: _invalidArtifactRegistration,
+    );
+  }
+
+  /// Links the run [runId] of the app with the provided [appId], recorded
+  /// when its build ended (see [createBuildRun]), to [releaseId], the
+  /// release its build was published as.
+  ///
+  /// The run must be a `release` run that succeeded outside a dry run, and
+  /// the release must already have the run's platform, so call this once
+  /// the release is published on it. Linking the release the run already
+  /// names succeeds. The server refuses with a 409 (a [CodePushException]
+  /// carrying its code) when the run can't be linked
+  /// (`build_run_not_linkable`), already names another release
+  /// (`build_run_already_linked`), or the release lacks the run's platform
+  /// (`build_run_platform_mismatch`).
+  Future<void> updateBuildRun({
+    required String appId,
+    required int runId,
+    required int releaseId,
+  }) async {
+    final response = await _httpClient.patch(
+      Uri.parse('$_v1/apps/$appId/runs/$runId'),
+      body: json.encode(UpdateBuildRunRequest(releaseId: releaseId).toJson()),
+    );
+
+    if (!response.isSuccess) {
+      throw _parseErrorResponse(response.statusCode, response.body);
+    }
+  }
+
+  /// Uploads the file at [path] to [upload], the session the server opened
+  /// for one of a run's artifacts in [CreateBuildRunResponse.artifactUploads].
+  Future<void> uploadRunArtifact({
+    required RunArtifactUpload upload,
+    required String path,
+  }) => _uploadArtifact(
+    url: upload.uploadUrl.toString(),
+    uploadMethod: ArtifactUploadMethod.resumable,
+    artifactPath: path,
+  );
+
   /// Create a new release for the app with the provided [appId].
   Future<Release> createRelease({
     required String appId,
@@ -752,6 +1106,7 @@ class CodePushClient {
     String? flutterVersion,
     String? displayName,
     int? selectionProtocol,
+    List<String>? patchGroups,
   }) async {
     final response = await _httpClient.post(
       Uri.parse('$_v1/apps/$appId/releases'),
@@ -761,6 +1116,7 @@ class CodePushClient {
         'flutter_version': ?flutterVersion,
         'display_name': ?displayName,
         'selection_protocol': ?selectionProtocol,
+        'patch_groups': ?patchGroups,
       }),
     );
 
@@ -768,8 +1124,16 @@ class CodePushClient {
       throw _parseErrorResponse(response.statusCode, response.body);
     }
     final body = json.decode(response.body) as Map<String, dynamic>;
-    final createReleaseResponse = CreateReleaseResponse.fromJson(body);
-    return createReleaseResponse.release;
+    final release = CreateReleaseResponse.fromJson(body).release;
+    if (selectionProtocol != null &&
+        release.selectionProtocol != selectionProtocol) {
+      throw CodePushException(
+        message:
+            'The server returned selection protocol ${release.selectionProtocol} '
+            'for a release that requires protocol $selectionProtocol.',
+      );
+    }
+    return release;
   }
 
   /// Updates the specified release's status to [status].
@@ -780,6 +1144,7 @@ class CodePushClient {
     required ReleaseStatus status,
     Json? metadata,
     List<String>? selectionArches,
+    List<String>? patchGroups,
   }) async {
     final response = await _httpClient.patch(
       Uri.parse('$_v1/apps/$appId/releases/$releaseId'),
@@ -789,6 +1154,7 @@ class CodePushClient {
           platform: platform,
           metadata: metadata,
           selectionArches: selectionArches,
+          patchGroups: patchGroups,
         ).toJson(),
       ),
     );
@@ -875,6 +1241,185 @@ class CodePushClient {
     return json.decode(response.body) as Json;
   }
 
+  /// Lists all patch groups for [appId], newest first, following every page.
+  Future<List<PatchGroup>> getPatchGroups({required String appId}) =>
+      _getEveryPage(
+        Uri.parse('$_v1/apps/$appId/patch-groups'),
+        (json) {
+          final page = GetPatchGroupsResponse.fromJson(json);
+          return (items: page.patchGroups, nextCursor: page.nextCursor);
+        },
+      );
+
+  /// Fetches a single patch group named [groupName] for [appId].
+  Future<PatchGroup> getPatchGroup({
+    required String appId,
+    required String groupName,
+  }) async {
+    final encodedGroupName = Uri.encodeComponent(groupName);
+    final response = await _httpClient.get(
+      Uri.parse('$_v1/apps/$appId/patch-groups/$encodedGroupName'),
+    );
+
+    if (!response.isSuccess) {
+      throw _parseErrorResponse(response.statusCode, response.body);
+    }
+    final body = json.decode(response.body) as Map<String, dynamic>;
+    return GetPatchGroupResponse.fromJson(body).patchGroup;
+  }
+
+  /// Adds releases by [releaseIds] or [releaseVersions] to [groupName] in
+  /// [appId], creating the patch group if it does not yet exist.
+  Future<PatchGroup> addReleasesToPatchGroup({
+    required String appId,
+    required String groupName,
+    List<int>? releaseIds,
+    List<String>? releaseVersions,
+  }) async {
+    final encodedGroupName = Uri.encodeComponent(groupName);
+    final response = await _httpClient.post(
+      Uri.parse('$_v1/apps/$appId/patch-groups/$encodedGroupName/releases'),
+      body: json.encode(
+        AddPatchGroupReleasesRequest(
+          releaseIds: releaseIds,
+          releaseVersions: releaseVersions,
+        ).toJson(),
+      ),
+    );
+
+    if (!response.isSuccess) {
+      throw _parseErrorResponse(response.statusCode, response.body);
+    }
+    final body = json.decode(response.body) as Map<String, dynamic>;
+    return AddPatchGroupReleasesResponse.fromJson(body).patchGroup;
+  }
+
+  /// Removes [releaseId] from patch group [groupName] in [appId].
+  Future<void> removeReleaseFromPatchGroup({
+    required String appId,
+    required String groupName,
+    required int releaseId,
+  }) async {
+    final encodedGroupName = Uri.encodeComponent(groupName);
+    final response = await _httpClient.delete(
+      Uri.parse(
+        '$_v1/apps/$appId/patch-groups/$encodedGroupName/releases/$releaseId',
+      ),
+    );
+
+    if (!response.isSuccess) {
+      throw _parseErrorResponse(response.statusCode, response.body);
+    }
+  }
+
+  /// Promotes each active member release's latest uploaded patch in
+  /// [groupName] to [channel].
+  Future<PromotePatchGroupResponse> promotePatchGroup({
+    required String appId,
+    required String groupName,
+    required String channel,
+    double? rolloutPercentage,
+    List<ReleasePlatform>? platforms,
+    String? breakGlassReason,
+  }) async {
+    final encodedGroupName = Uri.encodeComponent(groupName);
+    final response = await _httpClient.post(
+      Uri.parse('$_v1/apps/$appId/patch-groups/$encodedGroupName/promote'),
+      body: json.encode(
+        PromotePatchGroupRequest(
+          channel: channel,
+          rolloutPercentage: rolloutPercentage,
+          platforms: platforms,
+          breakGlassReason: breakGlassReason,
+        ).toJson(),
+      ),
+    );
+
+    if (!response.isSuccess) {
+      throw _parseErrorResponse(response.statusCode, response.body);
+    }
+    final body = json.decode(response.body) as Map<String, dynamic>;
+    return PromotePatchGroupResponse.fromJson(body);
+  }
+
+  /// Raises the rollout percentage for each active member release's latest
+  /// patch in [groupName].
+  Future<SetPatchGroupRolloutResponse> setPatchGroupRollout({
+    required String appId,
+    required String groupName,
+    required double rolloutPercentage,
+    List<ReleasePlatform>? platforms,
+    String? breakGlassReason,
+  }) async {
+    final encodedGroupName = Uri.encodeComponent(groupName);
+    final response = await _httpClient.put(
+      Uri.parse('$_v1/apps/$appId/patch-groups/$encodedGroupName/rollout'),
+      body: json.encode(
+        SetPatchGroupRolloutRequest(
+          rolloutPercentage: rolloutPercentage,
+          platforms: platforms,
+          breakGlassReason: breakGlassReason,
+        ).toJson(),
+      ),
+    );
+
+    if (!response.isSuccess) {
+      throw _parseErrorResponse(response.statusCode, response.body);
+    }
+    final body = json.decode(response.body) as Map<String, dynamic>;
+    return SetPatchGroupRolloutResponse.fromJson(body);
+  }
+
+  /// Rolls back each patched member release's latest patch in [groupName].
+  Future<RollbackPatchGroupResponse> rollbackPatchGroup({
+    required String appId,
+    required String groupName,
+    List<ReleasePlatform>? platforms,
+  }) async {
+    final encodedGroupName = Uri.encodeComponent(groupName);
+    final response = await _httpClient.post(
+      Uri.parse('$_v1/apps/$appId/patch-groups/$encodedGroupName/rollback'),
+      body: platforms == null
+          ? null
+          : json.encode(
+              RollbackPatchGroupRequest(platforms: platforms).toJson(),
+            ),
+    );
+
+    if (!response.isSuccess) {
+      throw _parseErrorResponse(response.statusCode, response.body);
+    }
+    final body = json.decode(response.body) as Map<String, dynamic>;
+    return RollbackPatchGroupResponse.fromJson(body);
+  }
+
+  /// Rolls forward each active member release's latest patch in [groupName].
+  Future<RollforwardPatchGroupResponse> rollforwardPatchGroup({
+    required String appId,
+    required String groupName,
+    List<ReleasePlatform>? platforms,
+    String? breakGlassReason,
+  }) async {
+    final encodedGroupName = Uri.encodeComponent(groupName);
+    final response = await _httpClient.post(
+      Uri.parse('$_v1/apps/$appId/patch-groups/$encodedGroupName/rollforward'),
+      body: platforms == null && breakGlassReason == null
+          ? null
+          : json.encode(
+              RollforwardPatchGroupRequest(
+                platforms: platforms,
+                breakGlassReason: breakGlassReason,
+              ).toJson(),
+            ),
+    );
+
+    if (!response.isSuccess) {
+      throw _parseErrorResponse(response.statusCode, response.body);
+    }
+    final body = json.decode(response.body) as Map<String, dynamic>;
+    return RollforwardPatchGroupResponse.fromJson(body);
+  }
+
   /// Deletes the release with the provided [releaseId], along with every
   /// platform's artifacts and every patch belonging to it.
   Future<void> deleteRelease({
@@ -910,6 +1455,56 @@ class CodePushClient {
     }
   }
 
+  /// Gets whether the release with [releaseId] is production on each of its
+  /// iOS and Android platforms, and why.
+  ///
+  /// Platforms the release does not have are absent from the answer.
+  Future<ReleaseProduction> getReleaseProduction({
+    required String appId,
+    required int releaseId,
+  }) async {
+    final response = await _httpClient.get(
+      Uri.parse('$_v1/apps/$appId/releases/$releaseId/production'),
+    );
+
+    if (!response.isSuccess) {
+      throw _parseErrorResponse(response.statusCode, response.body);
+    }
+
+    return ReleaseProduction.fromJson(
+      json.decode(response.body) as Json,
+    );
+  }
+
+  /// Sets the production [setting] of the [platform] of the release with
+  /// [releaseId].
+  ///
+  /// Returns the platform's production answer with the new setting applied.
+  /// The server answers 404 when the release has no [platform].
+  Future<ReleasePlatformProduction> setReleasePlatformProduction({
+    required String appId,
+    required int releaseId,
+    required ReleasePlatform platform,
+    required ReleaseProductionSetting setting,
+  }) async {
+    final response = await _httpClient.put(
+      Uri.parse(
+        '$_v1/apps/$appId/releases/$releaseId/production/${platform.value}',
+      ),
+      body: json.encode(
+        SetReleasePlatformProductionRequest(setting: setting.value).toJson(),
+      ),
+    );
+
+    if (!response.isSuccess) {
+      throw _parseErrorResponse(response.statusCode, response.body);
+    }
+
+    return ReleasePlatformProduction.fromJson(
+      json.decode(response.body) as Json,
+    );
+  }
+
   /// Delete the app with the provided [appId].
   Future<void> deleteApp({required String appId}) async {
     final response = await _httpClient.delete(Uri.parse('$_v1/apps/$appId'));
@@ -927,6 +1522,35 @@ class CodePushClient {
     final response = await _httpClient.patch(
       Uri.parse('$_v1/apps/$appId'),
       body: json.encode({'name': displayName}),
+    );
+
+    if (!response.isSuccess) {
+      throw _parseErrorResponse(response.statusCode, response.body);
+    }
+  }
+
+  /// Archive the app with the provided [appId], stopping it serving patches
+  /// and taking it out of its account's app quota.
+  ///
+  /// Idempotent: archiving an already archived app succeeds and changes
+  /// nothing.
+  Future<void> archiveApp({required String appId}) async {
+    final response = await _httpClient.post(
+      Uri.parse('$_v1/apps/$appId/archive'),
+    );
+
+    if (!response.isSuccess) {
+      throw _parseErrorResponse(response.statusCode, response.body);
+    }
+  }
+
+  /// Unarchive the app with the provided [appId], putting it back to serving
+  /// patches and counting against its account's app quota.
+  ///
+  /// Idempotent, as [archiveApp] is.
+  Future<void> unarchiveApp({required String appId}) async {
+    final response = await _httpClient.post(
+      Uri.parse('$_v1/apps/$appId/unarchive'),
     );
 
     if (!response.isSuccess) {
@@ -985,8 +1609,16 @@ class CodePushClient {
   }
 
   /// List all apps for the current account.
-  Future<List<AppMetadata>> getApps() async {
-    final response = await _httpClient.get(Uri.parse('$_v1/apps'));
+  ///
+  /// The server leaves archived apps out unless [includeArchived] asks for
+  /// them.
+  Future<List<AppMetadata>> getApps({bool includeArchived = false}) async {
+    var uri = Uri.parse('$_v1/apps');
+    if (includeArchived) {
+      uri = uri.replace(queryParameters: {'includeArchived': 'true'});
+    }
+
+    final response = await _httpClient.get(uri);
 
     if (!response.isSuccess) {
       throw _parseErrorResponse(response.statusCode, response.body);
@@ -1104,14 +1736,73 @@ class CodePushClient {
   }
 
   /// Promote the [patchId] to the [channelId].
+  ///
+  /// Promoting starts a new rollout on the channel at [rolloutPercentage], a
+  /// multiple of 0.01 from 0.01 to 100. When it is omitted the server rolls
+  /// the patch out to every device on the channel.
+  ///
+  /// [rolloutSteps] instead starts a timed rollout schedule, which the server
+  /// advances through on its own. It holds each step for its duration, and
+  /// holds over weekends in [rolloutTimezone] when [rolloutPauseWeekends] is
+  /// set. Schedules and [rolloutPercentage] are mutually exclusive, and the
+  /// server answers 403 when the app's plan does not include schedules.
+  ///
+  /// [platforms] limits the promotion to those platforms' patches under the
+  /// patch's number; without it the server promotes every platform's.
   Future<void> promotePatch({
     required String appId,
     required int patchId,
     required int channelId,
+    double? rolloutPercentage,
+    List<RolloutStep>? rolloutSteps,
+    bool? rolloutPauseWeekends,
+    String? rolloutTimezone,
+    List<ReleasePlatform>? platforms,
   }) async {
     final response = await _httpClient.post(
       Uri.parse('$_v1/apps/$appId/patches/promote'),
-      body: json.encode({'patch_id': patchId, 'channel_id': channelId}),
+      body: json.encode(
+        PromotePatchRequest(
+          patchId: patchId,
+          channelId: channelId,
+          rolloutPercentage: rolloutPercentage,
+          rolloutSteps: rolloutSteps,
+          rolloutPauseWeekends: rolloutPauseWeekends,
+          rolloutTimezone: rolloutTimezone,
+          platforms: platforms,
+        ).toJson(),
+      ),
+    );
+
+    if (!response.isSuccess) {
+      throw _parseErrorResponse(response.statusCode, response.body);
+    }
+  }
+
+  /// Raises the share of its channel's devices that the patch with [patchId]
+  /// under [releaseId] for [appId] is offered to, to a
+  /// [SetPatchRolloutPercentageRequest]'s percentage, or puts it on a
+  /// [SetPatchRolloutScheduleRequest]'s timed rollout schedule.
+  ///
+  /// Rollouts only go up: the server answers 409 when the new percentage, or
+  /// a schedule's first step, is lower than the current one, and when the
+  /// patch is on no channel. Setting the current percentage again succeeds
+  /// and changes nothing.
+  ///
+  /// A schedule holds each step for its duration, and holds over weekends in
+  /// its timezone when it pauses on weekends. The server answers
+  /// 403 when the app's plan does not include schedules.
+  Future<void> setPatchRollout({
+    required String appId,
+    required int releaseId,
+    required int patchId,
+    required SetPatchRolloutRequest request,
+  }) async {
+    final response = await _httpClient.put(
+      Uri.parse(
+        '$_v1/apps/$appId/releases/$releaseId/patches/$patchId/rollout',
+      ),
+      body: json.encode(request.toJson()),
     );
 
     if (!response.isSuccess) {
@@ -1131,15 +1822,22 @@ class CodePushClient {
   /// `true` when it changed the patch. The server is the only authority on
   /// this, since another actor may roll the patch back between a read and this
   /// call.
+  ///
+  /// [platforms] limits the change to those platforms' patches under the
+  /// patch's number; without it the server changes every platform's.
   Future<bool> rollbackPatch({
     required String appId,
     required int releaseId,
     required int patchId,
+    List<ReleasePlatform>? platforms,
   }) async {
     final response = await _httpClient.post(
       Uri.parse(
         '$_v1/apps/$appId/releases/$releaseId/patches/$patchId/rollback',
       ),
+      body: platforms == null
+          ? null
+          : json.encode(RollbackPatchRequest(platforms: platforms).toJson()),
     );
 
     if (response.statusCode == HttpStatus.notModified) return false;
@@ -1158,15 +1856,22 @@ class CodePushClient {
   /// answers `304 Not Modified` because the patch was already active, `true`
   /// when it changed the patch. The server is the only authority on this, since
   /// another actor may roll the patch forward between a read and this call.
+  ///
+  /// [platforms] limits the change to those platforms' patches under the
+  /// patch's number; without it the server changes every platform's.
   Future<bool> rollforwardPatch({
     required String appId,
     required int releaseId,
     required int patchId,
+    List<ReleasePlatform>? platforms,
   }) async {
     final response = await _httpClient.post(
       Uri.parse(
         '$_v1/apps/$appId/releases/$releaseId/patches/$patchId/rollforward',
       ),
+      body: platforms == null
+          ? null
+          : json.encode(RollforwardPatchRequest(platforms: platforms).toJson()),
     );
 
     if (response.statusCode == HttpStatus.notModified) return false;
@@ -1524,6 +2229,71 @@ class CodePushClient {
     }
   }
 
+  /// Gets the trust rules of service account [serviceAccountId] in
+  /// organization [organizationId], oldest first.
+  Future<List<ServiceAccountTrustRule>> getServiceAccountTrustRules({
+    required int organizationId,
+    required int serviceAccountId,
+  }) async {
+    final response = await _httpClient.get(
+      Uri.parse(
+        '$_v1/organizations/$organizationId/service-accounts/'
+        '$serviceAccountId/trust-rules',
+      ),
+    );
+
+    if (!response.isSuccess) {
+      throw _parseErrorResponse(response.statusCode, response.body);
+    }
+
+    return GetServiceAccountTrustRulesResponse.fromJson(
+      json.decode(response.body) as Map<String, dynamic>,
+    ).trustRules;
+  }
+
+  /// Adds trust rule [rule] to service account [serviceAccountId] in
+  /// organization [organizationId].
+  Future<ServiceAccountTrustRule> createServiceAccountTrustRule({
+    required int organizationId,
+    required int serviceAccountId,
+    required CreateServiceAccountTrustRuleRequest rule,
+  }) async {
+    final response = await _httpClient.post(
+      Uri.parse(
+        '$_v1/organizations/$organizationId/service-accounts/'
+        '$serviceAccountId/trust-rules',
+      ),
+      body: json.encode(rule.toJson()),
+    );
+
+    if (!response.isSuccess) {
+      throw _parseErrorResponse(response.statusCode, response.body);
+    }
+
+    return ServiceAccountTrustRule.fromJson(
+      json.decode(response.body) as Map<String, dynamic>,
+    );
+  }
+
+  /// Deletes trust rule [ruleId] of service account [serviceAccountId] in
+  /// organization [organizationId].
+  Future<void> deleteServiceAccountTrustRule({
+    required int organizationId,
+    required int serviceAccountId,
+    required int ruleId,
+  }) async {
+    final response = await _httpClient.delete(
+      Uri.parse(
+        '$_v1/organizations/$organizationId/service-accounts/'
+        '$serviceAccountId/trust-rules/$ruleId',
+      ),
+    );
+
+    if (!response.isSuccess) {
+      throw _parseErrorResponse(response.statusCode, response.body);
+    }
+  }
+
   /// Gets the apps in organization [organizationId] that the user can see.
   Future<List<AppMetadata>> getOrganizationApps({
     required int organizationId,
@@ -1539,6 +2309,207 @@ class CodePushClient {
     return GetOrganizationAppsResponse.fromJson(
       json.decode(response.body) as Map<String, dynamic>,
     ).apps;
+  }
+
+  /// Gets the enterprises the current user belongs to, with the user's role
+  /// in each.
+  Future<List<EnterpriseMembership>> getEnterprises() => _getEveryPage(
+    Uri.parse('$_v1/enterprises'),
+    (json) {
+      final page = GetEnterprises200Response.fromJson(json);
+      return (items: page.enterprises, nextCursor: page.nextCursor);
+    },
+  );
+
+  /// Gets enterprise [enterpriseId]: its name and domains.
+  Future<Enterprise> getEnterprise({required int enterpriseId}) async {
+    final response = await _httpClient.get(
+      Uri.parse('$_v1/enterprises/$enterpriseId'),
+    );
+
+    if (!response.isSuccess) {
+      throw _parseErrorResponse(response.statusCode, response.body);
+    }
+
+    return Enterprise.fromJson(
+      json.decode(response.body) as Map<String, dynamic>,
+    );
+  }
+
+  /// Gets every organization in enterprise [enterpriseId], including ones
+  /// the user isn't a member of.
+  Future<List<EnterpriseTeam>> getEnterpriseOrganizations({
+    required int enterpriseId,
+  }) => _getEveryPage(
+    Uri.parse('$_v1/enterprises/$enterpriseId/organizations'),
+    (json) {
+      final page = GetEnterpriseOrganizations200Response.fromJson(json);
+      return (items: page.organizations, nextCursor: page.nextCursor);
+    },
+  );
+
+  /// Gets every app in every organization of enterprise [enterpriseId].
+  Future<List<EnterpriseApp>> getEnterpriseApps({required int enterpriseId}) =>
+      _getEveryPage(Uri.parse('$_v1/enterprises/$enterpriseId/apps'), (json) {
+        final page = GetEnterpriseApps200Response.fromJson(json);
+        return (items: page.apps, nextCursor: page.nextCursor);
+      });
+
+  /// Gets enterprise [enterpriseId]'s directory: its members, each with
+  /// their enterprise role and the organizations they're in.
+  Future<List<EnterpriseMember>> getEnterpriseMembers({
+    required int enterpriseId,
+  }) => _getEveryPage(
+    Uri.parse('$_v1/enterprises/$enterpriseId/members'),
+    (json) {
+      final page = GetEnterpriseMembers200Response.fromJson(json);
+      return (items: page.members, nextCursor: page.nextCursor);
+    },
+  );
+
+  /// Gets the guests of enterprise [enterpriseId]: people in its
+  /// organizations who aren't in its directory.
+  Future<List<EnterpriseGuest>> getEnterpriseGuests({
+    required int enterpriseId,
+  }) => _getEveryPage(
+    Uri.parse('$_v1/enterprises/$enterpriseId/guests'),
+    (json) {
+      final page = GetEnterpriseGuests200Response.fromJson(json);
+      return (items: page.guests, nextCursor: page.nextCursor);
+    },
+  );
+
+  /// Sets member [userId]'s enterprise role in enterprise [enterpriseId] to
+  /// [role].
+  Future<void> setEnterpriseMemberRole({
+    required int enterpriseId,
+    required int userId,
+    required EnterpriseRole role,
+  }) async {
+    final response = await _httpClient.patch(
+      Uri.parse('$_v1/enterprises/$enterpriseId/members/$userId'),
+      body: json.encode(SetEnterpriseMemberRoleRequest(role: role).toJson()),
+    );
+
+    if (!response.isSuccess) {
+      throw _parseErrorResponse(response.statusCode, response.body);
+    }
+  }
+
+  /// Gets the service accounts of every organization in enterprise
+  /// [enterpriseId].
+  Future<List<EnterpriseServiceAccount>> getEnterpriseServiceAccounts({
+    required int enterpriseId,
+  }) => _getEveryPage(
+    Uri.parse('$_v1/enterprises/$enterpriseId/service-accounts'),
+    (json) {
+      final page = GetEnterpriseServiceAccounts200Response.fromJson(json);
+      return (items: page.serviceAccounts, nextCursor: page.nextCursor);
+    },
+  );
+
+  /// Gets one page of enterprise [enterpriseId]'s audit log, which covers
+  /// every organization in it.
+  ///
+  /// [cursor] is the `nextCursor` of the previous page. The other arguments
+  /// filter the entries; null leaves a filter off.
+  ///
+  /// With [AuditLogOrder.asc] the server returns a cursor even on an empty
+  /// page, so a caller can poll for new entries; stop on an empty page
+  /// rather than on a null cursor.
+  Future<GetOrganizationAuditLogsResponse> getEnterpriseAuditLogs({
+    required int enterpriseId,
+    int? perPage,
+    String? cursor,
+    AuditLogOrder? order,
+    DateTime? startDate,
+    DateTime? endDate,
+    String? appId,
+    int? actorId,
+    String? operation,
+  }) async {
+    final queryParameters = {
+      'per_page': ?perPage?.toString(),
+      'cursor': ?cursor,
+      'order': ?order?.value,
+      'startDate': ?startDate?.toUtc().toIso8601String(),
+      'endDate': ?endDate?.toUtc().toIso8601String(),
+      'appId': ?appId,
+      'actorId': ?actorId?.toString(),
+      'operation': ?operation,
+    };
+    final response = await _httpClient.get(
+      Uri.parse('$_v1/enterprises/$enterpriseId/audit-logs').replace(
+        // An empty map would leave a bare "?" on the URL.
+        queryParameters: queryParameters.isEmpty ? null : queryParameters,
+      ),
+    );
+
+    if (!response.isSuccess) {
+      throw _parseErrorResponse(response.statusCode, response.body);
+    }
+
+    return GetOrganizationAuditLogsResponse.fromJson(
+      json.decode(response.body) as Map<String, dynamic>,
+    );
+  }
+
+  /// Gets enterprise [enterpriseId]'s plan and its installs this period,
+  /// across every organization the plan covers.
+  Future<EnterpriseBilling> getEnterpriseBilling({
+    required int enterpriseId,
+  }) async {
+    final response = await _httpClient.get(
+      Uri.parse('$_v1/enterprises/$enterpriseId/billing'),
+    );
+
+    if (!response.isSuccess) {
+      throw _parseErrorResponse(response.statusCode, response.body);
+    }
+
+    return EnterpriseBilling.fromJson(
+      json.decode(response.body) as Map<String, dynamic>,
+    );
+  }
+
+  /// Gets each organization on enterprise [enterpriseId]'s plan with its
+  /// installs this period.
+  Future<List<EnterpriseBillingOrganization>>
+  getEnterpriseBillingOrganizations({
+    required int enterpriseId,
+  }) => _getEveryPage(
+    Uri.parse('$_v1/enterprises/$enterpriseId/billing/organizations'),
+    (json) {
+      final page = GetEnterpriseBillingOrganizations200Response.fromJson(json);
+      return (items: page.organizations, nextCursor: page.nextCursor);
+    },
+  );
+
+  /// Gets every item of the paged list at [uri], 100 to a page, reading
+  /// each page's items and next cursor with [readPage].
+  Future<List<T>> _getEveryPage<T>(
+    Uri uri,
+    ({List<T> items, String? nextCursor}) Function(Map<String, dynamic> json)
+    readPage,
+  ) async {
+    final items = <T>[];
+    String? cursor;
+    do {
+      final response = await _httpClient.get(
+        uri.replace(queryParameters: {'per_page': '100', 'cursor': ?cursor}),
+      );
+
+      if (!response.isSuccess) {
+        throw _parseErrorResponse(response.statusCode, response.body);
+      }
+
+      final page = readPage(json.decode(response.body) as Map<String, dynamic>);
+      items.addAll(page.items);
+      // An empty page ends the list even if it carries a cursor, so a
+      // misbehaving server cannot keep this loop going.
+      cursor = page.items.isEmpty ? null : page.nextCursor;
+    } while (cursor != null);
+    return items;
   }
 
   /// Gets the pending invitations sent to the current user, most recently
@@ -1872,4 +2843,54 @@ class CodePushClient {
 extension on http.BaseResponse {
   /// Whether the response has a 2xx status code.
   bool get isSuccess => statusCode >= 200 && statusCode < 300;
+}
+
+/// Splits a [CodePushClient.noticeHeader] value into its notices.
+///
+/// The value is an RFC 9651 List of sf-strings (`"one", "two"`), which lets
+/// one response carry several notices and a notice contain commas. Only what
+/// the server sends is parsed: quoted strings with `\"` and `\\` escapes,
+/// separated by commas and optional whitespace. A value that is not such a
+/// list is returned whole as one notice, so a malformed header still reaches
+/// the customer rather than vanishing.
+@visibleForTesting
+List<String> parseNotices(String value) {
+  final notices = <String>[];
+  var i = 0;
+  void skipSpace() {
+    while (i < value.length && (value[i] == ' ' || value[i] == '\t')) {
+      i++;
+    }
+  }
+
+  skipSpace();
+  while (i < value.length) {
+    if (value[i] != '"') return [value];
+    i++;
+    final notice = StringBuffer();
+    var closed = false;
+    while (i < value.length) {
+      final char = value[i++];
+      if (char == r'\') {
+        if (i >= value.length) return [value];
+        final escaped = value[i++];
+        if (escaped != '"' && escaped != r'\') return [value];
+        notice.write(escaped);
+      } else if (char == '"') {
+        closed = true;
+        break;
+      } else {
+        notice.write(char);
+      }
+    }
+    if (!closed) return [value];
+    if (notice.isNotEmpty) notices.add(notice.toString());
+    skipSpace();
+    if (i == value.length) break;
+    if (value[i] != ',') return [value];
+    i++;
+    skipSpace();
+    if (i == value.length) return [value];
+  }
+  return notices;
 }

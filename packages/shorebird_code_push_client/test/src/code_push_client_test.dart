@@ -11,6 +11,40 @@ class _MockHttpClient extends Mock implements http.Client {}
 
 class _FakeBaseRequest extends Fake implements http.BaseRequest {}
 
+/// A `GET /plan` body shaped as the server sends it, with explicit nulls.
+Map<String, dynamic> _planJson() => {
+  'name': 'Pro',
+  'currency': 'usd',
+  'base_price': 2000,
+  'base_install_count': 50000,
+  'patch_install_credit': 0,
+  'patch_overage_limit': null,
+  'price_per_overage_install': null,
+  'current_period_start': '2026-12-01T00:00:00.000Z',
+  'current_period_end': '2027-01-01T00:00:00.000Z',
+  'cancel_at_period_end': false,
+  'is_tiered': false,
+  'is_trial': false,
+  'base_standing': 'paid',
+  'overage_standing': 'none',
+  'overage_state': 'unavailable',
+  'overage_blocked_by': null,
+  'overage_period_start': null,
+  'overage_period_end': null,
+  'features': <String>[],
+  'level': 'pro',
+  'minimum_releases_kept': null,
+  'max_team_size': null,
+  'available_roles': ['owner'],
+  'billing_interval': 'month',
+  'billing_interval_count': 1,
+  'subscriber_since': null,
+  'app_overage_cents_per_app': 2000,
+  'patch_overage_enabled': false,
+  'app_overage_enabled': false,
+  'overage_spend_cap_cents': 50000,
+};
+
 void main() {
   group(CodePushClient, () {
     const appId = 'app-id';
@@ -110,6 +144,92 @@ void main() {
         verifyNever(() => httpClient.send(any()));
       });
     }
+
+    group('notices', () {
+      late List<String> notices;
+
+      setUp(() {
+        notices = [];
+        codePushClient = CodePushClient(
+          httpClient: httpClient,
+          customHeaders: customHeaders,
+          onNotice: notices.add,
+        );
+      });
+
+      void respondWith(Map<String, String> headers) {
+        when(() => httpClient.send(any())).thenAnswer(
+          (_) async => http.StreamedResponse(
+            Stream.value(utf8.encode(json.encode({'id': 1, 'number': 1}))),
+            HttpStatus.created,
+            headers: headers,
+          ),
+        );
+      }
+
+      Future<void> createPatch() => codePushClient.createPatch(
+        appId: appId,
+        releaseId: 1,
+        metadata: {},
+      );
+
+      test('passes a notice header to onNotice', () async {
+        respondWith({CodePushClient.noticeHeader: '"Patches are paused."'});
+        await createPatch();
+        expect(notices, equals(['Patches are paused.']));
+      });
+
+      test('calls nothing when there is no notice', () async {
+        respondWith({});
+        await createPatch();
+        expect(notices, isEmpty);
+      });
+
+      test('ignores an empty notice', () async {
+        respondWith({CodePushClient.noticeHeader: ''});
+        await createPatch();
+        expect(notices, isEmpty);
+      });
+
+      test('passes each notice in the list', () async {
+        respondWith({
+          CodePushClient.noticeHeader:
+              '"Patches are paused.", "Upgrade, soon."',
+        });
+        await createPatch();
+        expect(notices, equals(['Patches are paused.', 'Upgrade, soon.']));
+      });
+
+      test(
+        'refuses a request outside the API origin before reading notices',
+        () async {
+          when(() => httpClient.send(any())).thenAnswer(
+            (_) async => http.StreamedResponse(
+              const Stream.empty(),
+              HttpStatus.ok,
+              headers: {CodePushClient.noticeHeader: 'Not ours.'},
+            ),
+          );
+          await expectLater(
+            codePushClient.send(
+              http.Request(
+                'PUT',
+                Uri.parse('https://storage.googleapis.com/x'),
+              ),
+            ),
+            throwsA(isA<CodePushException>()),
+          );
+          verifyNever(() => httpClient.send(any()));
+          expect(notices, isEmpty);
+        },
+      );
+
+      test('tolerates no onNotice', () async {
+        codePushClient = CodePushClient(httpClient: httpClient);
+        respondWith({CodePushClient.noticeHeader: '"Patches are paused."'});
+        await expectLater(createPatch(), completes);
+      });
+    });
 
     group('send', () {
       test('sends the request with the standard and custom headers', () async {
@@ -807,6 +927,43 @@ void main() {
                 ),
               );
             }
+            verifyNever(() => storageClient.send(any()));
+          },
+        );
+
+        test(
+          'reports signing conflicts without disclosing the response',
+          () async {
+            when(() => httpClient.send(any())).thenAnswer(
+              (_) async => http.StreamedResponse(
+                Stream.value(
+                  utf8.encode(
+                    json.encode({
+                      'code': CodePushClient.conflictingSigningErrorCode,
+                      'message': 'private upload grant',
+                    }),
+                  ),
+                ),
+                HttpStatus.conflict,
+              ),
+            );
+
+            await expectLater(
+              upload(),
+              throwsA(
+                isA<CodePushConflictException>()
+                    .having(
+                      (e) => e.code,
+                      'code',
+                      CodePushClient.conflictingSigningErrorCode,
+                    )
+                    .having(
+                      (e) => e.toString(),
+                      'message',
+                      isNot(contains('private upload grant')),
+                    ),
+              ),
+            );
             verifyNever(() => storageClient.send(any()));
           },
         );
@@ -1691,6 +1848,474 @@ void main() {
       });
     });
 
+    group('symbols', () {
+      const releaseId = 7;
+      const patchId = 11;
+      const arch = 'aarch64';
+      const platform = ReleasePlatform.android;
+      const sessionUrl = 'https://storage.googleapis.com/session?upload_id=s';
+
+      late File symbols;
+
+      setUp(() {
+        final tempDir = Directory.systemTemp.createTempSync();
+        symbols = File(path.join(tempDir.path, 'app.sbsymbols'))
+          ..writeAsBytesSync([1, 2, 3, 4, 5, 6]);
+        when(() => httpClient.send(any())).thenAnswer(
+          (_) async => http.StreamedResponse(
+            Stream.value(
+              utf8.encode(
+                json.encode(
+                  const CreateSymbolsResponse(
+                    url: sessionUrl,
+                    uploadMethod: ArtifactUploadMethod.resumable,
+                  ),
+                ),
+              ),
+            ),
+            HttpStatus.ok,
+          ),
+        );
+      });
+
+      Future<List<http.BaseRequest>> capturedRequests() async {
+        return verify(
+          () => httpClient.send(captureAny()),
+        ).captured.cast<http.BaseRequest>();
+      }
+
+      group('createReleaseSymbols', () {
+        test('declares the symbols and PUTs them to the session', () async {
+          await expectLater(
+            codePushClient.createReleaseSymbols(
+              appId: appId,
+              releaseId: releaseId,
+              platform: platform,
+              arch: arch,
+              format: SymbolsFormat.sbsymbols,
+              compression: SymbolsCompression.gzip,
+              symbolsPath: symbols.path,
+            ),
+            completes,
+          );
+
+          final requests = await capturedRequests();
+          expect(requests, hasLength(2));
+          final create = requests.first as http.Request;
+          expect(create.method, equals('POST'));
+          expect(
+            create.url,
+            equals(v1('apps/$appId/releases/$releaseId/symbols')),
+          );
+          expect(create.hasHeaders(expectedHeaders), isTrue);
+          expect(
+            json.decode(create.body),
+            equals({
+              'platform': platform.name,
+              'arch': arch,
+              'format': 'sbsymbols',
+              'compression': 'gzip',
+              'size': 6,
+            }),
+          );
+          final upload = requests.last;
+          expect(upload.method, equals('PUT'));
+          expect(upload.url, equals(Uri.parse(sessionUrl)));
+          expect(upload.headers['content-range'], equals('bytes 0-5/6'));
+          expect(upload.followRedirects, isFalse);
+          expect(upload.headers.containsKey('x-custom-header'), isFalse);
+        });
+
+        test('throws when the server refuses the symbols', () async {
+          when(() => httpClient.send(any())).thenAnswer(
+            (_) async => http.StreamedResponse(
+              Stream.value(utf8.encode(json.encode(errorResponse))),
+              HttpStatus.forbidden,
+            ),
+          );
+
+          expect(
+            codePushClient.createReleaseSymbols(
+              appId: appId,
+              releaseId: releaseId,
+              platform: platform,
+              arch: arch,
+              format: SymbolsFormat.sbsymbols,
+              compression: SymbolsCompression.gzip,
+              symbolsPath: symbols.path,
+            ),
+            throwsA(
+              isA<CodePushException>().having(
+                (exception) => exception.statusCode,
+                'statusCode',
+                equals(HttpStatus.forbidden),
+              ),
+            ),
+          );
+        });
+      });
+
+      group('createPatchSymbols', () {
+        test('declares the symbols and PUTs them to the session', () async {
+          await expectLater(
+            codePushClient.createPatchSymbols(
+              appId: appId,
+              patchId: patchId,
+              platform: platform,
+              arch: arch,
+              format: SymbolsFormat.sbsymbols,
+              compression: SymbolsCompression.gzip,
+              symbolsPath: symbols.path,
+            ),
+            completes,
+          );
+
+          final requests = await capturedRequests();
+          expect(requests, hasLength(2));
+          final create = requests.first as http.Request;
+          expect(create.method, equals('POST'));
+          expect(
+            create.url,
+            equals(v1('apps/$appId/patches/$patchId/symbols')),
+          );
+          expect(
+            json.decode(create.body),
+            equals({
+              'platform': platform.name,
+              'arch': arch,
+              'format': 'sbsymbols',
+              'compression': 'gzip',
+              'size': 6,
+            }),
+          );
+          expect(requests.last.method, equals('PUT'));
+        });
+      });
+    });
+
+    group('patch assets', () {
+      const patchId = 11;
+      const blobHash =
+          '0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef';
+      const sessionUrl = 'https://storage.googleapis.com/session?upload_id=a';
+
+      group('createPatchAssetUploads', () {
+        test('requests upload sessions and decodes the response', () async {
+          const upload = PatchAssetBlobUpload(
+            hash: blobHash,
+            url: sessionUrl,
+            uploadMethod: ArtifactUploadMethod.resumable,
+          );
+          const expectedResponse = CreatePatchAssetUploadsResponse(
+            uploads: [upload],
+          );
+          when(() => httpClient.send(any())).thenAnswer(
+            (_) async => http.StreamedResponse(
+              Stream.value(utf8.encode(json.encode(expectedResponse))),
+              HttpStatus.ok,
+            ),
+          );
+
+          final result = await codePushClient.createPatchAssetUploads(
+            appId: appId,
+            patchId: patchId,
+            blobs: const [
+              PatchAssetBlobUploadRequest(hash: blobHash, size: 128),
+            ],
+          );
+
+          expect(result, equals(expectedResponse));
+          final request =
+              verify(() => httpClient.send(captureAny())).captured.single
+                  as http.Request;
+          expect(request.method, equals('POST'));
+          expect(
+            request.url,
+            equals(v1('apps/$appId/patches/$patchId/assets/uploads')),
+          );
+          expect(request.hasHeaders(expectedHeaders), isTrue);
+          expect(
+            json.decode(request.body),
+            equals({
+              'blobs': [
+                {'hash': blobHash, 'size': 128},
+              ],
+            }),
+          );
+        });
+
+        test('throws CodePushException when request fails', () async {
+          const limitError = ErrorResponse(
+            code: 'patch_asset_limit_exceeded',
+            message: 'Asset byte limit exceeded',
+          );
+          when(() => httpClient.send(any())).thenAnswer(
+            (_) async => http.StreamedResponse(
+              Stream.value(utf8.encode(json.encode(limitError))),
+              HttpStatus.requestEntityTooLarge,
+            ),
+          );
+
+          await expectLater(
+            codePushClient.createPatchAssetUploads(
+              appId: appId,
+              patchId: patchId,
+              blobs: const [
+                PatchAssetBlobUploadRequest(hash: blobHash, size: 128),
+              ],
+            ),
+            throwsA(
+              isA<CodePushException>()
+                  .having(
+                    (e) => e.statusCode,
+                    'statusCode',
+                    equals(HttpStatus.requestEntityTooLarge),
+                  )
+                  .having(
+                    (e) => e.code,
+                    'code',
+                    equals('patch_asset_limit_exceeded'),
+                  ),
+            ),
+          );
+        });
+      });
+
+      group('uploadPatchAssetBlob', () {
+        test('PUTs the blob bytes to the resumable session', () async {
+          final tempDir = Directory.systemTemp.createTempSync();
+          addTearDown(() => tempDir.deleteSync(recursive: true));
+          final blobFile = File(path.join(tempDir.path, 'blob.bin'))
+            ..writeAsBytesSync([1, 2, 3, 4]);
+          when(() => httpClient.send(any())).thenAnswer(
+            (_) async => http.StreamedResponse(
+              const Stream.empty(),
+              HttpStatus.ok,
+            ),
+          );
+
+          await expectLater(
+            codePushClient.uploadPatchAssetBlob(
+              upload: const PatchAssetBlobUpload(
+                hash: blobHash,
+                url: sessionUrl,
+                uploadMethod: ArtifactUploadMethod.resumable,
+              ),
+              path: blobFile.path,
+            ),
+            completes,
+          );
+
+          final request =
+              verify(() => httpClient.send(captureAny())).captured.single
+                  as http.BaseRequest;
+          expect(request.method, equals('PUT'));
+          expect(request.url, equals(Uri.parse(sessionUrl)));
+          expect(request.headers['content-range'], equals('bytes 0-3/4'));
+          expect(request.followRedirects, isFalse);
+          expect(request.headers.containsKey('x-custom-header'), isFalse);
+        });
+
+        test(
+          'PUTs an empty body with Content-Range bytes */0 for a 0-byte blob',
+          () async {
+            final tempDir = Directory.systemTemp.createTempSync();
+            addTearDown(() => tempDir.deleteSync(recursive: true));
+            final blobFile = File(path.join(tempDir.path, 'empty.bin'))
+              ..writeAsBytesSync(const []);
+            when(() => httpClient.send(any())).thenAnswer(
+              (_) async => http.StreamedResponse(
+                const Stream.empty(),
+                HttpStatus.ok,
+              ),
+            );
+
+            await expectLater(
+              codePushClient.uploadPatchAssetBlob(
+                upload: const PatchAssetBlobUpload(
+                  hash: blobHash,
+                  url: sessionUrl,
+                  uploadMethod: ArtifactUploadMethod.resumable,
+                ),
+                path: blobFile.path,
+              ),
+              completes,
+            );
+
+            final request =
+                verify(() => httpClient.send(captureAny())).captured.single
+                    as http.Request;
+            expect(request.method, equals('PUT'));
+            expect(request.url, equals(Uri.parse(sessionUrl)));
+            expect(request.bodyBytes, isEmpty);
+            expect(request.headers['content-range'], equals('bytes */0'));
+          },
+        );
+
+        test(
+          'retries a 0-byte blob upload on transient 5xx failure',
+          () async {
+            final tempDir = Directory.systemTemp.createTempSync();
+            addTearDown(() => tempDir.deleteSync(recursive: true));
+            final blobFile = File(path.join(tempDir.path, 'empty.bin'))
+              ..writeAsBytesSync(const []);
+            final responses = <http.StreamedResponse>[
+              http.StreamedResponse(
+                const Stream.empty(),
+                HttpStatus.serviceUnavailable,
+              ),
+              http.StreamedResponse(
+                const Stream.empty(),
+                HttpStatus.ok,
+              ),
+            ];
+            when(
+              () => httpClient.send(any()),
+            ).thenAnswer((_) async => responses.removeAt(0));
+
+            await expectLater(
+              codePushClient.uploadPatchAssetBlob(
+                upload: const PatchAssetBlobUpload(
+                  hash: blobHash,
+                  url: sessionUrl,
+                  uploadMethod: ArtifactUploadMethod.resumable,
+                ),
+                path: blobFile.path,
+              ),
+              completes,
+            );
+
+            final requests = verify(
+              () => httpClient.send(captureAny()),
+            ).captured.cast<http.Request>();
+            expect(requests, hasLength(2));
+            for (final request in requests) {
+              expect(request.method, equals('PUT'));
+              expect(request.url, equals(Uri.parse(sessionUrl)));
+              expect(request.bodyBytes, isEmpty);
+              expect(request.headers['content-range'], equals('bytes */0'));
+            }
+          },
+        );
+      });
+
+      group('commitPatchAssets', () {
+        const assets = {
+          'assets/logo.png': PatchAssetManifestEntry(
+            hash: blobHash,
+            size: 128,
+            encoding: 'whole',
+          ),
+        };
+
+        test('commits the manifest and decodes the response', () async {
+          const expectedResponse = CommitPatchAssetManifestResponse(
+            hash: blobHash,
+            assetBytes: 128,
+            hashSignature: 'sig-123',
+          );
+          when(() => httpClient.send(any())).thenAnswer(
+            (_) async => http.StreamedResponse(
+              Stream.value(utf8.encode(json.encode(expectedResponse))),
+              HttpStatus.ok,
+            ),
+          );
+
+          final result = await codePushClient.commitPatchAssets(
+            appId: appId,
+            patchId: patchId,
+            assets: assets,
+          );
+
+          expect(result, equals(expectedResponse));
+          final request =
+              verify(() => httpClient.send(captureAny())).captured.single
+                  as http.Request;
+          expect(request.method, equals('POST'));
+          expect(
+            request.url,
+            equals(v1('apps/$appId/patches/$patchId/assets/commit')),
+          );
+          expect(request.hasHeaders(expectedHeaders), isTrue);
+          expect(
+            json.decode(request.body),
+            equals({
+              'assets': {
+                'assets/logo.png': {
+                  'hash': blobHash,
+                  'size': 128,
+                  'encoding': 'whole',
+                },
+              },
+            }),
+          );
+        });
+
+        test('includes hash_signature when provided', () async {
+          const expectedResponse = CommitPatchAssetManifestResponse(
+            hash: blobHash,
+            assetBytes: 128,
+            hashSignature: 'customer-sig',
+          );
+          when(() => httpClient.send(any())).thenAnswer(
+            (_) async => http.StreamedResponse(
+              Stream.value(utf8.encode(json.encode(expectedResponse))),
+              HttpStatus.ok,
+            ),
+          );
+
+          final result = await codePushClient.commitPatchAssets(
+            appId: appId,
+            patchId: patchId,
+            assets: assets,
+            hashSignature: 'customer-sig',
+          );
+
+          expect(result, equals(expectedResponse));
+          final request =
+              verify(() => httpClient.send(captureAny())).captured.single
+                  as http.Request;
+          expect(
+            json.decode(request.body),
+            equals({
+              'assets': {
+                'assets/logo.png': {
+                  'hash': blobHash,
+                  'size': 128,
+                  'encoding': 'whole',
+                },
+              },
+              'hash_signature': 'customer-sig',
+            }),
+          );
+        });
+
+        test('throws CodePushException when commit fails', () async {
+          when(() => httpClient.send(any())).thenAnswer(
+            (_) async => http.StreamedResponse(
+              Stream.value(utf8.encode(json.encode(errorResponse))),
+              HttpStatus.conflict,
+            ),
+          );
+
+          await expectLater(
+            codePushClient.commitPatchAssets(
+              appId: appId,
+              patchId: patchId,
+              assets: assets,
+            ),
+            throwsA(
+              isA<CodePushException>().having(
+                (e) => e.statusCode,
+                'statusCode',
+                equals(HttpStatus.conflict),
+              ),
+            ),
+          );
+        });
+      });
+    });
+
     group('createApp', () {
       test('makes the correct request', () async {
         codePushClient
@@ -1899,6 +2524,54 @@ void main() {
         expect(request.hasHeaders(expectedHeaders), isTrue);
       });
 
+      test('sends the link fields when given', () async {
+        codePushClient
+            .createPatch(
+              appId: appId,
+              releaseId: releaseId,
+              metadata: {'foo': 'bar'},
+              platform: ReleasePlatform.ios,
+              linkKey: 'abc123',
+              gitSha: 'abc123',
+              gitDirty: false,
+            )
+            .ignore();
+        final request =
+            verify(() => httpClient.send(captureAny())).captured.single
+                as http.Request;
+        expect(
+          json.decode(request.body),
+          equals({
+            'release_id': releaseId,
+            'metadata': {'foo': 'bar'},
+            'platform': 'ios',
+            'link_key': 'abc123',
+            'git_sha': 'abc123',
+            'git_dirty': false,
+          }),
+        );
+      });
+
+      test('omits the link fields when not given', () async {
+        codePushClient
+            .createPatch(
+              appId: appId,
+              releaseId: releaseId,
+              metadata: {'foo': 'bar'},
+            )
+            .ignore();
+        final request =
+            verify(() => httpClient.send(captureAny())).captured.single
+                as http.Request;
+        expect(
+          json.decode(request.body),
+          equals({
+            'release_id': releaseId,
+            'metadata': {'foo': 'bar'},
+          }),
+        );
+      });
+
       test('throws an exception if the http request fails (unknown)', () async {
         when(() => httpClient.send(any())).thenAnswer(
           (_) async => http.StreamedResponse(
@@ -2009,6 +2682,99 @@ void main() {
         expect(request.url, equals(v1('apps/$appId/releases')));
         expect(request.hasHeaders(expectedHeaders), isTrue);
       });
+
+      test(
+        'refuses a server response that omits the requested protocol',
+        () async {
+          final legacyRelease = Release(
+            id: 1,
+            appId: appId,
+            version: version,
+            flutterRevision: flutterRevision,
+            platforms: const {},
+            createdAt: DateTime.utc(2026),
+            updatedAt: DateTime.utc(2026),
+          ).toJson()..remove('selection_protocol');
+          when(() => httpClient.send(any())).thenAnswer(
+            (_) async => http.StreamedResponse(
+              Stream.value(
+                utf8.encode(json.encode({'release': legacyRelease})),
+              ),
+              HttpStatus.created,
+            ),
+          );
+
+          await expectLater(
+            codePushClient.createRelease(
+              appId: appId,
+              version: version,
+              flutterRevision: flutterRevision,
+              selectionProtocol: 3,
+            ),
+            throwsA(
+              isA<CodePushException>().having(
+                (error) => error.message,
+                'message',
+                contains('requires protocol 3'),
+              ),
+            ),
+          );
+        },
+      );
+
+      test(
+        'sends patch groups with the installed selection protocol',
+        () async {
+          final expectedRelease = Release(
+            id: 1,
+            appId: appId,
+            version: version,
+            flutterRevision: flutterRevision,
+            flutterVersion: flutterVersion,
+            displayName: displayName,
+            platforms: const {},
+            createdAt: DateTime.utc(2026),
+            updatedAt: DateTime.utc(2026),
+            selectionProtocol: 3,
+            patchGroups: const ['supported', 'v1.0'],
+          );
+          when(() => httpClient.send(any())).thenAnswer(
+            (_) async => http.StreamedResponse(
+              Stream.value(
+                utf8.encode(
+                  json.encode(
+                    CreateReleaseResponse(release: expectedRelease).toJson(),
+                  ),
+                ),
+              ),
+              HttpStatus.created,
+            ),
+          );
+
+          final release = await codePushClient.createRelease(
+            appId: appId,
+            version: version,
+            flutterRevision: flutterRevision,
+            flutterVersion: flutterVersion,
+            displayName: displayName,
+            selectionProtocol: 3,
+            patchGroups: const ['supported', 'v1.0'],
+          );
+
+          expect(release.selectionProtocol, 3);
+          expect(release.patchGroups, equals(['supported', 'v1.0']));
+          final request =
+              verify(() => httpClient.send(captureAny())).captured.single
+                  as http.Request;
+          expect(
+            json.decode(request.body),
+            allOf(
+              containsPair('selection_protocol', 3),
+              containsPair('patch_groups', ['supported', 'v1.0']),
+            ),
+          );
+        },
+      );
 
       test('throws an exception if the http request fails (unknown)', () async {
         when(() => httpClient.send(any())).thenAnswer(
@@ -2136,6 +2902,159 @@ void main() {
       });
     });
 
+    group('createBuildRun', () {
+      const appId = 'test-app-id';
+      final request = CreateBuildRunRequest(
+        runId: 'run-id',
+        command: BuildRunCommand.patch,
+        platform: ReleasePlatform.ios,
+        outcome: BuildRunOutcome.failed,
+        reason: BuildRunFailureReason.linkPercentage,
+        releaseId: 1,
+        startedAt: DateTime.utc(2026, 11, 10),
+        durationMs: 1000,
+        dryRun: false,
+      );
+
+      test('posts the run to the app', () async {
+        when(() => httpClient.send(any())).thenAnswer(
+          (_) async => http.StreamedResponse(
+            Stream.value(
+              utf8.encode(
+                json.encode({
+                  'id': 7,
+                  'artifact_uploads': [
+                    {
+                      'id': 3,
+                      'kind': 'debug_bundle',
+                      'shared_by': 'flag',
+                      'upload_url': 'https://storage.example/session',
+                    },
+                  ],
+                }),
+              ),
+            ),
+            HttpStatus.created,
+          ),
+        );
+
+        final response = await codePushClient.createBuildRun(
+          appId: appId,
+          request: request,
+        );
+
+        expect(
+          response,
+          equals(
+            CreateBuildRunResponse(
+              id: 7,
+              artifactUploads: [
+                RunArtifactUpload(
+                  id: 3,
+                  kind: RunArtifactKind.debugBundle,
+                  sharedBy: RunArtifactSharedBy.flag,
+                  uploadUrl: Uri.parse('https://storage.example/session'),
+                ),
+              ],
+            ),
+          ),
+        );
+
+        final sent =
+            verify(() => httpClient.send(captureAny())).captured.single
+                as http.Request;
+        expect(sent.method, equals('POST'));
+        expect(sent.url, equals(v1('apps/$appId/runs')));
+        expect(sent.hasHeaders(expectedHeaders), isTrue);
+        expect(json.decode(sent.body), equals(request.toJson()));
+      });
+
+      test('throws a CodePushException when the server refuses', () async {
+        when(() => httpClient.send(any())).thenAnswer(
+          (_) async =>
+              http.StreamedResponse(const Stream.empty(), HttpStatus.forbidden),
+        );
+
+        await expectLater(
+          codePushClient.createBuildRun(appId: appId, request: request),
+          throwsA(isA<CodePushException>()),
+        );
+      });
+    });
+
+    group('updateBuildRun', () {
+      const appId = 'test-app-id';
+
+      test('links the run to the release', () async {
+        when(() => httpClient.send(any())).thenAnswer(
+          (_) async => http.StreamedResponse(
+            const Stream.empty(),
+            HttpStatus.noContent,
+          ),
+        );
+
+        await codePushClient.updateBuildRun(
+          appId: appId,
+          runId: 7,
+          releaseId: 42,
+        );
+
+        final sent =
+            verify(() => httpClient.send(captureAny())).captured.single
+                as http.Request;
+        expect(sent.method, equals('PATCH'));
+        expect(sent.url, equals(v1('apps/$appId/runs/7')));
+        expect(sent.hasHeaders(expectedHeaders), isTrue);
+        expect(json.decode(sent.body), equals({'release_id': 42}));
+      });
+
+      test('throws a CodePushException when the server refuses', () async {
+        when(() => httpClient.send(any())).thenAnswer(
+          (_) async =>
+              http.StreamedResponse(const Stream.empty(), HttpStatus.conflict),
+        );
+
+        await expectLater(
+          codePushClient.updateBuildRun(appId: appId, runId: 7, releaseId: 42),
+          throwsA(isA<CodePushException>()),
+        );
+      });
+    });
+
+    group('uploadRunArtifact', () {
+      test('puts the file to the upload session', () async {
+        final dir = Directory.systemTemp.createTempSync();
+        addTearDown(() => dir.deleteSync(recursive: true));
+        final file = File('${dir.path}/patch-debug.zip')
+          ..writeAsBytesSync([1, 2, 3]);
+        final upload = RunArtifactUpload(
+          id: 3,
+          kind: RunArtifactKind.debugBundle,
+          sharedBy: RunArtifactSharedBy.setting,
+          uploadUrl: Uri.parse('https://storage.example/session'),
+        );
+        when(() => httpClient.send(any())).thenAnswer(
+          (_) async =>
+              http.StreamedResponse(const Stream.empty(), HttpStatus.ok),
+        );
+
+        await codePushClient.uploadRunArtifact(
+          upload: upload,
+          path: file.path,
+        );
+
+        final sent =
+            verify(() => httpClient.send(captureAny())).captured.single
+                as http.Request;
+        expect(sent.method, equals('PUT'));
+        expect(sent.url, equals(upload.uploadUrl));
+        expect(sent.headers['content-range'], equals('bytes 0-2/3'));
+        expect(sent.followRedirects, isFalse);
+        expect(sent.headers.containsKey('x-custom-header'), isFalse);
+        expect(sent.bodyBytes, equals([1, 2, 3]));
+      });
+    });
+
     group('updateReleaseStatus', () {
       const appId = 'test-app-id';
       const releaseId = 42;
@@ -2197,6 +3116,33 @@ void main() {
             status: ReleaseStatus.active,
           ),
           completes,
+        );
+      });
+
+      test('sends patch groups with the registered architectures', () async {
+        when(() => httpClient.send(any())).thenAnswer(
+          (_) async =>
+              http.StreamedResponse(const Stream.empty(), HttpStatus.noContent),
+        );
+
+        await codePushClient.updateReleaseStatus(
+          appId: appId,
+          releaseId: releaseId,
+          platform: platform,
+          status: ReleaseStatus.active,
+          selectionArches: const ['aarch64'],
+          patchGroups: const ['supported'],
+        );
+
+        final request =
+            verify(() => httpClient.send(captureAny())).captured.single
+                as http.Request;
+        expect(
+          json.decode(request.body),
+          allOf(
+            containsPair('selection_arches', ['aarch64']),
+            containsPair('patch_groups', ['supported']),
+          ),
         );
       });
     });
@@ -2319,6 +3265,88 @@ void main() {
           codePushClient.updateApp(appId: appId, displayName: displayName),
           completes,
         );
+      });
+    });
+
+    group('archiveApp', () {
+      test('makes the correct request', () async {
+        codePushClient.archiveApp(appId: appId).ignore();
+        final request =
+            verify(() => httpClient.send(captureAny())).captured.single
+                as http.Request;
+        expect(request.method, equals('POST'));
+        expect(request.url, equals(v1('apps/$appId/archive')));
+        expect(request.hasHeaders(expectedHeaders), isTrue);
+      });
+
+      test('throws an exception if the http request fails', () async {
+        when(() => httpClient.send(any())).thenAnswer(
+          (_) async => http.StreamedResponse(
+            Stream.value(utf8.encode(json.encode(errorResponse.toJson()))),
+            HttpStatus.failedDependency,
+          ),
+        );
+
+        expect(
+          codePushClient.archiveApp(appId: appId),
+          throwsA(
+            isA<CodePushException>().having(
+              (e) => e.message,
+              'message',
+              errorResponse.message,
+            ),
+          ),
+        );
+      });
+
+      test('completes when request succeeds', () async {
+        when(() => httpClient.send(any())).thenAnswer(
+          (_) async =>
+              http.StreamedResponse(const Stream.empty(), HttpStatus.noContent),
+        );
+
+        await expectLater(codePushClient.archiveApp(appId: appId), completes);
+      });
+    });
+
+    group('unarchiveApp', () {
+      test('makes the correct request', () async {
+        codePushClient.unarchiveApp(appId: appId).ignore();
+        final request =
+            verify(() => httpClient.send(captureAny())).captured.single
+                as http.Request;
+        expect(request.method, equals('POST'));
+        expect(request.url, equals(v1('apps/$appId/unarchive')));
+        expect(request.hasHeaders(expectedHeaders), isTrue);
+      });
+
+      test('throws an exception if the http request fails', () async {
+        when(() => httpClient.send(any())).thenAnswer(
+          (_) async => http.StreamedResponse(
+            Stream.value(utf8.encode(json.encode(errorResponse.toJson()))),
+            HttpStatus.failedDependency,
+          ),
+        );
+
+        expect(
+          codePushClient.unarchiveApp(appId: appId),
+          throwsA(
+            isA<CodePushException>().having(
+              (e) => e.message,
+              'message',
+              errorResponse.message,
+            ),
+          ),
+        );
+      });
+
+      test('completes when request succeeds', () async {
+        when(() => httpClient.send(any())).thenAnswer(
+          (_) async =>
+              http.StreamedResponse(const Stream.empty(), HttpStatus.noContent),
+        );
+
+        await expectLater(codePushClient.unarchiveApp(appId: appId), completes);
       });
     });
 
@@ -2743,6 +3771,161 @@ void main() {
       });
     });
 
+    group('getReleaseProduction', () {
+      const releaseId = 42;
+      const production = ReleaseProduction(
+        ios: ReleasePlatformProduction(
+          setting: 'automatic',
+          source: 'app_store',
+        ),
+        android: ReleasePlatformProduction(setting: 'not_production'),
+      );
+
+      test('makes the correct request', () async {
+        codePushClient
+            .getReleaseProduction(appId: appId, releaseId: releaseId)
+            .ignore();
+        final request =
+            verify(() => httpClient.send(captureAny())).captured.single
+                as http.BaseRequest;
+        expect(request.method, equals('GET'));
+        expect(
+          request.url,
+          equals(v1('apps/$appId/releases/$releaseId/production')),
+        );
+        expect(request.hasHeaders(expectedHeaders), isTrue);
+      });
+
+      test('throws CodePushForbiddenException on 403', () async {
+        when(() => httpClient.send(any())).thenAnswer(
+          (_) async => http.StreamedResponse(
+            Stream.value(utf8.encode(json.encode(errorResponse.toJson()))),
+            HttpStatus.forbidden,
+          ),
+        );
+
+        expect(
+          codePushClient.getReleaseProduction(
+            appId: appId,
+            releaseId: releaseId,
+          ),
+          throwsA(isA<CodePushForbiddenException>()),
+        );
+      });
+
+      test('returns the production answer on success', () async {
+        when(() => httpClient.send(any())).thenAnswer(
+          (_) async => http.StreamedResponse(
+            Stream.value(utf8.encode(json.encode(production.toJson()))),
+            HttpStatus.ok,
+          ),
+        );
+
+        await expectLater(
+          codePushClient.getReleaseProduction(
+            appId: appId,
+            releaseId: releaseId,
+          ),
+          completion(equals(production)),
+        );
+      });
+    });
+
+    group('setReleasePlatformProduction', () {
+      const releaseId = 42;
+      const answer = ReleasePlatformProduction(
+        setting: 'production',
+        source: 'user',
+      );
+
+      test('makes the correct request', () async {
+        codePushClient
+            .setReleasePlatformProduction(
+              appId: appId,
+              releaseId: releaseId,
+              platform: ReleasePlatform.android,
+              setting: ReleaseProductionSetting.production,
+            )
+            .ignore();
+        final request =
+            verify(() => httpClient.send(captureAny())).captured.single
+                as http.Request;
+        expect(request.method, equals('PUT'));
+        expect(
+          request.url,
+          equals(v1('apps/$appId/releases/$releaseId/production/android')),
+        );
+        expect(request.hasHeaders(expectedHeaders), isTrue);
+        expect(
+          json.decode(request.body),
+          equals({'setting': 'production'}),
+        );
+      });
+
+      test('throws CodePushForbiddenException on 403', () async {
+        when(() => httpClient.send(any())).thenAnswer(
+          (_) async => http.StreamedResponse(
+            Stream.value(utf8.encode(json.encode(errorResponse.toJson()))),
+            HttpStatus.forbidden,
+          ),
+        );
+
+        expect(
+          codePushClient.setReleasePlatformProduction(
+            appId: appId,
+            releaseId: releaseId,
+            platform: ReleasePlatform.android,
+            setting: ReleaseProductionSetting.production,
+          ),
+          throwsA(
+            isA<CodePushForbiddenException>().having(
+              (e) => e.message,
+              'message',
+              errorResponse.message,
+            ),
+          ),
+        );
+      });
+
+      test('throws CodePushNotFoundException on 404', () async {
+        when(() => httpClient.send(any())).thenAnswer(
+          (_) async => http.StreamedResponse(
+            Stream.value(utf8.encode(json.encode(errorResponse.toJson()))),
+            HttpStatus.notFound,
+          ),
+        );
+
+        expect(
+          codePushClient.setReleasePlatformProduction(
+            appId: appId,
+            releaseId: releaseId,
+            platform: ReleasePlatform.ios,
+            setting: ReleaseProductionSetting.automatic,
+          ),
+          throwsA(isA<CodePushNotFoundException>()),
+        );
+      });
+
+      test('returns the platform answer on success', () async {
+        when(() => httpClient.send(any())).thenAnswer(
+          (_) async => http.StreamedResponse(
+            Stream.value(utf8.encode(json.encode(answer.toJson()))),
+            HttpStatus.ok,
+          ),
+        );
+
+        await expectLater(
+          codePushClient.setReleasePlatformProduction(
+            appId: appId,
+            releaseId: releaseId,
+            platform: ReleasePlatform.android,
+            setting: ReleaseProductionSetting.production,
+          ),
+          completion(equals(answer)),
+        );
+      });
+    });
+
     group('getApp', () {
       final app = AppMetadata(
         appId: 'app-id',
@@ -2853,14 +4036,26 @@ void main() {
     });
 
     group('getApps', () {
-      test('makes the correct request', () async {
-        codePushClient.getApps().ignore();
-        final request =
-            verify(() => httpClient.send(captureAny())).captured.single
-                as http.BaseRequest;
-        expect(request.method, equals('GET'));
-        expect(request.url, equals(v1('apps')));
-        expect(request.hasHeaders(expectedHeaders), isTrue);
+      group('makes the correct request', () {
+        test('when includeArchived is not specified', () async {
+          codePushClient.getApps().ignore();
+          final request =
+              verify(() => httpClient.send(captureAny())).captured.single
+                  as http.BaseRequest;
+          expect(request.method, equals('GET'));
+          expect(request.url, equals(v1('apps')));
+          expect(request.hasHeaders(expectedHeaders), isTrue);
+        });
+
+        test('when includeArchived is true', () async {
+          codePushClient.getApps(includeArchived: true).ignore();
+          final request =
+              verify(() => httpClient.send(captureAny())).captured.single
+                  as http.BaseRequest;
+          expect(request.method, equals('GET'));
+          expect(request.url, equals(v1('apps?includeArchived=true')));
+          expect(request.hasHeaders(expectedHeaders), isTrue);
+        });
       });
 
       test('throws an exception if the http request fails (unknown)', () async {
@@ -3447,10 +4642,90 @@ void main() {
             .ignore();
         final request =
             verify(() => httpClient.send(captureAny())).captured.single
-                as http.BaseRequest;
+                as http.Request;
         expect(request.method, equals('POST'));
         expect(request.url, equals(v1('apps/$appId/patches/promote')));
         expect(request.hasHeaders(expectedHeaders), isTrue);
+        expect(
+          json.decode(request.body),
+          equals({'patch_id': patchId, 'channel_id': channelId}),
+        );
+      });
+
+      test('sends rollout_percentage when given', () async {
+        codePushClient
+            .promotePatch(
+              appId: appId,
+              patchId: patchId,
+              channelId: channelId,
+              rolloutPercentage: 12.5,
+            )
+            .ignore();
+        final request =
+            verify(() => httpClient.send(captureAny())).captured.single
+                as http.Request;
+        expect(
+          json.decode(request.body),
+          equals({
+            'patch_id': patchId,
+            'channel_id': channelId,
+            'rollout_percentage': 12.5,
+          }),
+        );
+      });
+
+      test('sends the timed rollout schedule when given', () async {
+        codePushClient
+            .promotePatch(
+              appId: appId,
+              patchId: patchId,
+              channelId: channelId,
+              rolloutSteps: const [
+                RolloutStep(percentage: 1, durationMinutes: 240),
+                RolloutStep(percentage: 100),
+              ],
+              rolloutPauseWeekends: true,
+              rolloutTimezone: 'America/New_York',
+            )
+            .ignore();
+        final request =
+            verify(() => httpClient.send(captureAny())).captured.single
+                as http.Request;
+        expect(
+          json.decode(request.body),
+          equals({
+            'patch_id': patchId,
+            'channel_id': channelId,
+            'rollout_steps': [
+              {'percentage': 1, 'duration_minutes': 240},
+              {'percentage': 100},
+            ],
+            'rollout_pause_weekends': true,
+            'rollout_timezone': 'America/New_York',
+          }),
+        );
+      });
+
+      test('sends platforms when given', () async {
+        codePushClient
+            .promotePatch(
+              appId: appId,
+              patchId: patchId,
+              channelId: channelId,
+              platforms: [ReleasePlatform.android],
+            )
+            .ignore();
+        final request =
+            verify(() => httpClient.send(captureAny())).captured.single
+                as http.Request;
+        expect(
+          json.decode(request.body),
+          equals({
+            'patch_id': patchId,
+            'channel_id': channelId,
+            'platforms': ['android'],
+          }),
+        );
       });
 
       test('throws an exception if the http request fails (unknown)', () async {
@@ -3529,6 +4804,123 @@ void main() {
       });
     });
 
+    group('setPatchRollout', () {
+      const releaseId = 7;
+      const patchId = 11;
+
+      Future<void> setPatchRollout() => codePushClient.setPatchRollout(
+        appId: appId,
+        releaseId: releaseId,
+        patchId: patchId,
+        request: const SetPatchRolloutPercentageRequest(rolloutPercentage: 50),
+      );
+
+      test('makes the correct request', () async {
+        when(() => httpClient.send(any())).thenAnswer(
+          (_) async => http.StreamedResponse(
+            const Stream.empty(),
+            HttpStatus.noContent,
+          ),
+        );
+
+        await setPatchRollout();
+
+        final request =
+            verify(() => httpClient.send(captureAny())).captured.single
+                as http.Request;
+        expect(request.method, equals('PUT'));
+        expect(
+          request.url,
+          equals(
+            v1('apps/$appId/releases/$releaseId/patches/$patchId/rollout'),
+          ),
+        );
+        expect(request.hasHeaders(expectedHeaders), isTrue);
+        expect(
+          json.decode(request.body),
+          equals({'rollout_percentage': 50}),
+        );
+      });
+
+      test('sends the timed rollout schedule when given', () async {
+        when(() => httpClient.send(any())).thenAnswer(
+          (_) async => http.StreamedResponse(
+            const Stream.empty(),
+            HttpStatus.noContent,
+          ),
+        );
+
+        await codePushClient.setPatchRollout(
+          appId: appId,
+          releaseId: releaseId,
+          patchId: patchId,
+          request: const SetPatchRolloutScheduleRequest(
+            rolloutSteps: [
+              RolloutStep(percentage: 10, durationMinutes: 720),
+              RolloutStep(percentage: 100),
+            ],
+            rolloutPauseWeekends: true,
+            rolloutTimezone: 'America/New_York',
+          ),
+        );
+
+        final request =
+            verify(() => httpClient.send(captureAny())).captured.single
+                as http.Request;
+        expect(
+          json.decode(request.body),
+          equals({
+            'rollout_steps': [
+              {'percentage': 10, 'duration_minutes': 720},
+              {'percentage': 100},
+            ],
+            'rollout_pause_weekends': true,
+            'rollout_timezone': 'America/New_York',
+          }),
+        );
+      });
+
+      test('throws an exception if the http request fails (unknown)', () async {
+        when(() => httpClient.send(any())).thenAnswer(
+          (_) async => http.StreamedResponse(
+            const Stream.empty(),
+            HttpStatus.badRequest,
+          ),
+        );
+
+        expect(
+          setPatchRollout(),
+          throwsA(
+            isA<CodePushException>().having(
+              (e) => e.message,
+              'message',
+              CodePushClient.unknownErrorMessageFor(HttpStatus.badRequest),
+            ),
+          ),
+        );
+      });
+
+      test('throws a conflict exception on 409', () async {
+        when(() => httpClient.send(any())).thenAnswer(
+          (_) async => http.StreamedResponse(
+            Stream.value(utf8.encode(json.encode(errorResponse.toJson()))),
+            HttpStatus.conflict,
+          ),
+        );
+
+        expect(
+          setPatchRollout(),
+          throwsA(
+            isA<CodePushConflictException>().having(
+              (e) => e.message,
+              'message',
+              errorResponse.message,
+            ),
+          ),
+        );
+      });
+    });
+
     group('rollbackPatch', () {
       const releaseId = 7;
       const patchId = 11;
@@ -3558,6 +4950,48 @@ void main() {
           ),
         );
         expect(request.hasHeaders(expectedHeaders), isTrue);
+      });
+
+      test('sends no body without platforms', () async {
+        when(() => httpClient.send(any())).thenAnswer(
+          (_) async =>
+              http.StreamedResponse(const Stream.empty(), HttpStatus.noContent),
+        );
+
+        await codePushClient.rollbackPatch(
+          appId: appId,
+          releaseId: releaseId,
+          patchId: patchId,
+        );
+
+        final request =
+            verify(() => httpClient.send(captureAny())).captured.single
+                as http.Request;
+        expect(request.body, isEmpty);
+      });
+
+      test('sends platforms when given', () async {
+        when(() => httpClient.send(any())).thenAnswer(
+          (_) async =>
+              http.StreamedResponse(const Stream.empty(), HttpStatus.noContent),
+        );
+
+        await codePushClient.rollbackPatch(
+          appId: appId,
+          releaseId: releaseId,
+          patchId: patchId,
+          platforms: [ReleasePlatform.ios],
+        );
+
+        final request =
+            verify(() => httpClient.send(captureAny())).captured.single
+                as http.Request;
+        expect(
+          json.decode(request.body),
+          equals({
+            'platforms': ['ios'],
+          }),
+        );
       });
 
       test('returns false on 304 Not Modified (idempotent)', () async {
@@ -3677,6 +5111,48 @@ void main() {
           ),
         );
         expect(request.hasHeaders(expectedHeaders), isTrue);
+      });
+
+      test('sends no body without platforms', () async {
+        when(() => httpClient.send(any())).thenAnswer(
+          (_) async =>
+              http.StreamedResponse(const Stream.empty(), HttpStatus.noContent),
+        );
+
+        await codePushClient.rollforwardPatch(
+          appId: appId,
+          releaseId: releaseId,
+          patchId: patchId,
+        );
+
+        final request =
+            verify(() => httpClient.send(captureAny())).captured.single
+                as http.Request;
+        expect(request.body, isEmpty);
+      });
+
+      test('sends platforms when given', () async {
+        when(() => httpClient.send(any())).thenAnswer(
+          (_) async =>
+              http.StreamedResponse(const Stream.empty(), HttpStatus.noContent),
+        );
+
+        await codePushClient.rollforwardPatch(
+          appId: appId,
+          releaseId: releaseId,
+          patchId: patchId,
+          platforms: [ReleasePlatform.ios],
+        );
+
+        final request =
+            verify(() => httpClient.send(captureAny())).captured.single
+                as http.Request;
+        expect(
+          json.decode(request.body),
+          equals({
+            'platforms': ['ios'],
+          }),
+        );
       });
 
       test('returns false on 304 Not Modified (idempotent)', () async {
@@ -4298,6 +5774,28 @@ void main() {
       );
       const accountPath =
           'organizations/$organizationId/service-accounts/$serviceAccountId';
+      const ruleRequest = CreateServiceAccountTrustRuleRequest(
+        provider: TrustRuleProvider.github,
+        repositoryOwner: 'acme',
+        repositoryName: 'app',
+        workflowPath: '.github/workflows/release.yml',
+        refPattern: 'refs/heads/main',
+      );
+      final rule = ServiceAccountTrustRule(
+        id: 7,
+        provider: TrustRuleProvider.github,
+        createdAt: DateTime.utc(2026, 10),
+        createdByUserId: null,
+        lastUsedAt: null,
+        github: const GithubTrustRule(
+          repositoryOwner: 'acme',
+          repositoryOwnerId: 1,
+          repositoryName: 'app',
+          workflowPath: '.github/workflows/release.yml',
+          environment: null,
+          refPattern: 'refs/heads/main',
+        ),
+      );
 
       void respondWith(Object? body, int status) {
         when(() => httpClient.send(any())).thenAnswer(
@@ -4446,6 +5944,60 @@ void main() {
         expect(keys, [key]);
       });
 
+      test('getServiceAccountTrustRules lists the rules', () async {
+        respondWith(
+          GetServiceAccountTrustRulesResponse(trustRules: [rule]).toJson(),
+          HttpStatus.ok,
+        );
+        late List<ServiceAccountTrustRule> rules;
+        final request = await sentRequest(
+          () async => rules = await codePushClient.getServiceAccountTrustRules(
+            organizationId: organizationId,
+            serviceAccountId: serviceAccountId,
+          ),
+        );
+        expect(request.method, 'GET');
+        expect(request.url, v1('$accountPath/trust-rules'));
+        expect(rules, [rule]);
+      });
+
+      test('createServiceAccountTrustRule sends a flat body', () async {
+        respondWith(rule.toJson(), HttpStatus.created);
+        late ServiceAccountTrustRule created;
+        final request = await sentRequest(
+          () async =>
+              created = await codePushClient.createServiceAccountTrustRule(
+                organizationId: organizationId,
+                serviceAccountId: serviceAccountId,
+                rule: ruleRequest,
+              ),
+        );
+        expect(request.method, 'POST');
+        expect(request.url, v1('$accountPath/trust-rules'));
+        expect(json.decode(request.body), {
+          'provider': 'github',
+          'repository_owner': 'acme',
+          'repository_name': 'app',
+          'workflow_path': '.github/workflows/release.yml',
+          'environment': null,
+          'ref_pattern': 'refs/heads/main',
+        });
+        expect(created, rule);
+      });
+
+      test('deleteServiceAccountTrustRule deletes the rule', () async {
+        respondWith(null, HttpStatus.noContent);
+        final request = await sentRequest(
+          () => codePushClient.deleteServiceAccountTrustRule(
+            organizationId: organizationId,
+            serviceAccountId: serviceAccountId,
+            ruleId: 7,
+          ),
+        );
+        expect(request.method, 'DELETE');
+        expect(request.url, v1('$accountPath/trust-rules/7'));
+      });
+
       test('revokeServiceAccountKey deletes the key', () async {
         respondWith(null, HttpStatus.noContent);
         final request = await sentRequest(
@@ -4527,6 +6079,404 @@ void main() {
           );
         });
       });
+    });
+
+    group('enterprises', () {
+      const enterpriseId = 7;
+
+      void respond(Object? body, int status) {
+        when(() => httpClient.send(any())).thenAnswer(
+          (_) async => http.StreamedResponse(
+            body == null
+                ? const Stream.empty()
+                : Stream.value(utf8.encode(json.encode(body))),
+            status,
+          ),
+        );
+      }
+
+      void respondPages(List<Map<String, dynamic>> pages) {
+        var call = 0;
+        when(() => httpClient.send(any())).thenAnswer(
+          (_) async => http.StreamedResponse(
+            Stream.value(utf8.encode(json.encode(pages[call++]))),
+            HttpStatus.ok,
+          ),
+        );
+      }
+
+      List<http.Request> requests() => verify(
+        () => httpClient.send(captureAny()),
+      ).captured.cast<http.Request>();
+
+      final failsWithServerMessage = throwsA(
+        isA<CodePushException>().having(
+          (e) => e.message,
+          'message',
+          errorResponse.message,
+        ),
+      );
+
+      const membership = {'id': 7, 'name': 'Acme', 'role': 'admin'};
+      const team = {
+        'id': 42,
+        'name': 'Mobile',
+        'member_count': 3,
+        'app_count': 1,
+        'default_role': null,
+        'apps': [
+          {'id': 'app-1', 'display_name': 'Acme App'},
+        ],
+      };
+      const member = {
+        'user_id': 9,
+        'email': 'bob@acme.com',
+        'display_name': 'Bob',
+        'kind': 'user',
+        'role': 'member',
+        'teams': [
+          {'team_id': 42, 'role': 'developer'},
+        ],
+        'app_grants': <Object>[],
+        'sign_in_method': null,
+        'signed_in_at': null,
+        'last_active_at': null,
+        'removed_at': null,
+        'removed_by_email': null,
+      };
+
+      group('getEnterprises', () {
+        test('follows every page', () async {
+          respondPages([
+            {
+              'enterprises': [membership],
+              'total_count': 2,
+              'next_cursor': 'c2',
+            },
+            {
+              'enterprises': [membership],
+              'total_count': 2,
+            },
+          ]);
+          final enterprises = await codePushClient.getEnterprises();
+          expect(enterprises.map((e) => e.role), [
+            EnterpriseRole.admin,
+            EnterpriseRole.admin,
+          ]);
+          final urls = requests().map((r) => r.url).toList();
+          expect(urls[0].path, endsWith('/api/v1/enterprises'));
+          expect(urls[0].queryParameters, {'per_page': '100'});
+          expect(urls[1].queryParameters, {'per_page': '100', 'cursor': 'c2'});
+        });
+
+        test('stops on an empty page that carries a cursor', () async {
+          respond({
+            'enterprises': <Object>[],
+            'total_count': 0,
+            'next_cursor': 'again',
+          }, HttpStatus.ok);
+          await expectLater(
+            codePushClient.getEnterprises(),
+            completion(isEmpty),
+          );
+          expect(requests(), hasLength(1));
+        });
+
+        test('throws on failure', () {
+          respond(errorResponse.toJson(), HttpStatus.forbidden);
+          expect(codePushClient.getEnterprises(), failsWithServerMessage);
+        });
+      });
+
+      group('getEnterprise', () {
+        test('returns the enterprise', () async {
+          respond({
+            'id': 7,
+            'name': 'Acme',
+            'domains': ['acme.com'],
+          }, HttpStatus.ok);
+          final enterprise = await codePushClient.getEnterprise(
+            enterpriseId: enterpriseId,
+          );
+          expect(enterprise.domains, ['acme.com']);
+          expect(requests().single.url, v1('enterprises/7'));
+        });
+
+        test('throws on failure', () {
+          respond(errorResponse.toJson(), HttpStatus.notFound);
+          expect(
+            codePushClient.getEnterprise(enterpriseId: enterpriseId),
+            failsWithServerMessage,
+          );
+        });
+      });
+
+      test('getEnterpriseOrganizations returns every organization', () async {
+        respond({
+          'organizations': [team],
+          'total_count': 1,
+        }, HttpStatus.ok);
+        final organizations = await codePushClient.getEnterpriseOrganizations(
+          enterpriseId: enterpriseId,
+        );
+        expect(organizations.single.memberCount, 3);
+        expect(
+          requests().single.url.path,
+          endsWith('enterprises/7/organizations'),
+        );
+      });
+
+      test('getEnterpriseApps returns every app', () async {
+        respond({
+          'apps': [
+            {
+              'organization_id': 42,
+              'organization_name': 'Mobile',
+              'app_id': 'app-1',
+              'app_display_name': 'Acme App',
+            },
+          ],
+          'total_count': 1,
+        }, HttpStatus.ok);
+        final apps = await codePushClient.getEnterpriseApps(
+          enterpriseId: enterpriseId,
+        );
+        expect(apps.single.appId, 'app-1');
+        expect(requests().single.url.path, endsWith('enterprises/7/apps'));
+      });
+
+      test('getEnterpriseMembers returns the directory', () async {
+        respond({
+          'members': [member],
+          'teams': [team],
+          'apps': <Object>[],
+          'member_count': 1,
+          'removed_count': 0,
+          'total_count': 1,
+        }, HttpStatus.ok);
+        final members = await codePushClient.getEnterpriseMembers(
+          enterpriseId: enterpriseId,
+        );
+        expect(members.single.email, 'bob@acme.com');
+        expect(requests().single.url.path, endsWith('enterprises/7/members'));
+      });
+
+      test('getEnterpriseGuests returns the guests', () async {
+        respond({
+          'guests': [
+            {
+              'user_id': 10,
+              'email': 'eve@contractor.com',
+              'display_name': null,
+              'kind': 'user',
+              'outside_guest_policy': true,
+              'teams': <Object>[],
+              'app_grants': <Object>[],
+              'sign_in_method': null,
+              'signed_in_at': null,
+              'last_active_at': null,
+            },
+          ],
+          'teams': <Object>[],
+          'apps': <Object>[],
+          'outside_guest_policy_count': 1,
+          'total_count': 1,
+        }, HttpStatus.ok);
+        final guests = await codePushClient.getEnterpriseGuests(
+          enterpriseId: enterpriseId,
+        );
+        expect(guests.single.outsideGuestPolicy, isTrue);
+        expect(requests().single.url.path, endsWith('enterprises/7/guests'));
+      });
+
+      group('setEnterpriseMemberRole', () {
+        test('patches the role', () async {
+          respond({'user_id': 9, 'role': 'admin'}, HttpStatus.ok);
+          await codePushClient.setEnterpriseMemberRole(
+            enterpriseId: enterpriseId,
+            userId: 9,
+            role: EnterpriseRole.admin,
+          );
+          final request = requests().single;
+          expect(request.method, 'PATCH');
+          expect(request.url, v1('enterprises/7/members/9'));
+          expect(json.decode(request.body), {'role': 'admin'});
+        });
+
+        test('throws on failure', () {
+          respond(errorResponse.toJson(), HttpStatus.forbidden);
+          expect(
+            codePushClient.setEnterpriseMemberRole(
+              enterpriseId: enterpriseId,
+              userId: 9,
+              role: EnterpriseRole.admin,
+            ),
+            failsWithServerMessage,
+          );
+        });
+      });
+
+      test('getEnterpriseServiceAccounts returns every account', () async {
+        respond({
+          'service_accounts': [
+            {
+              'user_id': 11,
+              'name': 'ci',
+              // An account the enterprise owns directly has no team.
+              'team_id': null,
+              'role': 'developer',
+              'created_at': '2026-10-01T00:00:00.000Z',
+              'last_auth_at': null,
+              'created_by_email': null,
+            },
+          ],
+          'teams': [team],
+          'apps': <Object>[],
+          'total_count': 1,
+        }, HttpStatus.ok);
+        final accounts = await codePushClient.getEnterpriseServiceAccounts(
+          enterpriseId: enterpriseId,
+        );
+        expect(accounts.single.userId, 11);
+        expect(
+          requests().single.url.path,
+          endsWith('enterprises/7/service-accounts'),
+        );
+      });
+
+      group('getEnterpriseAuditLogs', () {
+        test('sends the filters', () async {
+          respond({'data': <Object>[]}, HttpStatus.ok);
+          await codePushClient.getEnterpriseAuditLogs(
+            enterpriseId: enterpriseId,
+            perPage: 50,
+            cursor: 'c2',
+            order: AuditLogOrder.asc,
+            startDate: DateTime.utc(2026, 10),
+            appId: 'app-1',
+            actorId: 9,
+            operation: 'app.create',
+          );
+          final url = requests().single.url;
+          expect(url.path, endsWith('enterprises/7/audit-logs'));
+          expect(url.queryParameters, {
+            'per_page': '50',
+            'cursor': 'c2',
+            'order': 'asc',
+            'startDate': '2026-10-01T00:00:00.000Z',
+            'appId': 'app-1',
+            'actorId': '9',
+            'operation': 'app.create',
+          });
+        });
+
+        test('sends no query without filters', () async {
+          respond({'data': <Object>[]}, HttpStatus.ok);
+          await codePushClient.getEnterpriseAuditLogs(
+            enterpriseId: enterpriseId,
+          );
+          expect(requests().single.url, v1('enterprises/7/audit-logs'));
+        });
+
+        // An event above any organization, such as the enterprise's own
+        // creation, belongs to the enterprise alone and has no tenant_uid.
+        test('reads an entry with no organization', () async {
+          respond({
+            'data': [
+              {
+                'class_uid': 6003,
+                'category_uid': 6,
+                'activity_id': 1,
+                'type_uid': 600301,
+                'time': 1792500000000,
+                'severity_id': 1,
+                'status_id': 1,
+                'metadata': {
+                  'version': '1.9.0',
+                  'product': {'name': 'Shorebird', 'vendor_name': 'Shorebird'},
+                  'uid': '501',
+                  'log_name': 'audit',
+                },
+                'api': {'operation': 'enterprise.create'},
+                'actor': {
+                  'user': {
+                    'uid': '9',
+                    'email_addr': 'alice@acme.com',
+                    'type_id': 1,
+                    'type': 'User',
+                  },
+                },
+                'src_endpoint': {'name': 'unknown'},
+                'resources': [
+                  {'type': 'enterprise', 'uid': '7'},
+                ],
+                'unmapped': {'enterprise_id': '7'},
+              },
+            ],
+          }, HttpStatus.ok);
+          final page = await codePushClient.getEnterpriseAuditLogs(
+            enterpriseId: enterpriseId,
+          );
+          final entry = page.data.single;
+          expect(entry.metadata.tenantUid, isNull);
+          expect(entry.api.operation, 'enterprise.create');
+        });
+
+        test('throws on failure', () {
+          respond(errorResponse.toJson(), HttpStatus.badRequest);
+          expect(
+            codePushClient.getEnterpriseAuditLogs(enterpriseId: enterpriseId),
+            failsWithServerMessage,
+          );
+        });
+      });
+
+      group('getEnterpriseBilling', () {
+        test('returns the billing', () async {
+          respond({
+            'has_billing_account': false,
+            'plan': null,
+            'position': null,
+          }, HttpStatus.ok);
+          final billing = await codePushClient.getEnterpriseBilling(
+            enterpriseId: enterpriseId,
+          );
+          expect(billing.hasBillingAccount, isFalse);
+          expect(requests().single.url, v1('enterprises/7/billing'));
+        });
+
+        test('throws on failure', () {
+          respond(errorResponse.toJson(), HttpStatus.forbidden);
+          expect(
+            codePushClient.getEnterpriseBilling(enterpriseId: enterpriseId),
+            failsWithServerMessage,
+          );
+        });
+      });
+
+      test(
+        'getEnterpriseBillingOrganizations returns each organization',
+        () async {
+          respond({
+            'organizations': [
+              {
+                'id': 42,
+                'name': 'Mobile',
+                'app_count': 1,
+                'patch_installs': 120,
+              },
+            ],
+            'total_count': 1,
+          }, HttpStatus.ok);
+          final organizations = await codePushClient
+              .getEnterpriseBillingOrganizations(enterpriseId: enterpriseId);
+          expect(organizations.single.patchInstalls, 120);
+          expect(
+            requests().single.url.path,
+            endsWith('enterprises/7/billing/organizations'),
+          );
+        },
+      );
     });
 
     group('getReceivedInvitations', () {
@@ -4671,7 +6621,228 @@ void main() {
       });
     }
 
+    group('getPlan', () {
+      test('throws when the request fails', () async {
+        when(() => httpClient.send(any())).thenAnswer(
+          (_) async => http.StreamedResponse(
+            const Stream.empty(),
+            HttpStatus.failedDependency,
+          ),
+        );
+        expect(codePushClient.getPlan(), throwsA(isA<CodePushException>()));
+      });
+
+      test('returns the plan', () async {
+        final plan = Plan(
+          name: 'Pro',
+          currency: 'usd',
+          basePrice: 2000,
+          baseInstallCount: 50000,
+          patchInstallCredit: 0,
+          patchOverageLimit: null,
+          pricePerOverageInstall: null,
+          currentPeriodStart: DateTime.utc(2026, 12),
+          currentPeriodEnd: DateTime.utc(2027),
+          cancelAtPeriodEnd: false,
+          isTiered: false,
+          isTrial: false,
+          baseStanding: 'paid',
+          overageStanding: 'paid',
+          overageState: 'capped',
+          overageBlockedBy: null,
+          overagePeriodStart: null,
+          overagePeriodEnd: null,
+          features: const [],
+          level: 'pro',
+          minimumReleasesKept: null,
+          maxTeamSize: null,
+          availableRoles: const [Role.owner],
+          billingInterval: 'month',
+          billingIntervalCount: 1,
+          subscriberSince: null,
+          appOverageCentsPerApp: 2000,
+          patchOverageEnabled: true,
+          appOverageEnabled: false,
+          overageSpendCapCents: 50000,
+        );
+        when(() => httpClient.send(any())).thenAnswer(
+          (_) async => http.StreamedResponse(
+            Stream.value(utf8.encode(json.encode(plan.toJson()))),
+            HttpStatus.ok,
+          ),
+        );
+        expect(await codePushClient.getPlan(), equals(plan));
+        final request =
+            verify(() => httpClient.send(captureAny())).captured.single
+                as http.BaseRequest;
+        expect(request.method, equals('GET'));
+        expect(request.url, equals(v1('plan')));
+      });
+    });
+
+    test('getPlan parses an explicit null spend cap', () async {
+      final body = _planJson()..['overage_spend_cap_cents'] = null;
+      when(() => httpClient.send(any())).thenAnswer(
+        (_) async => http.StreamedResponse(
+          Stream.value(utf8.encode(json.encode(body))),
+          HttpStatus.ok,
+        ),
+      );
+      expect((await codePushClient.getPlan()).overageSpendCapCents, isNull);
+    });
+
+    group('updateOverageSettings', () {
+      setUp(() {
+        when(() => httpClient.send(any())).thenAnswer(
+          (_) async =>
+              http.StreamedResponse(const Stream.empty(), HttpStatus.noContent),
+        );
+      });
+
+      test('sends only the settings given', () async {
+        await codePushClient.updateOverageSettings(
+          patchOverageEnabled: true,
+          overageSpendCapCents: 50000,
+        );
+        final request =
+            verify(() => httpClient.send(captureAny())).captured.single
+                as http.Request;
+        expect(request.method, equals('PATCH'));
+        expect(request.url, equals(v1('users/me')));
+        expect(json.decode(request.body), {
+          'patch_overage_enabled': true,
+          'overage_spend_cap_cents': 50000,
+        });
+      });
+
+      test('removes the spend cap', () async {
+        await codePushClient.updateOverageSettings(
+          appOverageEnabled: false,
+          removeOverageSpendCap: true,
+        );
+        final request =
+            verify(() => httpClient.send(captureAny())).captured.single
+                as http.Request;
+        expect(json.decode(request.body), {
+          'app_overage_enabled': false,
+          'remove_overage_spend_cap': true,
+        });
+      });
+
+      test('throws when the request fails', () async {
+        when(() => httpClient.send(any())).thenAnswer(
+          (_) async => http.StreamedResponse(
+            Stream.value(utf8.encode(json.encode(errorResponse.toJson()))),
+            HttpStatus.forbidden,
+          ),
+        );
+        expect(
+          codePushClient.updateOverageSettings(patchOverageEnabled: true),
+          throwsA(isA<CodePushException>()),
+        );
+      });
+    });
+
+    group('createBillingPortalSession', () {
+      final returnUrl = Uri.parse('https://console.shorebird.dev/account/plan');
+
+      setUp(() {
+        when(() => httpClient.send(any())).thenAnswer(
+          (_) async => http.StreamedResponse(
+            Stream.value(
+              utf8.encode(
+                json.encode({'url': 'https://billing.stripe.com/p/session/x'}),
+              ),
+            ),
+            HttpStatus.ok,
+          ),
+        );
+      });
+
+      test('returns the session URL', () async {
+        final url = await codePushClient.createBillingPortalSession(
+          returnUrl: returnUrl,
+        );
+        expect(url, Uri.parse('https://billing.stripe.com/p/session/x'));
+        final request =
+            verify(() => httpClient.send(captureAny())).captured.single
+                as http.Request;
+        expect(request.method, equals('POST'));
+        expect(request.url, equals(v1('users/me/billing/portal')));
+        expect(json.decode(request.body), {'return_url': '$returnUrl'});
+      });
+
+      test('asks for the payment method form', () async {
+        await codePushClient.createBillingPortalSession(
+          returnUrl: returnUrl,
+          paymentMethodUpdate: true,
+        );
+        final request =
+            verify(() => httpClient.send(captureAny())).captured.single
+                as http.Request;
+        expect(json.decode(request.body), {
+          'return_url': '$returnUrl',
+          'flow': 'payment_method_update',
+        });
+      });
+
+      test('throws when the request fails', () async {
+        when(() => httpClient.send(any())).thenAnswer(
+          (_) async => http.StreamedResponse(
+            Stream.value(utf8.encode(json.encode(errorResponse.toJson()))),
+            HttpStatus.conflict,
+          ),
+        );
+        expect(
+          codePushClient.createBillingPortalSession(returnUrl: returnUrl),
+          throwsA(isA<CodePushException>()),
+        );
+      });
+    });
+
     group('getPlanLevel', () {
+      void answerPlan(int status, String code) {
+        when(() => httpClient.send(any())).thenAnswer(
+          (_) async => http.StreamedResponse(
+            Stream.value(
+              utf8.encode(json.encode({'code': code, 'message': 'No billing'})),
+            ),
+            status,
+          ),
+        );
+      }
+
+      test(
+        'treats unavailable self-hosted billing as an unknown level',
+        () async {
+          answerPlan(HttpStatus.notImplemented, 'billing_unavailable');
+          expect(await codePushClient.getPlanLevel(), isNull);
+          await expectLater(
+            codePushClient.getPlan(),
+            throwsA(
+              isA<CodePushException>().having(
+                (e) => e.code,
+                'code',
+                'billing_unavailable',
+              ),
+            ),
+          );
+        },
+      );
+
+      test('propagates unrelated errors and unexpected statuses', () async {
+        for (final (status, code) in [
+          (HttpStatus.notImplemented, 'unsupported'),
+          (HttpStatus.forbidden, 'billing_unavailable'),
+        ]) {
+          answerPlan(status, code);
+          await expectLater(
+            codePushClient.getPlanLevel(),
+            throwsA(isA<CodePushException>()),
+          );
+        }
+      });
+
       group('when request fails', () {
         setUp(() {
           when(() => httpClient.send(any())).thenAnswer(
@@ -5159,6 +7330,444 @@ void main() {
                 'start': '2026-09-01T00:00:00.000Z',
               }),
             ),
+          );
+        });
+      });
+    });
+
+    group('patch groups', () {
+      const groupName = 'release/v1.0';
+      const encodedGroupName = 'release%2Fv1.0';
+      final sampleGroup = PatchGroup(
+        id: 1,
+        appId: appId,
+        name: groupName,
+        createdAt: DateTime.utc(2026, 12, 11),
+        releases: const [],
+      );
+
+      void respondJson(Object body, [int statusCode = HttpStatus.ok]) {
+        when(() => httpClient.send(any())).thenAnswer(
+          (_) async => http.StreamedResponse(
+            Stream.value(utf8.encode(json.encode(body))),
+            statusCode,
+          ),
+        );
+      }
+
+      group('getPatchGroups', () {
+        test('follows every page', () async {
+          final secondGroup = PatchGroup(
+            id: 2,
+            appId: appId,
+            name: 'supported',
+            createdAt: DateTime.utc(2026, 12, 10),
+            releases: const [],
+          );
+          final pages = [
+            GetPatchGroupsResponse(
+              patchGroups: [sampleGroup],
+              nextCursor: 'cursor-2',
+            ).toJson(),
+            GetPatchGroupsResponse(
+              patchGroups: [secondGroup],
+            ).toJson(),
+          ];
+          var index = 0;
+          when(() => httpClient.send(any())).thenAnswer(
+            (_) async => http.StreamedResponse(
+              Stream.value(utf8.encode(json.encode(pages[index++]))),
+              HttpStatus.ok,
+            ),
+          );
+
+          final groups = await codePushClient.getPatchGroups(appId: appId);
+          expect(groups, equals([sampleGroup, secondGroup]));
+
+          final requests = verify(
+            () => httpClient.send(captureAny()),
+          ).captured.cast<http.BaseRequest>();
+          expect(requests, hasLength(2));
+          expect(requests[0].method, equals('GET'));
+          expect(
+            requests[0].url.path,
+            endsWith('/api/v1/apps/$appId/patch-groups'),
+          );
+          expect(requests[0].url.queryParameters, equals({'per_page': '100'}));
+          expect(
+            requests[1].url.queryParameters,
+            equals({'per_page': '100', 'cursor': 'cursor-2'}),
+          );
+        });
+
+        test('stops on an empty page that carries a cursor', () async {
+          respondJson(
+            const GetPatchGroupsResponse(
+              patchGroups: [],
+              nextCursor: 'cursor-again',
+            ).toJson(),
+          );
+
+          final groups = await codePushClient.getPatchGroups(appId: appId);
+          expect(groups, isEmpty);
+          verify(() => httpClient.send(any())).called(1);
+        });
+
+        test('throws on failure', () async {
+          respondJson(errorResponse.toJson(), HttpStatus.badRequest);
+          await expectLater(
+            codePushClient.getPatchGroups(appId: appId),
+            throwsA(isA<CodePushException>()),
+          );
+        });
+      });
+
+      group('getPatchGroup', () {
+        test('fetches and parses the patch group', () async {
+          respondJson(GetPatchGroupResponse(patchGroup: sampleGroup).toJson());
+
+          final group = await codePushClient.getPatchGroup(
+            appId: appId,
+            groupName: groupName,
+          );
+          expect(group, equals(sampleGroup));
+
+          final request =
+              verify(() => httpClient.send(captureAny())).captured.single
+                  as http.BaseRequest;
+          expect(request.method, equals('GET'));
+          expect(
+            request.url,
+            equals(v1('apps/$appId/patch-groups/$encodedGroupName')),
+          );
+          expect(request.hasHeaders(expectedHeaders), isTrue);
+        });
+
+        test('throws on failure', () async {
+          respondJson(errorResponse.toJson(), HttpStatus.notFound);
+          await expectLater(
+            codePushClient.getPatchGroup(appId: appId, groupName: groupName),
+            throwsA(isA<CodePushNotFoundException>()),
+          );
+        });
+      });
+
+      group('addReleasesToPatchGroup', () {
+        test(
+          'sends release_ids and release_versions and returns PatchGroup',
+          () async {
+            respondJson(
+              AddPatchGroupReleasesResponse(patchGroup: sampleGroup).toJson(),
+            );
+
+            final group = await codePushClient.addReleasesToPatchGroup(
+              appId: appId,
+              groupName: groupName,
+              releaseIds: const [10, 11],
+              releaseVersions: const ['1.0.0+1'],
+            );
+            expect(group, equals(sampleGroup));
+
+            final request =
+                verify(() => httpClient.send(captureAny())).captured.single
+                    as http.Request;
+            expect(request.method, equals('POST'));
+            expect(
+              request.url,
+              equals(v1('apps/$appId/patch-groups/$encodedGroupName/releases')),
+            );
+            expect(
+              json.decode(request.body),
+              equals({
+                'release_ids': [10, 11],
+                'release_versions': ['1.0.0+1'],
+              }),
+            );
+          },
+        );
+
+        test('throws on failure', () async {
+          respondJson(errorResponse.toJson(), HttpStatus.conflict);
+          await expectLater(
+            codePushClient.addReleasesToPatchGroup(
+              appId: appId,
+              groupName: groupName,
+              releaseIds: const [10],
+            ),
+            throwsA(isA<CodePushConflictException>()),
+          );
+        });
+      });
+
+      group('removeReleaseFromPatchGroup', () {
+        test('sends DELETE and completes on 204', () async {
+          when(() => httpClient.send(any())).thenAnswer(
+            (_) async => http.StreamedResponse(
+              const Stream.empty(),
+              HttpStatus.noContent,
+            ),
+          );
+
+          await codePushClient.removeReleaseFromPatchGroup(
+            appId: appId,
+            groupName: groupName,
+            releaseId: 42,
+          );
+
+          final request =
+              verify(() => httpClient.send(captureAny())).captured.single
+                  as http.BaseRequest;
+          expect(request.method, equals('DELETE'));
+          expect(
+            request.url,
+            equals(
+              v1('apps/$appId/patch-groups/$encodedGroupName/releases/42'),
+            ),
+          );
+        });
+
+        test('throws on failure', () async {
+          respondJson(errorResponse.toJson(), HttpStatus.notFound);
+          await expectLater(
+            codePushClient.removeReleaseFromPatchGroup(
+              appId: appId,
+              groupName: groupName,
+              releaseId: 42,
+            ),
+            throwsA(isA<CodePushNotFoundException>()),
+          );
+        });
+      });
+
+      group('promotePatchGroup', () {
+        test('sends POST body and parses response', () async {
+          const expected = PromotePatchGroupResponse(
+            patchIds: [1, 2],
+            channel: 'stable',
+            releaseVersions: ['1.0.0+1', '1.0.0+2'],
+          );
+          respondJson(expected.toJson());
+
+          final result = await codePushClient.promotePatchGroup(
+            appId: appId,
+            groupName: groupName,
+            channel: 'stable',
+            rolloutPercentage: 25,
+            platforms: const [ReleasePlatform.android, ReleasePlatform.ios],
+            breakGlassReason: 'Emergency fix for production outage',
+          );
+          expect(result, equals(expected));
+
+          final request =
+              verify(() => httpClient.send(captureAny())).captured.single
+                  as http.Request;
+          expect(request.method, equals('POST'));
+          expect(
+            request.url,
+            equals(v1('apps/$appId/patch-groups/$encodedGroupName/promote')),
+          );
+          expect(
+            json.decode(request.body),
+            equals({
+              'channel': 'stable',
+              'rollout_percentage': 25.0,
+              'platforms': ['android', 'ios'],
+              'break_glass_reason': 'Emergency fix for production outage',
+            }),
+          );
+        });
+
+        test('throws on failure', () async {
+          respondJson(errorResponse.toJson(), HttpStatus.conflict);
+          await expectLater(
+            codePushClient.promotePatchGroup(
+              appId: appId,
+              groupName: groupName,
+              channel: 'stable',
+            ),
+            throwsA(isA<CodePushConflictException>()),
+          );
+        });
+      });
+
+      group('setPatchGroupRollout', () {
+        test('sends PUT body and parses response', () async {
+          const expected = SetPatchGroupRolloutResponse(
+            patchIds: [1, 2],
+            channel: 'stable',
+            rolloutBasisPoints: 5000,
+            releaseVersions: ['1.0.0+1', '1.0.0+2'],
+          );
+          respondJson(expected.toJson());
+
+          final result = await codePushClient.setPatchGroupRollout(
+            appId: appId,
+            groupName: groupName,
+            rolloutPercentage: 50,
+            platforms: const [ReleasePlatform.ios],
+            breakGlassReason: 'Emergency rollout increase',
+          );
+          expect(result, equals(expected));
+
+          final request =
+              verify(() => httpClient.send(captureAny())).captured.single
+                  as http.Request;
+          expect(request.method, equals('PUT'));
+          expect(
+            request.url,
+            equals(v1('apps/$appId/patch-groups/$encodedGroupName/rollout')),
+          );
+          expect(
+            json.decode(request.body),
+            equals({
+              'rollout_percentage': 50.0,
+              'platforms': ['ios'],
+              'break_glass_reason': 'Emergency rollout increase',
+            }),
+          );
+        });
+
+        test('throws on failure', () async {
+          respondJson(errorResponse.toJson(), HttpStatus.conflict);
+          await expectLater(
+            codePushClient.setPatchGroupRollout(
+              appId: appId,
+              groupName: groupName,
+              rolloutPercentage: 50,
+            ),
+            throwsA(isA<CodePushConflictException>()),
+          );
+        });
+      });
+
+      group('rollbackPatchGroup', () {
+        test('sends POST with empty body when platforms omitted', () async {
+          const expected = RollbackPatchGroupResponse(
+            patchIds: [1, 2],
+            isRolledBack: true,
+            releaseVersions: ['1.0.0+1', '1.0.0+2'],
+          );
+          respondJson(expected.toJson());
+
+          final result = await codePushClient.rollbackPatchGroup(
+            appId: appId,
+            groupName: groupName,
+          );
+          expect(result, equals(expected));
+
+          final request =
+              verify(() => httpClient.send(captureAny())).captured.single
+                  as http.Request;
+          expect(request.method, equals('POST'));
+          expect(
+            request.url,
+            equals(v1('apps/$appId/patch-groups/$encodedGroupName/rollback')),
+          );
+          expect(request.body, isEmpty);
+        });
+
+        test('sends platforms when provided', () async {
+          const expected = RollbackPatchGroupResponse(
+            patchIds: [1],
+            isRolledBack: true,
+            releaseVersions: ['1.0.0+1'],
+          );
+          respondJson(expected.toJson());
+
+          final result = await codePushClient.rollbackPatchGroup(
+            appId: appId,
+            groupName: groupName,
+            platforms: const [ReleasePlatform.android],
+          );
+          expect(result, equals(expected));
+
+          final request =
+              verify(() => httpClient.send(captureAny())).captured.single
+                  as http.Request;
+          expect(
+            json.decode(request.body),
+            equals({
+              'platforms': ['android'],
+            }),
+          );
+        });
+
+        test('throws on failure', () async {
+          respondJson(errorResponse.toJson(), HttpStatus.conflict);
+          await expectLater(
+            codePushClient.rollbackPatchGroup(
+              appId: appId,
+              groupName: groupName,
+            ),
+            throwsA(isA<CodePushConflictException>()),
+          );
+        });
+      });
+
+      group('rollforwardPatchGroup', () {
+        test('sends POST with empty body when optional args omitted', () async {
+          const expected = RollforwardPatchGroupResponse(
+            patchIds: [1, 2],
+            isRolledBack: false,
+            releaseVersions: ['1.0.0+1', '1.0.0+2'],
+          );
+          respondJson(expected.toJson());
+
+          final result = await codePushClient.rollforwardPatchGroup(
+            appId: appId,
+            groupName: groupName,
+          );
+          expect(result, equals(expected));
+
+          final request =
+              verify(() => httpClient.send(captureAny())).captured.single
+                  as http.Request;
+          expect(request.method, equals('POST'));
+          expect(
+            request.url,
+            equals(
+              v1('apps/$appId/patch-groups/$encodedGroupName/rollforward'),
+            ),
+          );
+          expect(request.body, isEmpty);
+        });
+
+        test('sends platforms and break_glass_reason when provided', () async {
+          const expected = RollforwardPatchGroupResponse(
+            patchIds: [1],
+            isRolledBack: false,
+            releaseVersions: ['1.0.0+1'],
+          );
+          respondJson(expected.toJson());
+
+          final result = await codePushClient.rollforwardPatchGroup(
+            appId: appId,
+            groupName: groupName,
+            platforms: const [ReleasePlatform.ios],
+            breakGlassReason: 'Restore fix after verification',
+          );
+          expect(result, equals(expected));
+
+          final request =
+              verify(() => httpClient.send(captureAny())).captured.single
+                  as http.Request;
+          expect(
+            json.decode(request.body),
+            equals({
+              'platforms': ['ios'],
+              'break_glass_reason': 'Restore fix after verification',
+            }),
+          );
+        });
+
+        test('throws on failure', () async {
+          respondJson(errorResponse.toJson(), HttpStatus.conflict);
+          await expectLater(
+            codePushClient.rollforwardPatchGroup(
+              appId: appId,
+              groupName: groupName,
+            ),
+            throwsA(isA<CodePushConflictException>()),
           );
         });
       });

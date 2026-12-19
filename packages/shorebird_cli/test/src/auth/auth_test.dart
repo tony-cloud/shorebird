@@ -3,6 +3,7 @@ import 'dart:io' as io show Platform;
 import 'dart:io' hide Platform;
 
 import 'package:cli_util/cli_util.dart';
+import 'package:clock/clock.dart';
 import 'package:http/http.dart' as http;
 import 'package:mason_logger/mason_logger.dart';
 import 'package:mocktail/mocktail.dart';
@@ -51,6 +52,7 @@ void main() {
         values: {
           authRef,
           httpClientRef.overrideWith(MockHttpClient.new),
+          nonRetryingHttpClientRef.overrideWith(MockHttpClient.new),
           platformRef.overrideWith(
             () => TestNativePlatform(environment: environment),
           ),
@@ -84,12 +86,13 @@ void main() {
       jwtIssuer: shorebirdJwtIssuer,
     );
 
-    /// Credentials as the auth service issues them, expiring in ten minutes
-    /// or, when [expired], a minute ago.
+    /// Credentials as the auth service issues them, expiring in
+    /// [expiresIn], ten minutes by default, or, when [expired], a minute ago.
     oauth2.Credentials credentialsWith({
       String accessToken = shorebirdAccessToken,
       String? refreshToken = refreshToken,
       bool expired = false,
+      Duration? expiresIn,
       Uri? tokenEndpoint,
     }) {
       return oauth2.Credentials(
@@ -97,7 +100,9 @@ void main() {
         refreshToken: refreshToken,
         tokenEndpoint: tokenEndpoint ?? _defaultTokenEndpoint,
         scopes: ['api'],
-        expiration: DateTime.now().add(Duration(minutes: expired ? -1 : 10)),
+        expiration: DateTime.now().add(
+          expiresIn ?? Duration(minutes: expired ? -1 : 10),
+        ),
       );
     }
 
@@ -144,6 +149,7 @@ void main() {
         () => Auth(
           credentialsDir: credentialsDir,
           httpClient: httpClient,
+          attemptHttpClient: httpClient,
           runProcessSync: runProcessSync,
           buildCodePushClient: ({Uri? hostedUri, http.Client? httpClient}) {
             return codePushClient;
@@ -411,7 +417,7 @@ void main() {
 
         auth = buildAuth();
         await runWithOverrides(
-          () => auth.client.get(Uri.parse('https://example.com')),
+          () => auth.client.get(Uri.parse('http://localhost:8080')),
         );
 
         final captured =
@@ -728,15 +734,60 @@ void main() {
     });
 
     group('client', () {
+      group('sends credentials only to Shorebird services', () {
+        Future<Map<String, String>> headersFor(String url) async {
+          answerApiRequests();
+          writeCredentials();
+          auth = buildAuth();
+          await runWithOverrides(
+            () => auth.client.get(Uri.parse(url)),
+          );
+          final request =
+              verify(() => httpClient.send(captureAny())).captured.last
+                  as http.BaseRequest;
+          return request.headers;
+        }
+
+        setUp(() {
+          when(
+            () => shorebirdEnv.hostedUri,
+          ).thenReturn(Uri.parse('http://localhost:8080'));
+        });
+
+        test('to SHOREBIRD_HOSTED_URL', () async {
+          final headers = await headersFor('http://localhost:8080/api/v1/apps');
+          expect(headers['authorization'], 'Bearer $shorebirdAccessToken');
+        });
+
+        test('to the auth service', () async {
+          final headers = await headersFor(
+            'http://localhost:8080/auth/api/sessions',
+          );
+          expect(headers['authorization'], 'Bearer $shorebirdAccessToken');
+        });
+
+        test('not to the production API when hosted elsewhere', () async {
+          final headers = await headersFor('https://api.shorebird.dev/');
+          expect(headers, isNot(contains('authorization')));
+        });
+
+        test('not to a signed storage URL', () async {
+          final headers = await headersFor(
+            'https://storage.googleapis.com/bucket/object?sig=a',
+          );
+          expect(headers, isNot(contains('authorization')));
+        });
+      });
+
       test('sends the stored access token while it is current', () async {
         answerApiRequests();
         writeCredentials();
         auth = buildAuth();
 
-        final client = auth.client;
+        final client = runWithOverrides(() => auth.client);
         expect(client, isA<AuthenticatedClient>());
         await runWithOverrides(
-          () => client.get(Uri.parse('https://example.com')),
+          () => client.get(Uri.parse('http://localhost:8080')),
         );
 
         final captured = verify(
@@ -773,7 +824,7 @@ void main() {
         }
 
         Future<http.Response> sendRequest() => runWithOverrides(
-          () => auth.client.get(Uri.parse('https://example.com')),
+          () => auth.client.get(Uri.parse('http://localhost:8080')),
         );
 
         setUp(() {
@@ -894,13 +945,179 @@ void main() {
         auth = buildAuth();
 
         final response = await runWithOverrides(
-          () => auth.client.get(Uri.parse('https://example.com')),
+          () => auth.client.get(Uri.parse('http://localhost:8080')),
         );
         expect(response.statusCode, equals(HttpStatus.unauthorized));
       });
 
+      test('sends each attempt through the non-retrying client', () async {
+        final attemptClient = MockHttpClient();
+        when(() => attemptClient.send(any())).thenAnswer(
+          (_) async =>
+              http.StreamedResponse(const Stream.empty(), HttpStatus.ok),
+        );
+        writeCredentials();
+        auth = runScoped(
+          () => Auth(credentialsDir: credentialsDir, httpClient: httpClient),
+          values: {
+            nonRetryingHttpClientRef.overrideWith(() => attemptClient),
+            loggerRef.overrideWith(() => logger),
+            platformRef.overrideWith(() => platform),
+            shorebirdEnvRef.overrideWith(() => shorebirdEnv),
+          },
+        );
+
+        await runWithOverrides(
+          () => auth.client.get(Uri.parse('http://localhost:8080')),
+        );
+
+        verify(() => attemptClient.send(any())).called(1);
+        verifyNever(() => httpClient.send(any()));
+      });
+
       test('returns a plain http client when credentials are not present', () {
         expect(auth.client, same(httpClient));
+      });
+
+      group('refreshes within $accessTokenRefreshMargin of expiry', () {
+        const rotatedAccessToken = '$shorebirdAccessToken.rotated';
+
+        Future<void> sendRequest() => runWithOverrides(
+          () => auth.client.get(Uri.parse('http://localhost:8080')),
+        );
+
+        List<String?> sentAuthorizations() =>
+            verify(
+                  () => httpClient.send(captureAny(that: apiRequest)),
+                ).captured
+                .map((r) => (r as http.BaseRequest).headers['authorization'])
+                .toList();
+
+        void verifyRefreshedOnce() => verify(
+          () => httpClient.send(any(that: authPost)),
+        ).called(1);
+
+        setUp(() {
+          answerRefreshWith(tokenResponse(accessToken: rotatedAccessToken));
+          answerApiRequests();
+        });
+
+        test('refreshes a token with 4 minutes left first', () async {
+          storeCredentials(
+            credentialsWith(expiresIn: const Duration(minutes: 4)),
+          );
+          auth = buildAuth();
+
+          await sendRequest();
+
+          verifyRefreshedOnce();
+          expect(sentAuthorizations(), ['Bearer $rotatedAccessToken']);
+        });
+
+        test('sends a token with 6 minutes left as is', () async {
+          storeCredentials(
+            credentialsWith(expiresIn: const Duration(minutes: 6)),
+          );
+          auth = buildAuth();
+
+          await sendRequest();
+
+          verifyNever(
+            () => httpClient.send(any(that: authPost)),
+          );
+          expect(sentAuthorizations(), ['Bearer $shorebirdAccessToken']);
+        });
+
+        test(
+          'sends a token with 4 minutes left and no refresh token',
+          () async {
+            storeCredentials(
+              credentialsWith(
+                refreshToken: null,
+                expiresIn: const Duration(minutes: 4),
+              ),
+            );
+            auth = buildAuth();
+
+            await sendRequest();
+
+            expect(sentAuthorizations(), ['Bearer $shorebirdAccessToken']);
+          },
+        );
+
+        test('sends the current token when the early refresh cannot reach '
+            'the auth service', () async {
+          storeCredentials(
+            credentialsWith(expiresIn: const Duration(minutes: 4)),
+          );
+          when(
+            () => httpClient.send(any(that: authPost)),
+          ).thenThrow(const SocketException('no route to host'));
+          auth = buildAuth();
+
+          await sendRequest();
+
+          expect(sentAuthorizations(), ['Bearer $shorebirdAccessToken']);
+          expect(readStoredCredentials().refreshToken, equals(refreshToken));
+
+          // It does not try again for the same token.
+          await sendRequest();
+          verify(
+            () => httpClient.send(any(that: authPost)),
+          ).called(1);
+        });
+
+        test('asks the user to log in again when the early refresh is '
+            'refused', () async {
+          storeCredentials(
+            credentialsWith(expiresIn: const Duration(minutes: 4)),
+          );
+          answerRefreshWith(oauthErrorResponse('invalid_grant'));
+          auth = buildAuth();
+
+          await expectLater(sendRequest, exitsWithCode(ExitCode.software));
+          verifyNever(() => httpClient.send(any(that: apiRequest)));
+        });
+
+        test(
+          'a retry after the token aged past it sends a new token',
+          () async {
+            storeCredentials(
+              credentialsWith(expiresIn: const Duration(minutes: 6)),
+            );
+            auth = buildAuth();
+            var now = DateTime.now();
+            var attempts = 0;
+            when(() => httpClient.send(any(that: apiRequest))).thenAnswer((
+              _,
+            ) async {
+              if (attempts++ == 0) {
+                // The first attempt takes long enough for the token to come
+                // within the margin, and fails in a way that is retried.
+                now = now.add(const Duration(minutes: 2));
+                return http.StreamedResponse(
+                  const Stream.empty(),
+                  HttpStatus.serviceUnavailable,
+                );
+              }
+              return http.StreamedResponse(const Stream.empty(), HttpStatus.ok);
+            });
+
+            final response = await withClock(
+              Clock(() => now),
+              () => runWithOverrides(
+                () => auth.client.get(Uri.parse('http://localhost:8080')),
+              ),
+            );
+
+            expect(response.statusCode, equals(HttpStatus.ok));
+            verifyRefreshedOnce();
+            expect(sentAuthorizations(), [
+              'Bearer $shorebirdAccessToken',
+              'Bearer $rotatedAccessToken',
+            ]);
+          },
+        );
       });
 
       group('when the stored access token has expired', () {
@@ -910,7 +1127,7 @@ void main() {
         });
 
         Future<void> sendRequest() => runWithOverrides(
-          () => auth.client.get(Uri.parse('https://example.com')),
+          () => auth.client.get(Uri.parse('http://localhost:8080')),
         );
 
         test('refreshes as shorebird-cli and sends the new token', () async {
@@ -1148,11 +1365,11 @@ void main() {
         test('sends the API key as the bearer token', () async {
           answerApiRequests();
           auth = buildAuth();
-          final client = auth.client;
+          final client = runWithOverrides(() => auth.client);
           expect(client, isA<AuthenticatedClient>());
 
           await runWithOverrides(
-            () => client.get(Uri.parse('https://example.com')),
+            () => client.get(Uri.parse('http://localhost:8080')),
           );
 
           final captured = verify(
@@ -1174,7 +1391,7 @@ void main() {
           expect(auth.email, isNull);
 
           await runWithOverrides(
-            () => auth.client.get(Uri.parse('https://example.com')),
+            () => auth.client.get(Uri.parse('http://localhost:8080')),
           );
 
           final captured = verify(
@@ -1221,7 +1438,8 @@ void main() {
               any(
                 that: contains(
                   'CI tokens from `shorebird login:ci` are no longer '
-                  'supported.',
+                  'supported. Create a service account key '
+                  '(https://github.com/tony-cloud/shorebird/blob/main/docs/account/api-keys/)',
                 ),
               ),
             ),
@@ -1320,7 +1538,7 @@ void main() {
         ).called(1);
         expect(auth.isUsingApiKey, isFalse);
         expect(auth.email, isNull);
-        expect(auth.client, isA<AuthenticatedClient>());
+        expect(runWithOverrides(() => auth.client), isA<AuthenticatedClient>());
       });
 
       test('sends the exchanged access token', () async {
@@ -1330,7 +1548,7 @@ void main() {
         auth = buildAuth();
 
         await runWithOverrides(
-          () => auth.client.get(Uri.parse('http://localhost:9090')),
+          () => auth.client.get(Uri.parse('http://localhost:8080')),
         );
 
         final exchange =
@@ -1396,7 +1614,7 @@ void main() {
         auth = buildAuth();
 
         final response = await runWithOverrides(
-          () => auth.client.get(Uri.parse('http://localhost:9090')),
+          () => auth.client.get(Uri.parse('http://localhost:8080')),
         );
         expect(response.statusCode, equals(HttpStatus.unauthorized));
       });
@@ -1411,7 +1629,7 @@ void main() {
         auth = buildAuth();
 
         await runWithOverrides(
-          () => auth.client.get(Uri.parse('http://localhost:9090')),
+          () => auth.client.get(Uri.parse('http://localhost:8080')),
         );
 
         final idTokenUrl =
@@ -1451,7 +1669,7 @@ void main() {
 
           await expectLater(
             runWithOverrides(
-              () => auth.client.get(Uri.parse('http://localhost:9090')),
+              () => auth.client.get(Uri.parse('http://localhost:8080')),
             ),
             exitsWithCode(ExitCode.software),
           );
@@ -1479,7 +1697,7 @@ void main() {
 
           await expectLater(
             runWithOverrides(
-              () => auth.client.get(Uri.parse('http://localhost:9090')),
+              () => auth.client.get(Uri.parse('http://localhost:8080')),
             ),
             exitsWithCode(ExitCode.software),
           );
@@ -1525,7 +1743,7 @@ void main() {
           answerApiRequests();
 
           await runWithOverrides(
-            () => auth.client.get(Uri.parse('http://localhost:9090')),
+            () => auth.client.get(Uri.parse('http://localhost:8080')),
           );
 
           final request =
@@ -1559,7 +1777,7 @@ void main() {
           answerApiRequests();
 
           await runWithOverrides(
-            () => auth.client.get(Uri.parse('http://localhost:9090')),
+            () => auth.client.get(Uri.parse('http://localhost:8080')),
           );
 
           answerRefreshWith(
@@ -1570,7 +1788,7 @@ void main() {
           );
           await expectLater(
             runWithOverrides(
-              () => auth.client.get(Uri.parse('http://localhost:9090')),
+              () => auth.client.get(Uri.parse('http://localhost:8080')),
             ),
             exitsWithCode(ExitCode.software),
           );
@@ -1600,8 +1818,8 @@ void main() {
           answerApiRequests();
 
           await runWithOverrides(() async {
-            await auth.client.get(Uri.parse('http://localhost:9090'));
-            await auth.client.get(Uri.parse('http://localhost:9090'));
+            await auth.client.get(Uri.parse('http://localhost:8080'));
+            await auth.client.get(Uri.parse('http://localhost:8080'));
           });
 
           // OIDC is tried first, and not again once it has failed.
@@ -1672,7 +1890,8 @@ void main() {
           const hint =
               'Set SHOREBIRD_PROJECT_ID to the id of your project shown at '
               'http://localhost:8080, or set SHOREBIRD_TOKEN to a '
-              'Shorebird API key.';
+              'service account key: '
+              'https://github.com/tony-cloud/shorebird/blob/main/docs/account/api-keys/';
 
           setUp(() {
             platform = platform.copyWith(
@@ -1716,7 +1935,7 @@ void main() {
               expect(auth.isUsingGitHubActionsOidc, isFalse);
 
               await runWithOverrides(
-                () => auth.client.get(Uri.parse('http://localhost:9090')),
+                () => auth.client.get(Uri.parse('http://localhost:8080')),
               );
 
               final request =
@@ -1747,7 +1966,7 @@ void main() {
 
               await expectLater(
                 runWithOverrides(
-                  () => auth.client.get(Uri.parse('http://localhost:9090')),
+                  () => auth.client.get(Uri.parse('http://localhost:8080')),
                 ),
                 exitsWithCode(ExitCode.software),
               );
@@ -1784,7 +2003,7 @@ void main() {
           expect(auth.isUsingGitHubActionsOidc, isFalse);
 
           await runWithOverrides(
-            () => auth.client.get(Uri.parse('http://localhost:9090')),
+            () => auth.client.get(Uri.parse('http://localhost:8080')),
           );
           final request =
               verify(
@@ -2024,7 +2243,7 @@ void main() {
       });
 
       Future<void> sendRequest(Auth auth) => runWithOverrides(
-        () => auth.client.get(Uri.parse('https://example.com')),
+        () => auth.client.get(Uri.parse('http://localhost:8080')),
       );
 
       test('a second process uses the credentials the first refreshed, '

@@ -3,6 +3,20 @@ import 'package:test/test.dart';
 
 void main() {
   group(UpdateReleaseRequest, () {
+    test('preserves selection fields alongside patch groups', () {
+      const request = UpdateReleaseRequest(
+        selectionArches: ['aarch64', 'x86_64'],
+        patchGroups: ['stable'],
+      );
+      expect(request.toJson(), {
+        'selection_arches': ['aarch64', 'x86_64'],
+        'patch_groups': ['stable'],
+      });
+      final decoded = UpdateReleaseRequest.fromJson(request.toJson());
+      expect(decoded, request);
+      expect(decoded.hashCode, request.hashCode);
+    });
+
     test('can be (de)serialized', () {
       const request = UpdateReleaseRequest(
         platform: ReleasePlatform.android,

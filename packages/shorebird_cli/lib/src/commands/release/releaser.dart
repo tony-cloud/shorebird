@@ -4,6 +4,7 @@ import 'dart:io';
 import 'package:args/args.dart';
 import 'package:crypto/crypto.dart';
 import 'package:mason_logger/mason_logger.dart';
+import 'package:meta/meta.dart';
 import 'package:open_aot_patch_tools/open_aot_patch_tools.dart' as open_patch;
 import 'package:path/path.dart' as p;
 import 'package:pub_semver/pub_semver.dart';
@@ -12,22 +13,30 @@ import 'package:shorebird_cli/src/artifact_builder/artifact_builder.dart';
 import 'package:shorebird_cli/src/artifact_builder/ios_bytecode_builder.dart';
 import 'package:shorebird_cli/src/artifact_builder/ios_replacement_host.dart';
 import 'package:shorebird_cli/src/artifact_manager.dart';
+import 'package:shorebird_cli/src/build_flags.dart';
 import 'package:shorebird_cli/src/code_push_client_wrapper.dart';
 import 'package:shorebird_cli/src/code_signer.dart';
+import 'package:shorebird_cli/src/command_error.dart';
 import 'package:shorebird_cli/src/common_arguments.dart';
 import 'package:shorebird_cli/src/config/config.dart';
 import 'package:shorebird_cli/src/extensions/arg_results.dart';
+import 'package:shorebird_cli/src/extensions/directory.dart';
 import 'package:shorebird_cli/src/logging/logging.dart';
 import 'package:shorebird_cli/src/metadata/metadata.dart';
 import 'package:shorebird_cli/src/platform/platform.dart';
+import 'package:shorebird_cli/src/release_artifact_source.dart';
+import 'package:shorebird_cli/src/release_manifest.dart';
 import 'package:shorebird_cli/src/release_type.dart';
 import 'package:shorebird_cli/src/security_profile.dart';
 import 'package:shorebird_cli/src/shorebird_env.dart';
 import 'package:shorebird_cli/src/shorebird_flutter.dart';
 import 'package:shorebird_cli/src/split_debug_info.dart';
+import 'package:shorebird_cli/src/symbols/sbsymbols.dart';
+import 'package:shorebird_cli/src/symbols/symbol_extractor.dart';
 import 'package:shorebird_cli/src/third_party/flutter_tools/lib/flutter_tools.dart';
 import 'package:shorebird_code_push_client/shorebird_code_push_client.dart';
 import 'package:shorebird_code_push_protocol/shorebird_code_push_protocol.dart';
+import 'package:yaml/yaml.dart';
 
 export 'package:pub_semver/pub_semver.dart';
 
@@ -60,6 +69,20 @@ abstract class Releaser {
   /// The type of artifact we are creating a release for.
   ReleaseType get releaseType;
 
+  /// Whether this run may add its artifacts to [release], which is already
+  /// active on this platform. Most platforms build every architecture in one
+  /// run, so a second release of the same version is refused; Windows builds
+  /// one architecture per machine and adds the other to the same release.
+  Future<bool> addsToActiveRelease(Release release) async => false;
+
+  /// What sets this run's release manifest apart from another of the same
+  /// platform, added to its file name (see [ReleaseManifest.fileFor]). Null
+  /// on platforms that build every architecture in one run; Windows names
+  /// the architecture, so the manifest says which it is. Builds still share
+  /// files (the supplement, symbol indexes), so only the latest
+  /// `--no-upload` build can be published.
+  String? get manifestNameSuffix => null;
+
   /// The root directory of the current project.
   Directory get projectRoot => shorebirdEnv.getShorebirdProjectRoot()!;
 
@@ -73,19 +96,124 @@ abstract class Releaser {
   /// Asserts that the combination arguments passed to the command are valid.
   Future<void> assertArgsAreValid();
 
+  /// Requires `--release-version` with a concrete version, for add-to-app
+  /// releases (aar, ios-framework), whose version cannot be read from the
+  /// built module: the developer names each module build.
+  /// Rejects a missing, blank or `latest` value.
+  void assertReleaseVersionProvided() {
+    final value = (argResults['release-version'] as String?)?.trim();
+    if (value == null || value.isEmpty || value == 'latest') {
+      throw CommandError(
+        message:
+            'An ${releaseType.cliName} release needs --release-version: the '
+            'version of this module build, a new one for each build you '
+            'release.',
+        hint: 'Run: ${releaseType.releaseCommand()}',
+      );
+    }
+  }
+
+  /// Rejects a `--release-version` the updater won't accept once it is built
+  /// into the module, which Flutter
+  /// [minimumModuleReleaseVersionFlutterVersion] and later do. Call before the
+  /// build, with the release's Flutter installed. With an earlier Flutter the
+  /// value is still the host app's version, which can be free text (Android's
+  /// `versionName`), so it isn't checked.
+  Future<void> assertReleaseVersionCanBeBuiltIn() async {
+    final flutterVersion = await shorebirdFlutter.getVersion();
+    if (flutterVersion == null ||
+        flutterVersion < minimumModuleReleaseVersionFlutterVersion) {
+      return;
+    }
+    final value = (argResults['release-version'] as String).trim();
+    if (!_moduleReleaseVersionPattern.hasMatch(value)) {
+      throw CommandError(
+        message:
+            '--release-version "$value" can only use letters, digits, '
+            '".", "_", "+" and "-", up to 128 characters.',
+        hint: 'Run: ${releaseType.releaseCommand()}',
+      );
+    }
+  }
+
+  static final _moduleReleaseVersionPattern = RegExp(
+    r'^[A-Za-z0-9._+-]{1,128}$',
+  );
+
+  /// The app ID an add-to-app module (aar, ios-framework) released with
+  /// `--flavor` is built with: the flavor's, in place of the checked-in
+  /// shorebird.yaml's top-level `app_id` Flutter would build in. Null without
+  /// `--flavor`.
+  String? get moduleAppId => flavor == null
+      ? null
+      : shorebirdEnv.getShorebirdYaml()!.getAppId(
+          flavor: flavor,
+        );
+
+  /// With `--flavor`, rejects a module build whose generated (bundled)
+  /// shorebird.yaml, as [readBundledShorebirdYaml] returns it (null if the
+  /// build has none), doesn't carry [moduleAppId]. The apps that embed it
+  /// would check for patches under that other app ID and never get this
+  /// release's. Flutter before 3.50.0 (shorebirdtech/flutter#358) ignores the
+  /// app ID the CLI hands it and builds every module with the top-level
+  /// `app_id` (shorebird#3746). Does nothing without `--flavor`.
+  Future<void> assertModuleCarriesAppId(
+    Future<String?> Function() readBundledShorebirdYaml,
+  ) async {
+    final expected = moduleAppId;
+    if (expected == null) return;
+    final actual = _appIdIn(await readBundledShorebirdYaml());
+    if (actual == expected) return;
+    if (actual == null) {
+      throw CommandError(
+        message:
+            "Couldn't read the app ID from this module's generated "
+            'shorebird.yaml, so the CLI cannot check that it carries '
+            '$expected, the app ID of flavor "$flavor".',
+        hint:
+            'Please file an issue: '
+            'https://github.com/shorebirdtech/shorebird/issues/new',
+        exitCode: ExitCode.software,
+      );
+    }
+    throw CommandError(
+      message:
+          'This module was built with app ID $actual, not $expected, the app '
+          'ID of flavor "$flavor" in shorebird.yaml, so the apps that embed '
+          'it would never get its patches. This Flutter version builds a '
+          'module with the top-level app_id only.',
+      hint:
+          'Release with Flutter 3.50.0 or newer '
+          '(--flutter-version=3.50.0), or with the '
+          "flavor's app ID as the top-level app_id and no --flavor.",
+      exitCode: ExitCode.config,
+    );
+  }
+
+  static String? _appIdIn(String? shorebirdYaml) {
+    if (shorebirdYaml == null) return null;
+    try {
+      final yaml = loadYaml(shorebirdYaml);
+      return yaml is Map ? yaml['app_id']?.toString() : null;
+    } on YamlException {
+      return null;
+    }
+  }
+
   /// Rejects `--release-version`, which is only valid for releases whose
   /// version cannot be inferred from the built artifact (aar, ios-framework).
   /// Call from [assertArgsAreValid] in releasers that read the version from
   /// the built app.
   void assertReleaseVersionFlagNotProvided() {
     if (argResults.wasParsed('release-version')) {
-      logger.err(
-        '''
-The "--release-version" flag is only supported for aar and ios-framework releases.
-
-To change the version of this release, change your app's version in your pubspec.yaml.''',
+      throw CommandError(
+        message:
+            '--release-version is only supported for aar and ios-framework '
+            'releases.',
+        hint:
+            'Remove --release-version. This release takes its version from '
+            'your pubspec.yaml.',
       );
-      throw ProcessExit(ExitCode.usage.code);
     }
   }
 
@@ -146,7 +274,20 @@ To change the version of this release, change your app's version in your pubspec
     }
     final buildArgs = [...argResults.forwardedArgs];
     addSplitDebugInfoDefault(buildArgs);
-    await addObfuscationMapArgs(buildArgs);
+    try {
+      await addObfuscationMapArgs(buildArgs);
+      return await _buildWithRuntimePolicy(build, buildArgs, base64PublicKey);
+    } on Object {
+      deleteTempSplitDebugInfoDirectory();
+      rethrow;
+    }
+  }
+
+  Future<T> _buildWithRuntimePolicy<T>(
+    Future<T> Function(List<String> buildArgs, String? base64PublicKey) build,
+    List<String> buildArgs,
+    String? base64PublicKey,
+  ) async {
     final yaml = shorebirdEnv.getShorebirdYaml();
     if (releaseType == ReleaseType.macos &&
         (yaml?.aotPatchFullReplacement ?? false) &&
@@ -433,14 +574,15 @@ To change the version of this release, change your app's version in your pubspec
     }
   }
 
-  /// Uploads the release artifacts to the CodePush server.
+  /// Returns the artifacts of the release that was built, where the build
+  /// left them, and how each is packaged for upload. Nothing is copied or
+  /// written: a file Shorebird uploads that the build didn't write as is
+  /// (e.g. each architecture's compiled Dart code, inside an app bundle) is
+  /// taken from the build's output as it is uploaded.
   ///
-  /// The supplement artifact is uploaded separately, by
-  /// [uploadSupplementArtifact].
-  Future<void> uploadReleaseArtifacts({
-    required Release release,
-    required String appId,
-  });
+  /// The supplement artifact is described separately, by
+  /// [supplementArtifactSource].
+  Future<List<ReleaseArtifactSource>> releaseArtifactSources();
 
   /// Creates a copy of [metadata] with releaser-specific fields updated.
   Future<UpdateReleaseMetadata> updatedReleaseMetadata(
@@ -490,6 +632,7 @@ To change the version of this release, change your app's version in your pubspec
     if (selectionProtocol == 3) return null;
     final customerKey = await getEncodedPublicKey();
     if (customerKey != null) {
+      await argResults.warnIfPublicKeyBelowRecommended();
       signing = const ArtifactSigningRequest(
         mode: ReleaseSigningMode.customer,
       );
@@ -526,55 +669,97 @@ To change the version of this release, change your app's version in your pubspec
   /// passed either to Shorebird directly or forwarded to Flutter.
   bool get useObfuscation => argResults.flagPresent('obfuscate');
 
-  /// DD table cascade byte threshold for the release build.
+  /// The Dynamic Dispatch (DD) table cascade byte threshold the user set
+  /// with `--dd-max-bytes`, or null when they set none (or a malformed or
+  /// negative value). `0` turns DD off.
   ///
-  /// Passed to Flutter tools via the SHOREBIRD_DD_MAX_BYTES environment
-  /// variable for backwards compatibility: older Flutter builds that don't
-  /// recognize the variable will silently ignore it, whereas an unknown
-  /// command-line flag would cause a build failure.
-  ///
-  /// The CLI option (`--dd-max-bytes`) carries `defaultsTo: '10000'`, so the
-  /// default-enabled case arrives here as the string `'10000'`. We rely on
-  /// the option-parsing default rather than re-defaulting null here, so
-  /// callers that explicitly stub `argResults['dd-max-bytes']` to null
-  /// (e.g. tests, programmatic invocations) get DD-disabled rather than
-  /// silently re-enabled.
-  ///
-  /// Returns null when DD should be disabled: the option is absent, or the
-  /// value is `0` (the user's "disable DD" knob), or the value is malformed.
+  /// A debugging option; unset, the build's own default applies. How it
+  /// reaches the build depends on the Flutter version; see
+  /// `ArtifactBuilder._iosDdSettings`.
   int? get ddMaxBytes {
     final value = argResults[CommonArguments.ddMaxBytesArg.name] as String?;
     if (value == null) return null;
     final parsed = int.tryParse(value);
-    return (parsed != null && parsed > 0) ? parsed : null;
+    return (parsed != null && parsed >= 0) ? parsed : null;
   }
 
-  /// Path where the obfuscation map is saved during obfuscated builds.
-  String get obfuscationMapPath => p.join(
-    projectRoot.path,
-    'build',
-    'shorebird',
-    'obfuscation_map.json',
-  );
+  /// Path where the obfuscation map is saved during obfuscated builds: the
+  /// user's own `--save-obfuscation-map` path if they passed one (relative
+  /// paths are resolved against the project root, where Flutter builds), or
+  /// `build/shorebird/obfuscation_map.json` otherwise.
+  String get obfuscationMapPath {
+    final userPath = userObfuscationMapPath;
+    if (userPath != null) {
+      return p.normalize(p.join(projectRoot.path, userPath));
+    }
+    return p.join(
+      projectRoot.path,
+      'build',
+      'shorebird',
+      'obfuscation_map.json',
+    );
+  }
 
-  /// Auto-adds --split-debug-info when --obfuscate is used without it.
+  /// The path the user passed to gen_snapshot's `--save-obfuscation-map`
+  /// through `--extra-gen-snapshot-options`, or null if they didn't.
+  ///
+  /// Flutter splits `--extra-gen-snapshot-options` values on commas, and
+  /// gen_snapshot honors the last `--save-obfuscation-map`, so this returns
+  /// the last one.
+  String? get userObfuscationMapPath {
+    const extraOptionsPrefix = '--extra-gen-snapshot-options=';
+    const saveMapPrefix = '--save-obfuscation-map=';
+    String? path;
+    for (final arg in argResults.forwardedArgs) {
+      final value = arg.startsWith(extraOptionsPrefix)
+          ? arg.substring(extraOptionsPrefix.length)
+          : arg;
+      for (final option in value.split(',')) {
+        if (option.startsWith(saveMapPrefix)) {
+          path = option.substring(saveMapPrefix.length);
+        }
+      }
+    }
+    return path;
+  }
+
+  /// Auto-adds --split-debug-info when --obfuscate is used without it, or
+  /// into a temporary directory when crash reporting is enabled without it.
   void addSplitDebugInfoDefault(List<String> buildArgs) {
+    final hasSplitDebugInfo = buildArgs.any(
+      (a) => a.startsWith('--split-debug-info'),
+    );
     final splitDebugInfo = splitDebugInfoDefault(
       obfuscate: useObfuscation,
-      hasSplitDebugInfo: buildArgs.any(
-        (a) => a.startsWith('--split-debug-info'),
-      ),
+      hasSplitDebugInfo: hasSplitDebugInfo,
     );
-    if (splitDebugInfo != null) buildArgs.add(splitDebugInfo);
+    if (splitDebugInfo != null) {
+      buildArgs.add(splitDebugInfo);
+      return;
+    }
+    if (!hasSplitDebugInfo &&
+        crashReportingEnabled &&
+        debugInfoFileNames.isNotEmpty) {
+      if (keepsSymbolIndexes) {
+        buildArgs.add('--split-debug-info=$defaultSplitDebugInfoPath');
+        return;
+      }
+      _tempSplitDebugInfoDirectory ??= Directory.systemTemp.createTempSync(
+        'shorebird_symbols_',
+      );
+      buildArgs.add('--split-debug-info=${_tempSplitDebugInfoDirectory!.path}');
+    }
   }
 
   /// Adds obfuscation-related gen_snapshot options to [buildArgs].
   ///
   /// When obfuscation is enabled, passes --save-obfuscation-map to capture
-  /// the mapping. Conditionally passes --strip to remove unobfuscated DWARF
-  /// debugging information from the compiled snapshot, since the DWARF
-  /// sections would otherwise leak identifiers that obfuscation was meant
-  /// to hide.
+  /// the mapping, unless the user passed their own (see
+  /// [userObfuscationMapPath]), which is kept and read from instead, since
+  /// gen_snapshot writes only one map. Conditionally passes --strip to
+  /// remove unobfuscated DWARF debugging information from the compiled
+  /// snapshot, since the DWARF sections would otherwise leak identifiers
+  /// that obfuscation was meant to hide.
   ///
   /// On Android, --strip is only passed for Flutter versions older than
   /// 3.44. From 3.44 onward, upstream Flutter PR
@@ -600,9 +785,12 @@ To change the version of this release, change your app's version in your pubspec
     if (!useObfuscation) return;
     final mapDir = Directory(p.dirname(obfuscationMapPath));
     if (!mapDir.existsSync()) mapDir.createSync(recursive: true);
-    buildArgs.add(
-      '--extra-gen-snapshot-options=--save-obfuscation-map=$obfuscationMapPath',
-    );
+    if (userObfuscationMapPath == null) {
+      buildArgs.add(
+        '--extra-gen-snapshot-options='
+        '--save-obfuscation-map=$obfuscationMapPath',
+      );
+    }
 
     final shouldPreStripInGenSnapshot = await shorebirdFlutter
         .shouldPreStripLibappInGenSnapshot(
@@ -614,6 +802,111 @@ To change the version of this release, change your app's version in your pubspec
       buildArgs.add('--extra-gen-snapshot-options=--strip');
     }
   }
+
+  /// Whether the app has opted in to Crash Reporting, set by `shorebird
+  /// release` from `getApp` before building. Symbol index extraction and
+  /// upload both sit behind this gate.
+  bool crashReportingEnabled = false;
+
+  /// Whether the symbol indexes this build extracts must outlive the run,
+  /// for a release published later (`shorebird release --no-upload`). Then
+  /// a build given no `--split-debug-info` writes its debug info, and the
+  /// indexes beside it, into `build/shorebird/symbols/` (where `--obfuscate`
+  /// puts them) instead of a temporary directory.
+  bool keepsSymbolIndexes = false;
+
+  /// Temporary `--split-debug-info` directory created when
+  /// [crashReportingEnabled] is true on a build that did not pass one.
+  /// Deleted once the release is published or [runReleaseBuild] fails.
+  Directory? _tempSplitDebugInfoDirectory;
+
+  /// Deletes the temporary `--split-debug-info` directory, if this run made
+  /// one, and forgets the symbol indexes written into it. `shorebird release`
+  /// calls this once the release is published.
+  void deleteTempSplitDebugInfoDirectory() {
+    final directory = _tempSplitDebugInfoDirectory;
+    if (directory == null) return;
+    _tempSplitDebugInfoDirectory = null;
+    _symbolIndexes = const {};
+    directory.deleteTemporarySync();
+  }
+
+  /// Where this release's build writes its Dart symbols: the
+  /// `--split-debug-info` directory the user passed, the default Shorebird
+  /// adds for an obfuscated release, or the directory added for crash
+  /// reporting symbol extraction (temporary unless [keepsSymbolIndexes]).
+  /// Null when the build writes none.
+  ///
+  /// Read back off the arguments [runReleaseBuild] builds rather than from
+  /// the user's argument alone, so it answers with the directory the build
+  /// was actually given.
+  String? get splitDebugInfoPath {
+    final buildArgs = [...argResults.forwardedArgs];
+    final splitDebugInfo = splitDebugInfoDefault(
+      obfuscate: useObfuscation,
+      hasSplitDebugInfo: buildArgs.any(
+        (a) => a.startsWith('--split-debug-info'),
+      ),
+    );
+    if (splitDebugInfo != null) buildArgs.add(splitDebugInfo);
+    final keptForCrashReporting =
+        keepsSymbolIndexes &&
+        crashReportingEnabled &&
+        debugInfoFileNames.isNotEmpty;
+    return splitDebugInfoDirectory(buildArgs) ??
+        _tempSplitDebugInfoDirectory?.path ??
+        (keptForCrashReporting ? defaultSplitDebugInfoPath : null);
+  }
+
+  /// The name the build gives each architecture's debug info in
+  /// [splitDebugInfoPath]. Empty for a release type that does not upload
+  /// symbol indexes.
+  Map<Arch, String> get debugInfoFileNames => const {};
+
+  /// The architectures this release's build produced, so [debugInfoFiles]
+  /// ignores symbol files an earlier build left for architectures this build
+  /// skipped.
+  Set<Arch> get builtArchitectures => debugInfoFileNames.keys.toSet();
+
+  /// The debug info this release's build left behind, by architecture.
+  ///
+  /// Only the architectures in [builtArchitectures] whose file exists: an
+  /// architecture the build skipped, and a build that was given no
+  /// `--split-debug-info`, leave nothing here.
+  Map<Arch, File> get debugInfoFiles {
+    final directory = splitDebugInfoPath;
+    if (directory == null) return const {};
+    final files = <Arch, File>{};
+    for (final arch in builtArchitectures) {
+      final name = debugInfoFileNames[arch];
+      if (name == null) continue;
+      final file = File(p.join(projectRoot.path, directory, name));
+      if (file.existsSync()) files[arch] = file;
+    }
+    return files;
+  }
+
+  /// Where the SBSY v1 index extracted from [debugInfo] is written: beside
+  /// it, under the same name.
+  ///
+  /// Outside the supplement directory on purpose. The supplement is zipped
+  /// into a release artifact that every patch build of this release
+  /// downloads, and a symbol index is read by crash symbolication alone.
+  static File _symbolIndexFile(File debugInfo) =>
+      File(p.setExtension(debugInfo.path, '.sbsymbols'));
+
+  /// The indexes [extractSymbolIndexes] wrote, by architecture.
+  ///
+  /// Carried rather than read back off disk, because a release and the
+  /// patches built against it share one `--split-debug-info` directory and
+  /// so name their indexes the same file. A release that extracts none of its
+  /// own would otherwise upload a patch's index as its own and name every
+  /// frame after the patch's code.
+  Map<Arch, File> _symbolIndexes = const {};
+
+  /// The SBSY v1 indexes [extractSymbolIndexes] wrote, by architecture:
+  /// what `shorebird release` uploads, or lists in a release manifest.
+  Map<Arch, File> get symbolIndexes => _symbolIndexes;
 
   /// Platform subdirectory for the supplement directory (e.g. 'android',
   /// 'ios'). Used to construct `build/<platformSubdir>/shorebird/`.
@@ -637,14 +930,14 @@ To change the version of this release, change your app's version in your pubspec
   }
 
   /// Assembles the supplement directory: copies the obfuscation map (if
-  /// present) into the platform supplement dir. Returns the directory, or null
-  /// if empty.
+  /// present) into the platform supplement dir and writes the release's
+  /// [BuildFlags]. Returns the directory, or null if there's no project.
   Directory? assembleSupplementDirectory() {
     final obfuscationMapFile = File(obfuscationMapPath);
     final hasObfuscationMap = useObfuscation && obfuscationMapFile.existsSync();
     final supplementDir = artifactManager.getReleaseSupplementDirectory(
       platformSubdir: supplementPlatformSubdir,
-      create: hasObfuscationMap,
+      create: true,
     );
     if (supplementDir == null) return null;
 
@@ -664,50 +957,83 @@ To change the version of this release, change your app's version in your pubspec
       targetMapFile.deleteSync();
     }
 
-    // Return null if the supplement directory is now empty (nothing to upload).
-    // Note: currently the obfuscation map is the only supplement artifact. If
-    // other supplement files are added in the future, this check (and the
-    // stale-file cleanup above) should be updated to handle them explicitly.
-    if (supplementDir.listSync().isEmpty) return null;
+    // The build already read every --dart-define-from-file, so this reads
+    // them again only to hash them.
+    File(
+      p.join(supplementDir.path, BuildFlags.fileName),
+    ).writeAsStringSync(
+      json.encode(BuildFlags.fromArgs(argResults, target: target).toJson()),
+    );
+
+    extractSymbolIndexes();
 
     return supplementDir;
   }
 
-  /// Uploads the supplement artifact (e.g. obfuscation map) if one was
-  /// assembled. `shorebird release` calls this right after
-  /// [uploadReleaseArtifacts].
-  ///
-  // TODO(bdero): This is a separate network call from the primary artifact
-  // upload, so an interruption between the two leaves the release without its
-  // supplement. Now that the supplement drives patching decisions (e.g.
-  // obfuscation), we should make this atomic or recoverable.
-  // https://github.com/tony-cloud/shorebird/issues/3630
-  Future<void> uploadSupplementArtifact({
-    required String appId,
-    required int releaseId,
-    String? releaseVersion,
-  }) async {
+  /// Binds the interpreter baseline to the server-assigned release before
+  /// uploading the supplement.
+  void stampSupplement(
+    Directory directory,
+    int releaseId,
+    String releaseVersion,
+  ) {
+    final manifest = File(
+      p.join(directory.path, IosBytecodeBuilder.manifestFileName),
+    );
+    if (!manifest.existsSync()) return;
+    final metadata = (jsonDecode(manifest.readAsStringSync()) as Map)
+        .cast<String, dynamic>();
+    metadata['release_id'] = releaseId;
+    metadata['app_build_id'] = releaseVersion;
+    manifest.writeAsStringSync(jsonEncode(metadata));
+  }
+
+  /// Returns the supplement artifact (e.g. obfuscation map), assembled
+  /// where [assembleSupplementDirectory] puts it. Null if the build has no
+  /// supplement.
+  ReleaseArtifactSource? supplementArtifactSource() {
     final supplementDir = assembleSupplementDirectory();
-    if (supplementDir != null) {
-      final manifest = File(
-        p.join(supplementDir.path, IosBytecodeBuilder.manifestFileName),
-      );
-      if (manifest.existsSync()) {
-        final metadata = (jsonDecode(manifest.readAsStringSync()) as Map)
-            .cast<String, dynamic>();
-        metadata['release_id'] = releaseId;
-        metadata['app_build_id'] = releaseVersion;
-        manifest.writeAsStringSync(jsonEncode(metadata));
-      }
-      await codePushClientWrapper.createSupplementReleaseArtifact(
-        appId: appId,
-        releaseId: releaseId,
-        platform: releaseType.releasePlatform,
-        supplementDirectoryPath: supplementDir.path,
-        arch: supplementArtifactArch,
-        signing: signing,
-      );
+    if (supplementDir == null) return null;
+    return ReleaseArtifactSource(
+      path: supplementDir.absolute.path,
+      packaging: ReleaseArtifactPackaging.zip,
+      zipName: supplementArtifactArch,
+      name: 'supplement',
+      arch: supplementArtifactArch,
+      platform: releaseType.releasePlatform,
+      // Supplements are auxiliary snapshot metadata used during patching and
+      // can't produce a working app on their own, so sideloading isn't
+      // applicable. They contain only Dart snapshot metadata (e.g. class
+      // tables, dispatch tables) and have no dependency on native pods, so
+      // no podfile lock hash is passed either.
+      canSideload: false,
+    );
+  }
+
+  /// Extracts a SBSY v1 index from each architecture's debug info when
+  /// [crashReportingEnabled] is true, so a crash report's program counter
+  /// offsets can be named without reading or uploading raw DWARF.
+  @visibleForTesting
+  void extractSymbolIndexes() {
+    if (!crashReportingEnabled) {
+      _symbolIndexes = const {};
+      return;
     }
+    final indexes = <Arch, File>{};
+    for (final MapEntry(key: arch, value: debugInfo)
+        in debugInfoFiles.entries) {
+      final index = symbolExtractor.writeIndex(
+        debugInfo: debugInfo,
+        output: _symbolIndexFile(debugInfo),
+        image: SymbolImage.release,
+      );
+      if (index == null) {
+        logger.detail('No symbol index extracted from ${debugInfo.path}');
+        continue;
+      }
+      indexes[arch] = index;
+    }
+    _symbolIndexes = indexes;
   }
 
   /// Verifies the obfuscation map was generated after build.
@@ -715,11 +1041,13 @@ To change the version of this release, change your app's version in your pubspec
     if (!useObfuscation) return;
     final mapFile = File(obfuscationMapPath);
     if (!mapFile.existsSync()) {
-      logger.err(
-        'Obfuscation was enabled but the obfuscation map was not '
-        'generated at $obfuscationMapPath',
+      throw CommandError(
+        message:
+            'Obfuscation was enabled but the obfuscation map was not '
+            'generated at $obfuscationMapPath.',
+        hint: 'Re-run with --verbose to see the build output.',
+        exitCode: ExitCode.software,
       );
-      throw ProcessExit(ExitCode.software.code);
     }
     logger.detail('Obfuscation map saved to $obfuscationMapPath');
   }
