@@ -232,7 +232,7 @@ bool shorebirdSignedIosValid(String root, Iterable<String> protectedPaths) {
         '--verify',
         '--strict',
         '-R',
-        _signedIosRequirement,
+        '=$_signedIosRequirement',
         cli,
       ]);
       if (signature.exitCode != 0) return false;
