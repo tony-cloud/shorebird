@@ -2639,6 +2639,46 @@ You can manage this release in the ${link(uri: uri, message: 'Shorebird Console'
           verify(() => progress.complete()).called(1);
         });
 
+        for (final protocol in [1, 2, 3]) {
+          test('sends the expected requests for protocol $protocol', () async {
+            final created = Release.fromJson({
+              ...release.toJson(),
+              'selection_protocol': protocol,
+            });
+            Future<Release> create() => codePushClient.createRelease(
+              appId: appId,
+              version: releaseVersion,
+              flutterRevision: flutterRevision,
+              flutterVersion: flutterVersion,
+              selectionProtocol: protocol,
+            );
+            Future<void> draft() => codePushClient.updateReleaseStatus(
+              appId: appId,
+              releaseId: created.id,
+              platform: releasePlatform,
+              status: ReleaseStatus.draft,
+            );
+            when(create).thenAnswer((_) async => created);
+            when(draft).thenAnswer((_) async {});
+
+            final result = await runWithOverrides(
+              () => codePushClientWrapper.createRelease(
+                appId: appId,
+                version: releaseVersion,
+                flutterRevision: flutterRevision,
+                flutterVersion: flutterVersion,
+                platform: releasePlatform,
+                selectionProtocol: protocol,
+              ),
+            );
+
+            expect(result, same(created));
+            verifyInOrder([create, if (protocol != 3) draft]);
+            verifyNoMoreInteractions(codePushClient);
+            verify(() => progress.complete()).called(1);
+          });
+        }
+
         test('uses a given Flutter version instead of looking it up', () async {
           when(
             () => codePushClient.createRelease(

@@ -1075,12 +1075,16 @@ You can manage this release in the ${link(uri: uri, message: 'Shorebird Console'
         flutterVersion: flutterVersion,
         selectionProtocol: selectionProtocol,
       );
-      await codePushClient.updateReleaseStatus(
-        appId: appId,
-        releaseId: release.id,
-        platform: platform,
-        status: ReleaseStatus.draft,
-      );
+      // The client verifies the requested protocol. Protocol 3 reserves
+      // status updates for signed activation after artifact upload.
+      if (release.selectionProtocol == 1 || release.selectionProtocol == 2) {
+        await codePushClient.updateReleaseStatus(
+          appId: appId,
+          releaseId: release.id,
+          platform: platform,
+          status: ReleaseStatus.draft,
+        );
+      }
       createReleaseProgress.complete();
       return release;
     } catch (error) {
