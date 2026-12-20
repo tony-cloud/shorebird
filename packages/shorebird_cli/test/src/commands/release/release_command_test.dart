@@ -1187,11 +1187,49 @@ void main() {
                   ..testRunner = usageRunner();
 
             await expectUsageError(
-              'Protocol 3 requires a supported native or Apple interpreter host',
+              'Protocol 3 requires a supported native, Apple interpreter '
+              'or iOS AOT link host',
             );
             verify(releaser.assertArgsAreValid).called(1);
             verifyZeroInteractions(shorebirdProcess);
             verifyNever(android.buildReleaseArtifacts);
+          },
+        );
+
+        test(
+          'admits the linked iOS app through the stock trust check',
+          () async {
+            platformEnvironment!.remove(androidSigningCertEnvironmentVariable);
+            when(() => argResults['platforms']).thenReturn(['ios']);
+            when(() => argResults['codesign']).thenReturn(true);
+            when(() => releaser.releaseType).thenReturn(ReleaseType.ios);
+            when(() => shorebirdEnv.getShorebirdYaml()).thenReturn(
+              const ShorebirdYaml(
+                appId: appId,
+                baseUrl: 'https://updates.example.com',
+                selectionProtocol: 3,
+                aotPatchAppBuildId: releaseVersion,
+                aotPatchRuntimeMode: 'ios-aot-link',
+              ),
+            );
+            when(
+              () => shorebirdProcess.run(
+                'flutter',
+                trustOnlyArguments,
+                environment: any(named: 'environment'),
+                runInShell: false,
+              ),
+            ).thenAnswer(
+              (_) async => const ShorebirdProcessResult(
+                exitCode: 1,
+                stdout: '',
+                stderr: 'linked application reached trust verification',
+              ),
+            );
+            await expectRefused(
+              'linked application reached trust verification',
+            );
+            verifyNever(releaser.buildReleaseArtifacts);
           },
         );
 
@@ -1839,6 +1877,7 @@ $extra
       expect(exitCode, equals(ExitCode.success.code));
 
       verifyInOrder([
+        () => releaser.publicationSelectionProtocol = 3,
         releaser.assertPreconditions,
         releaser.assertArgsAreValid,
         () => shorebirdValidator.validateFlavors(
@@ -1846,7 +1885,6 @@ $extra
           releasePlatform: ReleasePlatform.android,
         ),
         () => codePushClientWrapper.getApp(appId: appId),
-        () => releaser.publicationSelectionProtocol = 3,
         () => releaser.crashReportingEnabled = false,
         () => logger.info(
           'Building $artifactDisplayName with Flutter $flutterRevision',

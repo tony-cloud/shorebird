@@ -12,6 +12,7 @@ import 'package:shorebird_cli/src/artifact_builder/artifact_builder.dart';
 import 'package:shorebird_cli/src/artifact_manager.dart';
 import 'package:shorebird_cli/src/commands/release/release.dart';
 import 'package:shorebird_cli/src/config/config.dart';
+import 'package:shorebird_cli/src/engine_config.dart';
 import 'package:shorebird_cli/src/executables/ios_linker.dart';
 import 'package:shorebird_cli/src/logging/logging.dart';
 import 'package:shorebird_cli/src/platform.dart' as cli_platform;
@@ -56,6 +57,7 @@ void main() {
       values: {
         artifactBuilderRef.overrideWith(() => artifactBuilder),
         artifactManagerRef.overrideWith(() => artifactManager),
+        engineConfigRef,
         iosLinkerRef.overrideWith(() => iosLinker),
         loggerRef.overrideWith(() => logger),
         cli_platform.platformRef.overrideWith(() => platform),
@@ -231,6 +233,39 @@ void main() {
       });
 
       Future<void> run() => runWithOverrides(releaser.assertArgsAreValid);
+
+      test('protocol 3 uses the managed tool without a local path', () async {
+        releaser.publicationSelectionProtocol = 3;
+        options['codesign'] = true;
+        when(() => iosLinker.toolPath).thenReturn(null);
+        await run();
+        verifyNever(() => iosLinker.toolPath);
+      });
+
+      test('protocol 3 requires a signed IPA', () async {
+        releaser.publicationSelectionProtocol = 3;
+        options['codesign'] = false;
+        await expectLater(run, throwsA(isA<ProcessExit>()));
+        verify(
+          () => logger.err(any(that: contains('signed distribution IPA'))),
+        ).called(1);
+      });
+
+      for (final variable in [
+        'SHOREBIRD_IOS_LINKER',
+        'SHOREBIRD_AOT_LINK_BASE',
+        'SHOREBIRD_AOT_HOST_ABI',
+        'FLUTTER_ENGINE',
+        'SHOREBIRD_RELEASE_SCOPE',
+      ]) {
+        test('protocol 3 refuses an inherited $variable', () async {
+          releaser.publicationSelectionProtocol = 3;
+          options['codesign'] = true;
+          platform = platform.copyWith(environment: {variable: 'override'});
+          await expectLater(run, throwsA(isA<ProcessExit>()));
+          verify(() => logger.err(any(that: contains(variable)))).called(1);
+        });
+      }
 
       test('accepts the default configuration', () async {
         await run();

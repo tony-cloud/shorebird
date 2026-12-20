@@ -69,6 +69,8 @@ const defaultConsoleUrl = 'http://localhost:8080';
 const _localP4Host = 'darwin-arm64';
 const _localP4Scope = 'darwin-arm64-android-arm64-native-runtime';
 const _appleP4Scope = 'darwin-arm64-macos-arm64-interpreter-full';
+const _iosAotLinkScope = 'darwin-arm64-ios-arm64-aot-link';
+const _appleScopes = {_appleP4Scope, _iosAotLinkScope};
 const _appleBuildStatePath = 'flutter/bin/cache/shorebird/state';
 final _catalogDigest = RegExp(r'^[a-f0-9]{64}$');
 
@@ -299,6 +301,9 @@ class ShorebirdEnv {
   bool get hasProtectedMacosInterpreter =>
       _artifactPins()?.scope == _appleP4Scope;
 
+  /// Whether the installed catalog is bound to the iOS ARM64 linker.
+  bool get hasProtectedIosAotLink => _artifactPins()?.scope == _iosAotLinkScope;
+
   /// The enrolled account's writable state within a protected Apple install.
   Directory? get appleBuildState {
     final root = shorebirdRoot;
@@ -318,15 +323,14 @@ class ShorebirdEnv {
     }
 
     final hasClaim =
-        claims(
-          'bin/internal/shorebird_dart_sdk.pins',
-          'local_scope $_appleP4Scope',
-          16 * 1024,
-        ) ||
-        claims(
-          '.shorebird-install/local-scope.json',
-          _appleP4Scope,
-          16 * 1024,
+        _appleScopes.any(
+          (scope) =>
+              claims(
+                'bin/internal/shorebird_dart_sdk.pins',
+                'local_scope $scope',
+                16 * 1024,
+              ) ||
+              claims('.shorebird-install/local-scope.json', scope, 16 * 1024),
         ) ||
         claims(
           '.shorebird-install/cache-authority.json',
@@ -338,7 +342,7 @@ class ShorebirdEnv {
   }
 
   void _assertProtectedAppleInstall() {
-    if (!hasProtectedMacosInterpreter) {
+    if (!_appleScopes.contains(_artifactPins()?.scope)) {
       throw const ToolchainSecurityException(
         'The protected Apple authority requires its installed scope.',
       );
@@ -377,7 +381,7 @@ class ShorebirdEnv {
     final digest = fields['catalog_sha256'];
     final local = fields['contract_version'] == '3';
     if (!security.profile.isHardened ||
-        (appleRequired && fields['local_scope'] != _appleP4Scope) ||
+        (appleRequired && !_appleScopes.contains(fields['local_scope'])) ||
         fields['schema'] != 'open-shorebird.dart-sdk-lock' ||
         (!local && fields['contract_version'] != '2') ||
         fields['security_profile'] != security.profile.value ||
@@ -404,7 +408,7 @@ class ShorebirdEnv {
   ) {
     final scopeSha = fields['local_scope_sha256'];
     final scopeKind = fields['local_scope'];
-    final apple = scopeKind == _appleP4Scope;
+    final apple = _appleScopes.contains(scopeKind);
     final id = security.toolchainId!;
     final root = shorebirdRoot;
     const lockKeys = <String>{
@@ -425,7 +429,7 @@ class ShorebirdEnv {
         security.developmentExceptions ||
         fields.length != lockKeys.length ||
         !fields.keys.every(lockKeys.contains) ||
-        !const {_localP4Scope, _appleP4Scope}.contains(scopeKind) ||
+        !const {_localP4Scope, ..._appleScopes}.contains(scopeKind) ||
         scopeSha == null ||
         !_catalogDigest.hasMatch(scopeSha) ||
         <String>[
@@ -508,7 +512,11 @@ class ShorebirdEnv {
         'contract_version': apple ? 2 : 1,
         'scope': scopeKind,
         'host': _localP4Host,
-        'target': apple ? 'macos-arm64' : 'android-arm64',
+        'target': switch (scopeKind) {
+          _iosAotLinkScope => 'ios-arm64',
+          _appleP4Scope => 'macos-arm64',
+          _ => 'android-arm64',
+        },
         'execution': 'native',
         'provenance': 'locally-controlled-build',
         'security_profile': 'hardened',

@@ -24,7 +24,7 @@ void main() {
         'app_id': release['app_id'],
         'release_version': release['release_version'],
         for (final key in selectionV3TargetScopeFields) key: target[key],
-      });
+      }, selectionProtocol: 3);
       V3PackagedManifest verify() => verifyV3PackagedManifest(
         yamlBytes: _read(input['yaml']! as String),
         pin: _read(input['pin']! as String),

@@ -58,6 +58,14 @@ class IosReleaser extends Releaser with AppleReleaserMixin {
   File? aotLinkKernel;
   Directory? _aotLinkSupplement;
 
+  /// The original sidecar for verification of the signed distribution IPA.
+  String? get aotLinkBase => _aotLinkSupplement == null
+      ? null
+      : p.join(
+          _aotLinkSupplement!.absolute.path,
+          AotLinkSupplement.linkFileName,
+        );
+
   /// Whether this release uses the iOS `aot-link` profile.
   bool get usesAotLink {
     try {
@@ -102,8 +110,7 @@ class IosReleaser extends Releaser with AppleReleaserMixin {
     }
     if (shorebirdEnv.getShorebirdYaml()?.selectionProtocol == 2) {
       logger.err(
-        'The ios-aot-link profile does not support selection_protocol: 2 yet: '
-        'the release scope has no aot-link runtime profile.',
+        'The ios-aot-link profile does not support selection_protocol: 2.',
       );
       throw ProcessExit(ExitCode.usage.code);
     }
@@ -117,7 +124,18 @@ class IosReleaser extends Releaser with AppleReleaserMixin {
       );
       throw ProcessExit(ExitCode.usage.code);
     }
-    if (iosLinker.toolPath == null) {
+    if (selectionProtocol == 3) {
+      final problem = productionAotLinkProblem(
+        shorebirdEnv.getShorebirdYaml()!,
+        argResults.rest,
+      );
+      if (problem != null || !argResults.appleCodesign) {
+        logger.err(
+          problem ?? 'ios-aot-link requires a signed distribution IPA.',
+        );
+        throw ProcessExit(ExitCode.usage.code);
+      }
+    } else if (iosLinker.toolPath == null) {
       logger.err(
         'The ios-aot-link profile needs the ios_linker tool: set '
         '$iosLinkerEnvVar to its .dart/.dill path or executable.',
@@ -147,6 +165,7 @@ If left checked, Xcode will rewrite the build number in the uploaded IPA, so the
     String? splitDebugInfo;
     final aotLink = usesAotLink;
     final aotLinkDd = aotLink ? aotLinkDdMaxBytes : 0;
+    if (aotLink && selectionProtocol == 3) await iosLinker.prepareManaged();
     final build = await runReleaseBuild((buildArgs, base64PublicKey) async {
       splitDebugInfo = splitDebugInfoDirectory(buildArgs);
       // Other profiles leave the build environment alone.
@@ -159,6 +178,10 @@ If left checked, Xcode will rewrite the build number in the uploaded IPA, so the
         artifactBuilder.iosInterpreterBuildEnvironment = {
           ...previous,
           AotLinkEnvironment.tool: iosLinker.requireToolPath(),
+          if (selectionProtocol == 3)
+            'SHOREBIRD_AOT_PATCH_APP_BUILD_ID': shorebirdEnv
+                .getShorebirdYaml()!
+                .aotPatchAppBuildId!,
           if (aotLinkDd > 0) ...{
             AotLinkEnvironment.ddMaxBytes: '$aotLinkDd',
             AotLinkEnvironment.ddPackages: appOwnPackages(projectRoot).join(

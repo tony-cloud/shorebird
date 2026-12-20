@@ -85,6 +85,14 @@ final class V3ReleasePublication {
         nativeLimit: nativeLimit,
       );
       final evidence = await packages.measure(arches, publication: true);
+      requireV3(
+        evidence.every(
+          (item) =>
+              item.aotLinkBase == null || item.primary.releaseId == release.id,
+        ),
+        'scope_mismatch',
+        'the linked iOS archive belongs to another release',
+      );
       for (final id in evidence.map((item) => item.primary.id).toSet()) {
         final local = evidence.where((item) => item.primary.id == id).toList();
         final inspection = packages.inspection(local.first.primary);
@@ -363,6 +371,7 @@ final class V3ReleasePublication {
         manifestDigest: sameDigest.single,
         yaml: first.yaml,
         component: const {'aar', 'xcframework'}.contains(first.primary.arch),
+        aotLinkBase: first.aotLinkBase,
       );
     }
   }
@@ -544,7 +553,20 @@ Future<void> verifyV3FinishedHost({
   required String manifestDigest,
   required List<int> yaml,
   bool component = false,
+  File? aotLinkBase,
 }) async {
+  if (scopes.any((scope) => scope.runtimeProfile == 'ios-aot-link')) {
+    requireV3(
+      !component &&
+          platform == ReleasePlatform.ios &&
+          path.endsWith('.ipa') &&
+          scopes.length == 1 &&
+          aotLinkBase != null &&
+          aotLinkBase.existsSync(),
+      'scope_mismatch',
+      'linked iOS deployment requires the signed IPA and original App.link',
+    );
+  }
   requireV3(
     !component ||
         switch (platform) {
@@ -566,6 +588,7 @@ Future<void> verifyV3FinishedHost({
     platform: platform.name,
     recordManifests: [manifestDigest],
     stage: 'final-host',
+    aotLinkBase: aotLinkBase?.absolute.path,
     targetArches: expected.keys.toList()..sort(),
   );
   final measured = report['publication_targets'];

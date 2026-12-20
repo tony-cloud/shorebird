@@ -24,6 +24,7 @@ class ReleaseSelectionArchive {
     String arch = 'aarch64',
     int protocol = 2,
     void Function(List<int>)? onCompiledYaml,
+    void Function(File binary)? onAotLinkBinary,
   }) {
     if (!const {'ios', 'macos'}.contains(platform) ||
         (platform == 'ios' && arch != 'aarch64') ||
@@ -68,7 +69,7 @@ class ReleaseSelectionArchive {
           .toList();
       if (scopeMembers.length != 1) {
         throw const FormatException(
-          'Apple interpreter requires exactly one architecture scope',
+          'Apple release requires exactly one architecture scope',
         );
       }
       final yamlBytes = policy.content as List<int>;
@@ -77,7 +78,31 @@ class ReleaseSelectionArchive {
         utf8.decode(
           member('shorebird_release_scope_${platform}_$arch.json'),
         ),
+        selectionProtocol: protocol,
       );
+      if (scope.runtimeProfile == runtimeModeIosAotLink) {
+        // The caller measures data and text with the original App.link.
+        if (protocol != 3 ||
+            onAotLinkBinary == null ||
+            file is! Directory ||
+            !file.path.endsWith('.xcarchive') ||
+            policies.length != 1 ||
+            !RegExp(
+              r'^Products/Applications/[^/]+\.app/Frameworks/App\.framework/flutter_assets$',
+            ).hasMatch(prefix) ||
+            scope.appId != appId ||
+            scope.releaseVersion != version ||
+            scope.platform != platform ||
+            scope.arch != arch ||
+            yaml['aot_patch_runtime_mode'] != runtimeModeIosAotLink ||
+            yaml['selection_protocol'] != 3) {
+          throw const FormatException('Invalid linked iOS release scope');
+        }
+        final binary = p.posix.join(p.posix.dirname(prefix), 'App');
+        onAotLinkBinary(File(p.joinAll([file.path, ...binary.split('/')])));
+        onCompiledYaml?.call(yamlBytes);
+        return scope;
+      }
       final profile = yaml['aot_patch_full_replacement'] == true
           ? 'interpreter-full'
           : yaml['aot_patch_structural_updates'] == true

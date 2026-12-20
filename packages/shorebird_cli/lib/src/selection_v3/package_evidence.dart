@@ -2,10 +2,14 @@ import 'dart:convert';
 import 'dart:io';
 
 import 'package:crypto/crypto.dart';
+import 'package:open_aot_patch_tools/open_aot_patch_tools.dart'
+    show AotLinkSupplement, runtimeModeIosAotLink;
+import 'package:path/path.dart' as p;
 import 'package:shorebird_cli/src/archive_analysis/native_selection_archive.dart';
 import 'package:shorebird_cli/src/archive_analysis/release_selection_archive.dart';
 import 'package:shorebird_cli/src/artifact_builder/ios_bytecode_builder.dart';
 import 'package:shorebird_cli/src/artifact_manager.dart';
+import 'package:shorebird_cli/src/executables/ios_linker.dart';
 import 'package:shorebird_cli/src/selection_v3/apple_package.dart';
 import 'package:shorebird_cli/src/selection_v3/producer.dart';
 import 'package:shorebird_cli/src/selection_v3/update_service_trust.dart';
@@ -249,11 +253,37 @@ V3PackagedManifest verifyV3PackagedManifest({
     'P3 deployment declaration',
   );
   final native = scope.runtimeProfile == 'native-aot';
+  final linked = scope.runtimeProfile == runtimeModeIosAotLink;
+  if (linked) {
+    requireV3(
+      profile == 'hardened' &&
+          scope.platform == 'ios' &&
+          scope.arch == 'aarch64' &&
+          (!yaml.containsKey('aot_patch_structural_updates') ||
+              yaml['aot_patch_structural_updates'] == false) &&
+          (!yaml.containsKey('aot_patch_full_replacement') ||
+              yaml['aot_patch_full_replacement'] == false) &&
+          !yaml.keys.whereType<String>().any(
+            (key) =>
+                key.startsWith('aot_patch_') &&
+                !const {
+                  'aot_patch_runtime_mode',
+                  'aot_patch_app_build_id',
+                  'aot_patch_structural_updates',
+                  'aot_patch_full_replacement',
+                }.contains(key),
+          ),
+      'scope_mismatch',
+      'linked iOS runtime policy',
+    );
+  }
   requireV3(
     (yaml['aot_patch_runtime_mode'] ?? 'native-aot') ==
-            (native ? 'native-aot' : 'dart-bytecode-interpreter') &&
+            (native || linked
+                ? scope.runtimeProfile
+                : 'dart-bytecode-interpreter') &&
         yaml['aot_patch_base_snapshot_hash'] ==
-            (native ? null : scope.baseArtifactHash) &&
+            (native || linked ? null : scope.baseArtifactHash) &&
         yaml['aot_patch_host_abi'] == scope.hostAbiHash &&
         (yaml['aot_patch_full_replacement'] ?? false) ==
             (scope.runtimeProfile == 'interpreter-full') &&
@@ -306,14 +336,18 @@ final class V3PackageEvidence {
     this.manifest,
     this.yaml,
     this.primary,
-    this.supplement,
-  );
+    this.supplement, {
+    this.aotLinkBase,
+  });
 
   final ReleaseSelectionScope scope;
   final V3PackagedManifest manifest;
   final List<int> yaml;
   final ReleaseArtifact primary;
   final ReleaseArtifact? supplement;
+
+  /// Original authenticated App.link used to measure the signed IPA.
+  final File? aotLinkBase;
 
   SelectionV3Json get target => {
     for (final field in selectionV3TargetScopeFields)
@@ -530,7 +564,7 @@ final class V3PackageSet {
       final supplementFile = supplement == null
           ? null
           : await _download(supplement, '.zip', target?['supplement']);
-      final measured = measureV3Package(
+      final measured = await measureV3Package(
         producer: producer,
         release: release,
         platform: platform,
@@ -539,12 +573,25 @@ final class V3PackageSet {
         primary: package,
         inspectedPackage: inspection(primary).package,
         supplement: supplementFile,
+        releaseId: primary.releaseId,
         nativeLimit: nativeLimit,
         expectedDigest: target?['manifest_sha256'] as String?,
         publication: publication,
       );
       final manifest = measured.manifest;
       final scope = measured.scope;
+      if (scope.runtimeProfile == runtimeModeIosAotLink) {
+        requireV3(
+          primary.arch == 'xcarchive' &&
+              primary.platform == ReleasePlatform.ios &&
+              supplement?.arch == 'ios_supplement' &&
+              supplement?.platform == ReleasePlatform.ios &&
+              supplement?.releaseId == primary.releaseId,
+          'scope_mismatch',
+          'linked iOS publication requires the original xcarchive '
+              'and supplement',
+        );
+      }
       final encodedYaml = measured.yaml;
       final evidence = V3PackageEvidence(
         scope,
@@ -552,6 +599,7 @@ final class V3PackageSet {
         encodedYaml,
         primary,
         supplement,
+        aotLinkBase: measured.aotLinkBase,
       );
       if (authority != null) {
         requireV3(
@@ -575,7 +623,14 @@ final class V3PackageSet {
 }
 
 /// Measures a private package snapshot and verifies its original baseline.
-({ReleaseSelectionScope scope, V3PackagedManifest manifest, List<int> yaml})
+Future<
+  ({
+    ReleaseSelectionScope scope,
+    V3PackagedManifest manifest,
+    List<int> yaml,
+    File? aotLinkBase,
+  })
+>
 measureV3Package({
   required V3Producer producer,
   required SelectionV3Json release,
@@ -589,10 +644,12 @@ measureV3Package({
   String? expectedDigest,
   bool publication = false,
   bool enforceNativeLimit = true,
-}) {
+  int? releaseId,
+}) async {
   final native = NativeSelectionArchive.platforms.contains(platform.name);
   final appId = _string(release, 'app_id');
   final version = _string(release, 'release_version');
+  File? linkedBinary;
   List<int>? yaml;
   void capture(List<int> bytes) {
     final last = yaml;
@@ -625,8 +682,9 @@ measureV3Package({
           arch: arch,
           protocol: 3,
           onCompiledYaml: capture,
+          onAotLinkBinary: (file) => linkedBinary = file,
         );
-  if (!native) {
+  if (!native && linkedBinary == null) {
     requireV3(
       supplement != null,
       'scope_mismatch',
@@ -652,7 +710,88 @@ measureV3Package({
     expectedDigest: expectedDigest,
     publicationTime: publication ? v3Now : null,
   );
-  return (scope: scope, manifest: manifest, yaml: encodedYaml);
+  File? aotLinkBase;
+  if (linkedBinary case final binary?) {
+    requireV3(
+      supplement != null &&
+          (!enforceNativeLimit ||
+              manifest.nativeLimit == (nativeLimit ?? selectionV3NativeBytes)),
+      'scope_mismatch',
+      'linked iOS release needs its original supplement and native byte limit',
+    );
+    aotLinkBase = await verifyV3AotLinkBaseline(
+      binary: binary,
+      supplement: supplement!,
+      scope: scope,
+      releaseId: releaseId,
+      scratch: inspectedPackage!.parent,
+    );
+  }
+  return (
+    scope: scope,
+    manifest: manifest,
+    yaml: encodedYaml,
+    aotLinkBase: aotLinkBase,
+  );
+}
+
+/// Reconstructs the exact updater base from the archived App and its sidecar.
+/// The returned sidecar remains in the caller's private verification directory.
+Future<File> verifyV3AotLinkBaseline({
+  required File binary,
+  required File supplement,
+  required ReleaseSelectionScope scope,
+  required Directory scratch,
+  int? releaseId,
+}) async {
+  final directory = scratch.createTempSync('linked-release-');
+  await artifactManager.extractReleaseSupplement(
+    zipFile: supplement,
+    outputDirectory: directory,
+  );
+  final record = AotLinkSupplement.verify(directory);
+  final metadata = selectionV3Object(
+    decodeSelectionV3Json(
+      readV3File(
+        File(p.join(directory.path, AotLinkSupplement.manifestFileName)),
+        selectionV3ControlBytes,
+      ),
+    ),
+  );
+  final baseLink = File(p.join(directory.path, AotLinkSupplement.linkFileName));
+  requireV3(
+    metadata['runtime_mode'] == runtimeModeIosAotLink &&
+        record.appBuildId == scope.releaseVersion &&
+        (record.releaseId ?? 0) > 0 &&
+        (releaseId == null || record.releaseId == releaseId) &&
+        record.files.values.every((file) => file.size > 0) &&
+        FileSystemEntity.typeSync(binary.path, followLinks: false) ==
+            FileSystemEntityType.file &&
+        (await sha256.bind(binary.openRead()).first).toString() ==
+            record.files[AotLinkSupplement.releaseBinaryFileName]!.sha256,
+    'scope_mismatch',
+    'the linked supplement differs from the archived iOS release',
+  );
+  await iosLinker.prepareManaged();
+  final info = await iosLinker.info(base: binary.path, baseLink: baseLink.path);
+  final diffBase = File(p.join(scratch.path, 'App.diffbase'));
+  if (diffBase.existsSync()) diffBase.deleteSync();
+  await iosLinker.diffBase(
+    base: binary.path,
+    baseLink: baseLink.path,
+    out: diffBase.path,
+  );
+  requireV3(
+    info.format == 'macho' &&
+        info.textSize == record.textImageSize &&
+        info.textSha256 == record.releaseTextSha256 &&
+        diffBase.lengthSync() > info.textSize &&
+        (await sha256.bind(diffBase.openRead()).first).toString() ==
+            scope.baseArtifactHash,
+    'scope_mismatch',
+    'the iOS data and text images differ from the packaged release scope',
+  );
+  return baseLink;
 }
 
 /// Presents a private Apple archive as the layout Flutter's verifier expects.

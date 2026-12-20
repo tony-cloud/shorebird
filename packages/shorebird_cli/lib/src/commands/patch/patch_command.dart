@@ -7,6 +7,8 @@ import 'package:collection/collection.dart';
 import 'package:crypto/crypto.dart';
 import 'package:mason_logger/mason_logger.dart';
 import 'package:meta/meta.dart';
+import 'package:open_aot_patch_tools/open_aot_patch_tools.dart'
+    show runtimeModeIosAotLink;
 import 'package:path/path.dart' as p;
 import 'package:scoped_deps/scoped_deps.dart';
 import 'package:shorebird_cli/src/api_error_exit.dart';
@@ -35,6 +37,7 @@ import 'package:shorebird_cli/src/extensions/version.dart';
 import 'package:shorebird_cli/src/flutter_build_options.dart';
 import 'package:shorebird_cli/src/formatters/formatters.dart';
 import 'package:shorebird_cli/src/interactive_mode.dart';
+import 'package:shorebird_cli/src/ios_aot_link.dart';
 import 'package:shorebird_cli/src/json_output.dart';
 import 'package:shorebird_cli/src/logging/logging.dart';
 import 'package:shorebird_cli/src/metadata/metadata.dart';
@@ -1319,14 +1322,18 @@ NOTE: this is ${styleBold.wrap('not')} recommended. A patch built with different
         );
         final runtimeOverride =
             platform.environment['SHOREBIRD_IOS_PATCH_RUNTIME_MODE'];
+        final mode = shorebirdEnv.getShorebirdYaml()?.aotPatchRuntimeMode;
+        final aotLink =
+            release.selectionProtocol == 3 &&
+            patcher.releaseType == ReleaseType.ios &&
+            mode == runtimeModeIosAotLink;
         if (!native &&
             (!const {
                   ReleaseType.ios,
                   ReleaseType.iosFramework,
                   ReleaseType.macos,
                 }.contains(patcher.releaseType) ||
-                shorebirdEnv.getShorebirdYaml()?.aotPatchRuntimeMode !=
-                    'dart-bytecode-interpreter' ||
+                (!aotLink && mode != 'dart-bytecode-interpreter') ||
                 const {
                   '1',
                   'true',
@@ -1336,24 +1343,25 @@ NOTE: this is ${styleBold.wrap('not')} recommended. A patch built with different
                 ) ||
                 (runtimeOverride != null &&
                     runtimeOverride.trim().isNotEmpty &&
-                    runtimeOverride.trim() != 'dart-bytecode-interpreter'))) {
+                    runtimeOverride.trim() != mode))) {
           usageException(
             'Patch publication requires the released '
-            'Apple interpreter profile.',
+            'Apple runtime profile.',
           );
         }
-        if (native) {
+        if (native || aotLink) {
           final yaml = shorebirdEnv.getShorebirdYaml()!;
-          if (!const <String?>{
-                null,
-                'native-aot',
-              }.contains(yaml.aotPatchRuntimeMode) ||
+          if ((native &&
+                  !const <String?>{
+                    null,
+                    'native-aot',
+                  }.contains(yaml.aotPatchRuntimeMode)) ||
               yaml.aotPatchLicenseType == null ||
               !RegExp(
                 r'^[a-z][a-z0-9_-]{0,63}$',
               ).hasMatch(yaml.aotPatchLicenseType!)) {
             usageException(
-              'Native patches require native-aot policy '
+              'Native and linked iOS patches require a matching runtime '
               'and a canonical aot_patch_license_type.',
             );
           }
@@ -1798,7 +1806,19 @@ NOTE: this is ${styleBold.wrap('not')} recommended. A patch built with different
     final releasePlatform = patcher.releaseType.releasePlatform.name;
     final toolchain = loadToolchainSecurityOrExit();
     if (!toolchain.profile.isHardened) return;
-    final selectedProtocol = shorebirdEnv.getShorebirdYaml()?.selectionProtocol;
+    final yaml = shorebirdEnv.getShorebirdYaml();
+    if (yaml?.aotPatchRuntimeMode == runtimeModeIosAotLink) {
+      final problem = productionAotLinkProblem(yaml!, results.rest);
+      if (problem != null) usageException(problem);
+      if (patcher.releaseType != ReleaseType.ios ||
+          toolchain.profile != SecurityProfile.hardened ||
+          results.flagPresent('obfuscate')) {
+        usageException(
+          'ios-aot-link requires a hardened iOS app without obfuscation.',
+        );
+      }
+    }
+    final selectedProtocol = yaml?.selectionProtocol;
     if (selectedProtocol != null && selectedProtocol != 3) {
       usageException('Hardened patches require selection_protocol: 3.');
     }

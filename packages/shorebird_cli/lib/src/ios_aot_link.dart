@@ -3,6 +3,8 @@ import 'dart:io';
 
 import 'package:open_aot_patch_tools/open_aot_patch_tools.dart';
 import 'package:path/path.dart' as p;
+import 'package:shorebird_cli/src/config/config.dart';
+import 'package:shorebird_cli/src/engine_config.dart';
 import 'package:shorebird_cli/src/platform.dart';
 import 'package:shorebird_cli/src/shorebird_env.dart';
 import 'package:yaml/yaml.dart';
@@ -47,6 +49,57 @@ bool iosAotLinkSelected() {
     }
   }
   return yamlSelects;
+}
+
+/// Production builds obtain all compiler inputs from the pinned toolchain,
+/// the project policy and the verified release supplement.
+String? productionAotLinkProblem(ShorebirdYaml yaml, List<String> args) {
+  if ((yaml.selectionProtocol ?? 3) != 3 ||
+      (yaml.aotPatchStructuralUpdates ?? false) ||
+      (yaml.aotPatchFullReplacement ?? false) ||
+      yaml.aotPatchBaseFlavorId != null ||
+      yaml.aotPatchBaseLicenseType != null ||
+      yaml.aotPatchFlavorId != null ||
+      yaml.aotPatchSdkHash != null ||
+      yaml.aotPatchObfuscationMapHash != null ||
+      yaml.aotPatchBaseSnapshotHash != null ||
+      yaml.aotPatchKeyId != null ||
+      yaml.aotPatchKeyHex != null ||
+      yaml.aotPatchBytecodePath != null) {
+    return 'ios-aot-link requires protocol 3 without interpreter settings '
+        'or a configured baseline.';
+  }
+  const reserved = {
+    AotLinkEnvironment.tool,
+    AotLinkEnvironment.base,
+    AotLinkEnvironment.ddTargets,
+    AotLinkEnvironment.ddMaxBytes,
+    AotLinkEnvironment.ddPackages,
+    'SHOREBIRD_AOT_HOST_ABI',
+    'SHOREBIRD_AOT_PATCH_RUNTIME_MODE',
+    'SHOREBIRD_AOT_PATCH_APP_BUILD_ID',
+    'SHOREBIRD_AOT_PATCH_BASE_SNAPSHOT_HASH',
+    'SHOREBIRD_AOT_BASE_SNAPSHOT_HASH',
+    'SHOREBIRD_RELEASE_SCOPE',
+    'SHOREBIRD_NATIVE_SELECTION_MANIFEST',
+    'SHOREBIRD_INTERPRETER_BASE',
+    'SHOREBIRD_AOT_REPLACEMENT_BASE',
+    'SHOREBIRD_IOS_NATIVE_AOT_PATCH',
+    'FLUTTER_ENGINE',
+    'FLUTTER_PREBUILT_ENGINE_VERSION',
+  };
+  final overrides = reserved.where(platform.environment.containsKey);
+  if (overrides.isNotEmpty) {
+    return 'Unset ${overrides.join(', ')} for a managed ios-aot-link build.';
+  }
+  if (engineConfig.localEngine != null ||
+      engineConfig.localEngineHost != null ||
+      engineConfig.localEngineSrcPath != null ||
+      args.any((arg) => arg.startsWith('--local-engine'))) {
+    return 'ios-aot-link requires the pinned Flutter engine. '
+        'Remove local engine options.';
+  }
+  return null;
 }
 
 /// A configuration the `aot-link` profile does not allow.

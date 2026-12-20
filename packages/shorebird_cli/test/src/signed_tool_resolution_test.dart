@@ -212,6 +212,27 @@ void main() {
       verifyNoMoreInteractions(child);
     });
 
+    test('rejects an iOS linker outside the protected installation', () async {
+      when(() => canonical.env.hasProtectedIosAotLink).thenReturn(true);
+      final tool = canonical.file('ios_linker', executable: true);
+      canonical.stubResolver('ios-linker', report: canonical.report(tool));
+      await expectLater(
+        canonical.run(resolveManagedIosLinker),
+        throwsA(_failureContaining('protected iOS ARM64 installation')),
+      );
+      canonical.verifyResolver('ios-linker');
+      verifyNoMoreInteractions(child);
+    });
+
+    test('does not resolve an iOS linker for another producer scope', () async {
+      when(() => canonical.env.hasProtectedIosAotLink).thenReturn(false);
+      await expectLater(
+        canonical.run(resolveManagedIosLinker),
+        throwsA(_failureContaining('protected iOS ARM64 toolchain')),
+      );
+      verifyZeroInteractions(child);
+    });
+
     test('rejects a changed compiler snapshot before any host probe', () async {
       final files = {
         'ios-engine': canonical.file('Flutter'),

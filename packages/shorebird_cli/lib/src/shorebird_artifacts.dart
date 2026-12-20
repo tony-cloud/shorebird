@@ -77,6 +77,21 @@ Future<String> resolvePatchExecutable() async {
   return _resolveSignedTool('patch');
 }
 
+/// Resolves the linker only from the protected iOS production catalog.
+Future<String> resolveManagedIosLinker() async {
+  if (toolchainSecurity.profile != SecurityProfile.hardened ||
+      toolchainSecurity.developmentExceptions ||
+      !shorebirdEnv.hasProtectedIosAotLink ||
+      platform.environment.containsKey('SHOREBIRD_IOS_LINKER')) {
+    throw const CacheUpdateFailure(
+      'ios-aot-link requires the protected iOS ARM64 toolchain. '
+      'Unset SHOREBIRD_IOS_LINKER.',
+      retryable: false,
+    );
+  }
+  return _resolveSignedTool('ios-linker');
+}
+
 /// Resolves [artifact] before the CLI executes it or passes it to a tool.
 Future<String> resolveShorebirdArtifactPath(ShorebirdArtifact artifact) async {
   if (!toolchainSecurity.profile.isHardened) {
@@ -233,12 +248,24 @@ Future<String> _resolveSignedTool(
   final flutterRoot = shorebirdEnv.flutterDirectory;
   final file = File(path);
   final apple = shorebirdEnv.appleBuildState != null;
+  if (name == 'ios-linker' && (!apple || host != 'darwin-arm64')) {
+    fail('the linker must come from the protected iOS ARM64 installation.');
+  }
   final root = apple && name == 'patch'
       ? shorebirdEnv.shorebirdRoot
       : flutterRoot;
   if (apple) {
     const release = 'bin/cache/artifacts/engine/darwin-x64-release';
+    const ios = 'bin/cache/artifacts/engine/ios-release';
     final member = switch (name) {
+      'ios-linker' when shorebirdEnv.hasProtectedIosAotLink =>
+        '$ios/ios_linker',
+      'ios-engine' when shorebirdEnv.hasProtectedIosAotLink =>
+        '$ios/Flutter.xcframework/ios-arm64/Flutter.framework/Flutter',
+      'ios-gen-snapshot' when shorebirdEnv.hasProtectedIosAotLink =>
+        '$ios/gen_snapshot_arm64',
+      'ios-analyze-snapshot' when shorebirdEnv.hasProtectedIosAotLink =>
+        '$ios/analyze_snapshot_arm64',
       'patch' => 'bin/internal/tools/patch/patch',
       'macos-full-engine' =>
         '$release/FlutterMacOS.xcframework/macos-arm64/'

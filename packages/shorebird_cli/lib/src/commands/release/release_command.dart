@@ -324,6 +324,7 @@ Flutter, it must equal the version of the app that embeds the module.''',
     };
     final profiles = <Releaser, BytecodeProfile?>{};
     for (final releaser in releasers) {
+      releaser.publicationSelectionProtocol = 3;
       await releaser.assertPreconditions();
       profiles[releaser] = await assertArgsAreValid(releaser);
       _assertProtocol3Runtime(releaser);
@@ -364,7 +365,6 @@ Flutter, it must equal the version of the app that embeds the module.''',
       );
       _releaseRecord = null;
       releaser
-        ..publicationSelectionProtocol = 3
         ..crashReportingEnabled = app.crashReportingEnabled
         ..keepsSymbolIndexes = !upload;
       final run = _buildRun =
@@ -884,6 +884,9 @@ Flutter, it must equal the version of the app that embeds the module.''',
         targetArches: arches,
         recordManifests: targetRecords.isEmpty ? manifests : const [],
         recordTargets: targetRecords,
+        aotLinkBase: stage == 'final-host' && releaser is IosReleaser
+            ? releaser.aotLinkBase
+            : null,
       );
     }
 
@@ -1337,19 +1340,20 @@ Flutter, it must equal the version of the app that embeds the module.''',
     final native = NativeSelectionArchive.platforms.contains(
       type.releasePlatform.name,
     );
-    if (!(native
-        ? const <String?>{
-            null,
-            'native-aot',
-          }.contains(yaml?.aotPatchRuntimeMode)
-        : const {
-                ReleaseType.ios,
-                ReleaseType.iosFramework,
-                ReleaseType.macos,
-              }.contains(type) &&
-              yaml?.aotPatchRuntimeMode == 'dart-bytecode-interpreter')) {
+    final supported = switch (yaml?.aotPatchRuntimeMode) {
+      null || open_patch.runtimeModeNativeAot => native,
+      open_patch.runtimeModeDartBytecodeInterpreter => const {
+        ReleaseType.ios,
+        ReleaseType.iosFramework,
+        ReleaseType.macos,
+      }.contains(type),
+      open_patch.runtimeModeIosAotLink => type == ReleaseType.ios,
+      _ => false,
+    };
+    if (!supported) {
       usageException(
-        'Protocol 3 requires a supported native or Apple interpreter host.',
+        'Protocol 3 requires a supported native, Apple interpreter or '
+        'iOS AOT link host.',
       );
     }
     if (upload &&

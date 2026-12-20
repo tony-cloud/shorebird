@@ -4,7 +4,7 @@ import 'package:shorebird_code_push_protocol/selection_v3.dart';
 import 'package:test/test.dart';
 
 const _manifestDigest =
-    '4fbc1c781bd5b6ec3fe81d1f56efe14e36b3908fae13c4313ece968a330ca634';
+    'c39ef6b5aee44ceca6c3ca1ad1c7bf9108466fe26390ba9a2608c71030c850ed';
 final _corpus = Directory('test/fixtures/selection-v3');
 
 List<int> _read(String name) => File('${_corpus.path}/$name').readAsBytesSync();
@@ -51,6 +51,144 @@ void main() {
       _corpus.listSync(recursive: true).whereType<File>().length,
       _map(manifest['files']).length + 1,
     );
+  });
+
+  group('iOS AOT link', () {
+    final scopeMismatch = throwsA(
+      isA<SelectionV3Exception>().having(
+        (e) => e.code,
+        'code',
+        'scope_mismatch',
+      ),
+    );
+
+    test('binds the diff base, whole VMCode file and plaintext delta', () {
+      final target = validateSelectionV3Body(
+        'target',
+        _document('package/target-ios-aot-link.json'),
+      );
+      final statement = openSelectionV3Signed(
+        'patch-artifact',
+        _document('certificates/artifact-ios-aot-link.json'),
+      ).payload;
+      expect(target['runtime_profile'], 'ios-aot-link');
+      expect(target['supplement'], isNotNull);
+      expect(
+        target['base_artifact_hash'],
+        selectionV3Digest(_read('content/ios-aot-link-base.bin')),
+      );
+      expect(statement['base_artifact_hash'], target['base_artifact_hash']);
+      expect(statement['format'], 'ios-aot-link-vmcode-v1');
+      expect(statement['encryption'], 'transport-aes-256-gcm');
+      expect(statement['artifact_key_id'], isNull);
+      for (final (key, suffix) in [
+        ('artifact', 'artifact.bin'),
+        ('transport', 'transport.zst'),
+      ]) {
+        final bytes = _read('content/ios-aot-link-$suffix');
+        expect(statement[key], {
+          'size': '${bytes.length}',
+          'sha256': selectionV3Digest(bytes),
+        });
+      }
+    });
+
+    test('rejects missing supplements and non-device targets', () {
+      final target = _map(_document('package/target-ios-aot-link.json'));
+      for (final change in [
+        {'supplement': null},
+        {'platform': 'android'},
+        {'arch': 'x86_64'},
+        {'host_abi_hash': 'aa' * 32},
+      ]) {
+        expect(
+          () => validateSelectionV3Body('target', {...target, ...change}),
+          scopeMismatch,
+        );
+      }
+    });
+
+    test('rejects incompatible runtime, format, encryption and sizes', () {
+      final statement = openSelectionV3Signed(
+        'patch-artifact',
+        _document('certificates/artifact-ios-aot-link.json'),
+      ).payload;
+      for (final change in [
+        {'runtime_profile': 'native-aot'},
+        {'format': 'native-aot-image-v1'},
+        {'format': 'open-aot-vmcode-encrypted-v1'},
+        {'encryption': 'artifact-aes-256-gcm', 'artifact_key_id': 'key'},
+        {'artifact_key_id': 'key'},
+        {
+          'release': {
+            ..._map(statement['release']),
+            'security_profile': 'hardened-diversified',
+            'diversification_profile_id': 'sha256:${'11' * 32}',
+          },
+        },
+      ]) {
+        expect(
+          () => validateSelectionV3Body('patch-artifact', {
+            ...statement,
+            ...change,
+          }),
+          scopeMismatch,
+        );
+      }
+      expect(
+        () => validateSelectionV3Body('patch-artifact', {
+          ...statement,
+          'transport': {
+            ..._map(statement['transport']),
+            'size': '${selectionV3PatchBytes + 1}',
+          },
+        }),
+        throwsFormatException,
+      );
+    });
+
+    test('enforces the profile in checks and signed descriptors', () {
+      final online = openSelectionV3Signed(
+        'online-selection',
+        _document('certificates/selection-ios-aot-link.json'),
+      ).payload;
+      final question = _map(online['request']);
+      final descriptor = _map(_map(online['grant'])['descriptor']);
+      expect(question['runtime_profile'], 'ios-aot-link');
+      expect(_map(descriptor['scope'])['runtime_profile'], 'ios-aot-link');
+      expect(
+        () => validateSelectionV3Body('check-request', {
+          'selection_protocol': 3,
+          'request': {...question, 'arch': 'arm'},
+        }),
+        scopeMismatch,
+      );
+      expect(
+        () => validateSelectionV3Body('online-selection', {
+          ...online,
+          'delivery': {..._map(online['delivery']), 'encryption': null},
+        }),
+        scopeMismatch,
+      );
+      expect(
+        () => validateSelectionV3Body('online-selection', {
+          ...online,
+          'request': {...question, 'runtime_profile': 'native-aot'},
+        }),
+        scopeMismatch,
+      );
+      expect(
+        () => validateSelectionV3Body('descriptor', {
+          ...descriptor,
+          'target': {
+            ..._map(descriptor['target']),
+            'encryption': 'artifact-aes-256-gcm',
+            'artifact_key_id': 'key',
+          },
+        }),
+        scopeMismatch,
+      );
+    });
   });
 
   for (final vector in selectionV3Objects(manifest['cases'])) {

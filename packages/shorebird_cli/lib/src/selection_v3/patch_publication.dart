@@ -1,6 +1,8 @@
 import 'dart:io';
 
 import 'package:crypto/crypto.dart';
+import 'package:open_aot_patch_tools/open_aot_patch_tools.dart'
+    show runtimeModeIosAotLink;
 import 'package:shorebird_cli/src/archive_analysis/native_selection_archive.dart';
 import 'package:shorebird_cli/src/code_push_client_wrapper.dart';
 import 'package:shorebird_cli/src/commands/patch/macos_patcher.dart';
@@ -146,6 +148,19 @@ final class V3PatchPublication {
       'scope_mismatch',
       'use the patch command for the admitted package kind',
     );
+    if (runtime == runtimeModeIosAotLink) {
+      final linked = evidence.single;
+      requireV3(
+        linked.primary.releaseId == release.id &&
+            linked.aotLinkBase != null &&
+            linked.scope.runtimeProfile == runtimeModeIosAotLink,
+        'scope_mismatch',
+        'the linked supplement is not from this release',
+      );
+      patcher
+        ..nativeSelectionScopes = {linked.scope.arch: linked.scope}
+        ..nativeArtifactLimit = linked.manifest.nativeLimit;
+    }
     if (natives) {
       final primary = packages.file(evidence.first.primary);
       final libraries = NativeSelectionArchive.baselines(
@@ -183,6 +198,8 @@ final class V3PatchPublication {
 
   static String _runtime(ShorebirdYaml yaml, {required bool native}) => native
       ? 'native-aot'
+      : yaml.aotPatchRuntimeMode == runtimeModeIosAotLink
+      ? runtimeModeIosAotLink
       : (yaml.aotPatchFullReplacement ?? false)
       ? 'interpreter-full'
       : (yaml.aotPatchStructuralUpdates ?? false)
@@ -281,12 +298,14 @@ final class V3PatchPublication {
     for (final artifact in entries) {
       final package = packagesByArch[artifact.arch]!;
       final target = package.target;
-      final isNative = target['runtime_profile'] == 'native-aot';
+      final transportEncrypted = selectionV3UsesTransportEncryption(
+        target['runtime_profile'],
+      );
       final installedSize = artifact.installedSize;
       requireV3(
         artifact.variantId == variant &&
             artifact.licenseType != null &&
-            (artifact.artifactKeyId == null) == isNative &&
+            (artifact.artifactKeyId == null) == transportEncrypted &&
             installedSize != null &&
             installedSize > 0,
         'scope_mismatch',
@@ -331,10 +350,8 @@ final class V3PatchPublication {
         'patch_number': '${reservation.number}',
         'variant_id': variant,
         'license_type': artifact.licenseType,
-        'format': isNative
-            ? 'native-aot-image-v1'
-            : 'open-aot-vmcode-encrypted-v1',
-        'encryption': isNative
+        'format': selectionV3ArtifactFormat(target['runtime_profile']),
+        'encryption': transportEncrypted
             ? 'transport-aes-256-gcm'
             : 'artifact-aes-256-gcm',
         'artifact_key_id': artifact.artifactKeyId,

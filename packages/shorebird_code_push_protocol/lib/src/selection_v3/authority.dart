@@ -662,7 +662,7 @@ SelectionV3Signed verifySelectionV3Statement(
     'scope_mismatch',
     'artifact release or target',
   );
-  if (payload['runtime_profile'] == 'native-aot') {
+  if (selectionV3UsesTransportEncryption(payload['runtime_profile'])) {
     validateSelectionV3Blob(
       selectionV3Object(payload['artifact']),
       nativeLimit,

@@ -891,6 +891,7 @@ Reason: Exited with code $exitCode.''',
     Map<String, String> recordTargets = const {},
     String stage = 'build',
     List<String> targetArches = const [],
+    String? aotLinkBase,
   }) async {
     final result = await process.run(
       'flutter',
@@ -905,7 +906,10 @@ Reason: Exited with code $exitCode.''',
         for (final MapEntry(key: path, value: digest) in recordTargets.entries)
           '--target-record=$path=$digest',
       ],
-      environment: securityBuildEnvironment,
+      environment: {
+        ...securityBuildEnvironment,
+        'SHOREBIRD_AOT_LINK_BASE': ?aotLinkBase,
+      },
       runInShell: false,
     );
     final output = '${result.stdout}'.trim();

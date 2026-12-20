@@ -1,5 +1,7 @@
+import 'dart:convert';
 import 'dart:io';
 
+import 'package:crypto/crypto.dart';
 import 'package:mason_logger/mason_logger.dart';
 import 'package:open_aot_patch_tools/open_aot_patch_tools.dart';
 import 'package:path/path.dart' as p;
@@ -14,6 +16,9 @@ import 'package:shorebird_cli/src/logging/logging.dart';
 import 'package:shorebird_cli/src/platform/platform.dart';
 import 'package:shorebird_cli/src/shorebird_env.dart';
 import 'package:shorebird_cli/src/third_party/flutter_tools/lib/flutter_tools.dart';
+import 'package:shorebird_code_push_protocol/selection_v3.dart';
+import 'package:shorebird_code_push_protocol/shorebird_code_push_protocol.dart'
+    show ReleaseSelectionScope;
 
 /// The iOS `aot-link` patch route.
 ///
@@ -113,10 +118,27 @@ mixin IosAotLinkPatcherMixin
   String _supplementFile(String name) =>
       p.join(releaseSupplementDirectory!.path, name);
 
+  /// The scope is measured from the archive and checked against authority
+  /// before the command installs the release SDK or reserves a patch number.
+  ReleaseSelectionScope get _linkedScope {
+    final scope = nativeSelectionScopes['aarch64'];
+    requireV3(
+      scope != null &&
+          nativeSelectionScopes.length == 1 &&
+          scope.runtimeProfile == runtimeModeIosAotLink &&
+          scope.platform == 'ios' &&
+          scope.arch == 'aarch64',
+      'scope_mismatch',
+      'missing verified linked iOS release scope',
+    );
+    return scope!;
+  }
+
   /// Runs [build] (the flutter build of the patch) with the environment that
   /// makes flutter_tools compile against the release.
   Future<T> withAotLinkBuild<T>(Future<T> Function() build) async {
     final supplement = verifyAotLinkSupplement();
+    if (selectionProtocol == 3) await iosLinker.prepareManaged();
     if (iosLinker.toolPath == null) {
       logger.err(
         'The ios-aot-link profile needs the ios_linker tool: set '
@@ -153,6 +175,10 @@ mixin IosAotLinkPatcherMixin
     artifactBuilder.iosInterpreterBuildEnvironment = {
       ...previous,
       AotLinkEnvironment.tool: iosLinker.requireToolPath(),
+      if (selectionProtocol == 3) ...{
+        'SHOREBIRD_RELEASE_SCOPE': jsonEncode(_linkedScope.toJson()),
+        'SHOREBIRD_AOT_PATCH_APP_BUILD_ID': _linkedScope.releaseVersion,
+      },
       AotLinkEnvironment.base: p.absolute(
         _supplementFile(AotLinkSupplement.linkFileName),
       ),
@@ -217,6 +243,9 @@ mixin IosAotLinkPatcherMixin
       fail(error);
     }
 
+    final checkedHash = selectionProtocol == 3
+        ? (await sha256.bind(vmcode.openRead()).first).toString()
+        : null;
     final checkProgress = logger.progress('Verifying the linked patch');
     try {
       await iosLinker.check(
@@ -276,6 +305,7 @@ The rest runs in the simulator and may be much slower. ${report.unlinkedEntries}
     );
 
     final diffBase = File(aotLinkDiffBasePath);
+    if (diffBase.existsSync()) diffBase.deleteSync();
     final diffProgress = logger.progress('Creating the patch download');
     try {
       await iosLinker.diffBase(
@@ -287,6 +317,14 @@ The rest runs in the simulator and may be much slower. ${report.unlinkedEntries}
       diffProgress.fail();
       fail(error);
     }
+    if (selectionProtocol == 3) {
+      requireV3(
+        (await sha256.bind(diffBase.openRead()).first).toString() ==
+            _linkedScope.baseArtifactHash,
+        'scope_mismatch',
+        'the patch diff base differs from the admitted iOS release',
+      );
+    }
     // The hash and signature are of the whole vmcode, which is what the
     // updater has after applying the download to the installed release.
     final bundle = await createDiffBundle(
@@ -296,8 +334,13 @@ The rest runs in the simulator and may be much slower. ${report.unlinkedEntries}
       progress: diffProgress,
       podfileLockHash: podfileLockHash,
     );
+    requireV3(
+      checkedHash == null || bundle.hash == checkedHash,
+      'artifact_unapproved',
+      'the vmcode changed after linker verification',
+    );
     diffProgress.complete();
-    if (bundle.hashSignature == null) {
+    if (selectionProtocol != 3 && bundle.hashSignature == null) {
       logger.warn(
         'This patch is not signed. A release built with patch signing '
         '(the default) will refuse it.',

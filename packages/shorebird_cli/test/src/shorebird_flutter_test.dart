@@ -1973,6 +1973,7 @@ origin/flutter_release/3.47.9''';
           final advisory = File(p.join(state.path, 'cli-precache.stamp'))
             ..writeAsStringSync('old');
           when(() => shorebirdEnv.appleBuildState).thenReturn(state);
+          when(() => shorebirdEnv.hasProtectedIosAotLink).thenReturn(false);
           const args = [
             '--no-version-check',
             'precache',
@@ -2004,6 +2005,29 @@ origin/flutter_release/3.47.9''';
               workingDirectory: p.join(targetDirectory.path, 'bin'),
             ),
           ).called(2);
+          when(() => shorebirdEnv.hasProtectedIosAotLink).thenReturn(true);
+          await runWithOverrides(
+            () => shorebirdFlutter.installRevisionForBuild(
+              revision: revision,
+              releaseType: ReleaseType.ios,
+            ),
+          );
+          verify(
+            () => process.run(
+              'flutter',
+              ['--no-version-check', 'precache', '--ios', '--offline'],
+              workingDirectory: p.join(targetDirectory.path, 'bin'),
+            ),
+          ).called(1);
+          await expectLater(
+            runWithOverrides(
+              () => shorebirdFlutter.installRevisionForBuild(
+                revision: revision,
+                releaseType: ReleaseType.macos,
+              ),
+            ),
+            throwsA(isA<ToolchainSecurityException>()),
+          );
           verifyNoMoreInteractions(process);
           expect(advisory.readAsStringSync(), 'old');
           verifyZeroInteractions(git);
