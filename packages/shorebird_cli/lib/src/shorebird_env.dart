@@ -291,6 +291,10 @@ class ShorebirdEnv {
   /// The catalog digest supplied by the installed hardened distribution.
   String? get artifactCatalogSha256 => _artifactPins()?.digest;
 
+  /// Whether the installed catalog is bound to the Android ARM64 producer.
+  bool get hasProtectedAndroidRuntime =>
+      _artifactPins()?.scope == _localP4Scope;
+
   /// Whether the installed catalog is bound to the macOS ARM64 producer.
   bool get hasProtectedMacosInterpreter =>
       _artifactPins()?.scope == _appleP4Scope;

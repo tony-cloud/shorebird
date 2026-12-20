@@ -34,13 +34,14 @@ ShorebirdFlutter get shorebirdFlutter => read(shorebirdFlutterRef);
 /// Every install also gets Flutter's universal artifacts (`--universal`: the
 /// Dart SDK, the patched SDK, host tools), which any build needs.
 enum FlutterArtifacts {
-  /// What an Android build needs up front: the universal artifacts alone.
+  /// Android build artifacts. An unmanaged checkout needs only the universal
+  /// artifacts up front.
   ///
   /// The build fetches its `gen_snapshot`s (about 30 MB) itself, and Gradle
   /// fetches the engine from Maven. `flutter precache --android` would also
   /// fetch the internal-build artifacts ([androidLegacyFlutterJar], about
-  /// 700 MB) that a normal build never reads, and Flutter ignores
-  /// `--no-android_internal_build` and `--android_gen_snapshot`.
+  /// 700 MB) that a normal build never reads. The protected Android SDK
+  /// prepares the snapshot tools and signed Maven repository up front.
   android,
 
   /// Flutter's internal-build Android artifacts (`--android`), which hold a
@@ -534,14 +535,6 @@ class ShorebirdFlutter {
     Set<FlutterArtifacts>? artifacts,
   }) async {
     final managed = _managed;
-    final wanted = {...artifacts ?? FlutterArtifacts.forHost};
-    // The protected Android resolver prepares the signed Maven closure
-    // during --android, including for builds without a legacy flutter.jar.
-    if (managed && wanted.contains(FlutterArtifacts.android)) {
-      wanted.add(FlutterArtifacts.androidLegacyFlutterJar);
-    }
-    if (!platform.isMacOS) wanted.remove(FlutterArtifacts.ios);
-    final wantedEntries = _stampEntries(wanted);
     final targetDirectory = Directory(_workingDirectory(revision: revision));
     if (managed &&
         (!targetDirectory.existsSync() ||
@@ -553,11 +546,19 @@ class ShorebirdFlutter {
             'Repair the selected toolchain with the authenticated installer.',
       );
     }
+    // The signed SDK omits development workspaces named by its root pubspec.
+    // Run precache from bin so Flutter does not load that pubspec as an app.
+    final sdkBin = p.join(targetDirectory.path, 'bin');
     if (managed && shorebirdEnv.appleBuildState != null) {
+      if (artifacts != null && artifacts.isNotEmpty) {
+        throw const ToolchainSecurityException(
+          'The protected Apple SDK supports only macOS ARM64 builds.',
+        );
+      }
       final result = await process.run(
         executable,
         ['--no-version-check', 'precache', '--macos', '--offline'],
-        workingDirectory: targetDirectory.path,
+        workingDirectory: sdkBin,
       );
       if (result.exitCode != ExitCode.success.code) {
         final stderr = '${result.stderr}'.trim();
@@ -569,6 +570,23 @@ class ShorebirdFlutter {
       }
       return;
     }
+    final protectedAndroid = managed && shorebirdEnv.hasProtectedAndroidRuntime;
+    final defaults = protectedAndroid
+        ? {FlutterArtifacts.android}
+        : FlutterArtifacts.forHost;
+    final wanted = {...artifacts ?? defaults};
+    if (protectedAndroid) {
+      if (wanted.length != 1 || !wanted.contains(FlutterArtifacts.android)) {
+        throw const ToolchainSecurityException(
+          'The protected Android SDK supports only Android ARM64 builds '
+          'without legacy flutter.jar artifacts.',
+        );
+      }
+    } else if (managed && wanted.contains(FlutterArtifacts.android)) {
+      wanted.add(FlutterArtifacts.androidLegacyFlutterJar);
+    }
+    if (!platform.isMacOS) wanted.remove(FlutterArtifacts.ios);
+    final wantedEntries = _stampEntries(wanted);
     final precacheStamp = File(
       p.join(
         targetDirectory.path,
@@ -585,9 +603,12 @@ class ShorebirdFlutter {
 
     final isUnusable = _isUnusableInstall(targetDirectory);
     final precached = isUnusable ? null : _readPrecacheStamp(precacheStamp);
+    // The scoped catalog has one exact artifact set. An empty legacy stamp
+    // or one recording internal-build artifacts cannot describe that set.
     if (!isUnusable &&
         targetDirectory.existsSync() &&
         precached != null &&
+        (!protectedAndroid || precached.length == wantedEntries.length) &&
         precached.containsAll(wantedEntries)) {
       if (!managed) {
         await _ensureStableBranch(targetDirectory, revision: revision);
@@ -632,7 +653,14 @@ class ShorebirdFlutter {
     final precacheArguments = [
       if (managed) '--no-version-check',
       'precache',
-      ...precacheArgs(missing),
+      // --android also requests internal-build archives outside the signed
+      // Android ARM64 catalog.
+      if (protectedAndroid) ...[
+        '--universal',
+        '--android_gen_snapshot',
+        '--android_maven',
+      ] else
+        ...precacheArgs(missing),
       if (managed &&
           const {'1', 'true'}.contains(
             platform.environment['SHOREBIRD_ARTIFACT_OFFLINE'],
@@ -677,7 +705,9 @@ class ShorebirdFlutter {
               () => process.run(
                 executable,
                 precacheArguments,
-                workingDirectory: targetDirectory.path,
+                workingDirectory: protectedAndroid
+                    ? sdkBin
+                    : targetDirectory.path,
                 environment: {
                   TraceEnvironment.downloadTraceFile: ?downloadTrace?.path,
                 },
@@ -718,7 +748,7 @@ class ShorebirdFlutter {
     try {
       // Re-read: a concurrent install may have recorded more meanwhile.
       final entries = {
-        ...?_readPrecacheStamp(precacheStamp),
+        if (!protectedAndroid) ...?_readPrecacheStamp(precacheStamp),
         ...wantedEntries,
       }.toList()..sort();
       // Published by rename: an empty stamp reads as an older CLI's, which

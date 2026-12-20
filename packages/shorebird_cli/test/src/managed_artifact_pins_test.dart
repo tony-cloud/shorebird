@@ -173,8 +173,13 @@ asset dart-sdk-$host.zip ${digest('archive')} 7 ${digest('index')} 5
       () => const ShorebirdEnv().artifactCatalogSha256,
       values: {platformRef.overrideWith(() => platform)},
     );
+    bool androidScope() => runScoped(
+      () => const ShorebirdEnv().hasProtectedAndroidRuntime,
+      values: {platformRef.overrideWith(() => platform)},
+    );
     final invalid = throwsA(isA<ToolchainSecurityException>());
     expect(read, invalid);
+    expect(androidScope, invalid);
     file('bin/internal/shorebird_install.tsv', '$id\t$host\n');
     file('bin/internal/artifact-catalog.v4.json', 'catalog');
     file('bin/internal/shorebird_artifact_trust.json', 'signer policy');
@@ -185,10 +190,13 @@ asset dart-sdk-$host.zip ${digest('archive')} 7 ${digest('index')} 5
     file('.shorebird-install/members.tsv', '${inventory.join('\n')}\n');
     if (Abi.current() != Abi.macosArm64) {
       expect(read, invalid);
+      expect(androidScope, invalid);
     } else {
       expect(read(), catalogSha);
+      expect(androidScope(), isTrue);
       file('bin/internal/artifact-catalog.v4.json', 'modified');
       expect(read, invalid);
+      expect(androidScope, invalid);
     }
   });
 }

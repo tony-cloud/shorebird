@@ -15,6 +15,7 @@ import 'package:shorebird_cli/src/executables/executables.dart';
 import 'package:shorebird_cli/src/logging/logging.dart';
 import 'package:shorebird_cli/src/platform.dart';
 import 'package:shorebird_cli/src/release_type.dart';
+import 'package:shorebird_cli/src/security_profile.dart';
 import 'package:shorebird_cli/src/shorebird_env.dart';
 import 'package:shorebird_cli/src/shorebird_flutter.dart';
 import 'package:shorebird_cli/src/shorebird_process.dart';
@@ -1800,9 +1801,10 @@ origin/flutter_release/3.47.9''';
       );
 
       test(
-        'precaches managed Android artifacts offline without git or Pub',
+        'keeps the full Android precache for unscoped managed SDKs',
         () async {
           installManagedDescriptor();
+          when(() => shorebirdEnv.hasProtectedAndroidRuntime).thenReturn(false);
           platform = platform.copyWith(
             environment: {'SHOREBIRD_ARTIFACT_OFFLINE': '1'},
           );
@@ -1848,6 +1850,118 @@ origin/flutter_release/3.47.9''';
         },
       );
 
+      group('protected Android SDK', () {
+        late File stamp;
+        const args = [
+          '--no-version-check',
+          'precache',
+          '--universal',
+          '--android_gen_snapshot',
+          '--android_maven',
+        ];
+
+        setUp(() {
+          installManagedDescriptor();
+          createCheckout();
+          platform = platform.copyWith(
+            operatingSystem: NativePlatform.macOS,
+            environment: {},
+          );
+          when(() => shorebirdEnv.hasProtectedAndroidRuntime).thenReturn(true);
+          when(() => shorebirdEnv.flutterRevision).thenReturn(revision);
+          when(() => shorebirdEnv.installedFlutterVersion).thenReturn('3.38.5');
+          stamp = File(
+            p.join(
+              targetDirectory.path,
+              'bin/cache/shorebird/state/cli-precache.stamp',
+            ),
+          );
+          stamp.parent.createSync(recursive: true);
+        });
+
+        Future<void> installAndroid() => runWithOverrides(
+          () => shorebirdFlutter.installRevisionForBuild(
+            revision: revision,
+            releaseType: ReleaseType.android,
+          ),
+        );
+
+        test('prepares only the signed build artifacts once offline', () async {
+          platform = platform.copyWith(
+            environment: {'SHOREBIRD_ARTIFACT_OFFLINE': 'true'},
+          );
+          await installAndroid();
+          await installAndroid();
+          verify(
+            () => process.run(
+              'flutter',
+              [...args, '--offline'],
+              workingDirectory: p.join(targetDirectory.path, 'bin'),
+              environment: any(named: 'environment'),
+            ),
+          ).called(1);
+          verifyNoMoreInteractions(process);
+          verifyZeroInteractions(git);
+          expect(stamp.readAsStringSync(), 'android\nuniversal\n');
+          expect(precacheStamp.existsSync(), isFalse);
+        });
+
+        test(
+          'defaults to Android on macOS and replaces legacy stamps',
+          () async {
+            stamp.createSync();
+            await runWithOverrides(
+              () => shorebirdFlutter.installRevision(revision: revision),
+            );
+            verify(
+              () => process.run(
+                'flutter',
+                args,
+                workingDirectory: p.join(targetDirectory.path, 'bin'),
+                environment: any(named: 'environment'),
+              ),
+            ).called(1);
+            expect(stamp.readAsStringSync(), 'android\nuniversal\n');
+          },
+        );
+
+        test('rejects unsupported requests before trusting a stamp', () async {
+          stamp.writeAsStringSync('android\nuniversal\n');
+          for (final artifacts in <Set<FlutterArtifacts>>[
+            {},
+            {FlutterArtifacts.ios},
+            {FlutterArtifacts.android, FlutterArtifacts.ios},
+            {FlutterArtifacts.androidLegacyFlutterJar},
+            {
+              FlutterArtifacts.android,
+              FlutterArtifacts.androidLegacyFlutterJar,
+            },
+          ]) {
+            await expectLater(
+              runWithOverrides(
+                () => shorebirdFlutter.installRevision(
+                  revision: revision,
+                  artifacts: artifacts,
+                ),
+              ),
+              throwsA(isA<ToolchainSecurityException>()),
+            );
+          }
+          verifyZeroInteractions(process);
+          expect(stamp.readAsStringSync(), 'android\nuniversal\n');
+        });
+
+        test('leaves the stamp untouched if precache fails', () async {
+          stamp.writeAsStringSync('universal\n');
+          when(() => precacheProcessResult.exitCode).thenReturn(1);
+          await expectLater(
+            installAndroid(),
+            throwsA(isA<CacheCorruptedException>()),
+          );
+          expect(stamp.readAsStringSync(), 'universal\n');
+        });
+      });
+
       test(
         'verifies only the installed Apple revision even with a cache stamp',
         () async {
@@ -1868,13 +1982,29 @@ origin/flutter_release/3.47.9''';
           await runWithOverrides(
             () => shorebirdFlutter.installRevision(revision: revision),
           );
+          await runWithOverrides(
+            () => shorebirdFlutter.installRevisionForBuild(
+              revision: revision,
+              releaseType: ReleaseType.macos,
+            ),
+          );
+          await expectLater(
+            runWithOverrides(
+              () => shorebirdFlutter.installRevisionForBuild(
+                revision: revision,
+                releaseType: ReleaseType.android,
+              ),
+            ),
+            throwsA(isA<ToolchainSecurityException>()),
+          );
           verify(
             () => process.run(
               'flutter',
               args,
-              workingDirectory: targetDirectory.path,
+              workingDirectory: p.join(targetDirectory.path, 'bin'),
             ),
-          ).called(1);
+          ).called(2);
+          verifyNoMoreInteractions(process);
           expect(advisory.readAsStringSync(), 'old');
           verifyZeroInteractions(git);
         },
