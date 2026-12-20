@@ -129,9 +129,19 @@ class IosReleaser extends Releaser with AppleReleaserMixin {
         shorebirdEnv.getShorebirdYaml()!,
         argResults.rest,
       );
-      if (problem != null || !argResults.appleCodesign) {
+      // Staging verifies the archive and leaves a draft. Only finalization
+      // with a verified distribution IPA can authorize that draft.
+      final unsignedDraft =
+          argResults.wasParsed('stage-only') &&
+          argResults['stage-only'] == true &&
+          !argResults.wasParsed('final-host') &&
+          !argResults.wasParsed('authority-envelope') &&
+          !argResults.wasParsed('authority-work-dir');
+      if (problem != null || (!argResults.appleCodesign && !unsignedDraft)) {
         logger.err(
-          problem ?? 'ios-aot-link requires a signed distribution IPA.',
+          problem ??
+              'ios-aot-link requires a signed distribution IPA. To stage an '
+                  'unsigned build, use --stage-only without approval options.',
         );
         throw ProcessExit(ExitCode.usage.code);
       }
