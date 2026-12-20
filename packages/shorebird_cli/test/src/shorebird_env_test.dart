@@ -5,12 +5,13 @@ import 'package:checked_yaml/checked_yaml.dart';
 import 'package:crypto/crypto.dart';
 import 'package:mocktail/mocktail.dart';
 import 'package:path/path.dart' as p;
-import 'package:platform/testing.dart';
+import 'package:platform/testing.dart' show NativePlatform, TestNativePlatform;
 import 'package:pubspec_parse/pubspec_parse.dart';
 import 'package:scoped_deps/scoped_deps.dart';
 import 'package:shorebird_cli/src/json_output.dart';
 import 'package:shorebird_cli/src/platform.dart';
 import 'package:shorebird_cli/src/security_profile.dart';
+import 'package:shorebird_cli/src/shorebird_apple_boot_mount.dart';
 import 'package:shorebird_cli/src/shorebird_cli_command_runner.dart';
 import 'package:shorebird_cli/src/shorebird_env.dart';
 import 'package:shorebird_cli/src/user_config.dart';
@@ -580,6 +581,51 @@ catalog_sha256 $catalog
           runWithOverrides(() => shorebirdEnv.artifactCatalogSha256),
           catalog,
         );
+      });
+
+      for (final claim in {
+        '.shorebird-install/signed-ios.json': '{}',
+        '.shorebird-install/cache-authority.json': jsonEncode({
+          'build_uid': 501,
+          'layout': shorebirdSignedIosLayout,
+          'schema_version': 1,
+        }),
+        'flutter/bin/cache/shorebird/layout': '$shorebirdSignedIosLayout\n',
+      }.entries) {
+        test('rejects a public SDK claiming ${claim.key}', () {
+          final marker = File(p.join(shorebirdRoot.path, claim.key))
+            ..createSync(recursive: true)
+            ..writeAsStringSync(claim.value);
+          expect(shorebirdSignedIosClaimed(shorebirdRoot.path), isTrue);
+          final failure = throwsA(isA<ToolchainSecurityException>());
+          expect(
+            () => runWithOverrides(() => shorebirdEnv.artifactCatalogSha256),
+            failure,
+          );
+          marker.deleteSync();
+          expect(
+            () => runWithOverrides(() => shorebirdEnv.flutterDirectory),
+            failure,
+          );
+        });
+      }
+
+      test('a signed iOS marker cannot authorize an unsigned launcher', () {
+        final root = p.join(shorebirdRoot.path, identity, 'darwin-arm64');
+        Directory(root).createSync(recursive: true);
+        File(p.join(root, '.shorebird-install/signed-ios.json'))
+          ..createSync(recursive: true)
+          ..writeAsStringSync('{}');
+        final ran = File(p.join(shorebirdRoot.path, 'launcher-ran'));
+        final cli = File(p.join(shorebirdRoot.path, 'shorebird'))
+          ..writeAsStringSync('#!/bin/sh\ntouch "${ran.path}"\n');
+        if (!Platform.isWindows) {
+          expect(Process.runSync('chmod', ['+x', cli.path]).exitCode, 0);
+        }
+        expect(shorebirdSignedIosClaimed(root), isTrue);
+        expect(shorebirdSignedIosValid(root, [root]), isFalse);
+        expect(shorebirdSignedIosValid(root, [cli.path]), isFalse);
+        expect(ran.existsSync(), isFalse);
       });
 
       test('rejects a different checkout revision or catalog identity', () {

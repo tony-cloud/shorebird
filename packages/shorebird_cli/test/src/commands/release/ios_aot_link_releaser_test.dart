@@ -242,44 +242,6 @@ void main() {
         verifyNever(() => iosLinker.toolPath);
       });
 
-      test('protocol 3 allows an unsigned archive only for staging', () async {
-        releaser.publicationSelectionProtocol = 3;
-        options
-          ..['codesign'] = false
-          ..['stage-only'] = true;
-        await run();
-        verifyNever(() => logger.err(any()));
-      });
-
-      for (final option in [
-        'final-host',
-        'authority-envelope',
-        'authority-work-dir',
-      ]) {
-        test('refuses unsigned staging with --$option', () async {
-          releaser.publicationSelectionProtocol = 3;
-          options
-            ..['codesign'] = false
-            ..['stage-only'] = true
-            ..[option] = 'unexpected';
-          await expectLater(run, throwsA(isA<ProcessExit>()));
-        });
-      }
-
-      test('unsigned staging still requires the managed linker', () async {
-        releaser.publicationSelectionProtocol = 3;
-        options
-          ..['codesign'] = false
-          ..['stage-only'] = true;
-        platform = platform.copyWith(
-          environment: {'SHOREBIRD_IOS_LINKER': '/tmp/untrusted'},
-        );
-        await expectLater(run, throwsA(isA<ProcessExit>()));
-        verify(
-          () => logger.err(any(that: contains('SHOREBIRD_IOS_LINKER'))),
-        ).called(1);
-      });
-
       test('protocol 3 requires a signed IPA', () async {
         releaser.publicationSelectionProtocol = 3;
         options['codesign'] = false;

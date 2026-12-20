@@ -224,6 +224,42 @@ void main() {
       verifyNoMoreInteractions(child);
     });
 
+    test('a signed iOS claim requires offline linker verification', () async {
+      when(() => canonical.env.hasProtectedIosAotLink).thenReturn(true);
+      when(() => canonical.env.appleBuildState).thenReturn(
+        Directory(
+          p.join(canonical.flutterRoot.path, 'bin/cache/shorebird/state'),
+        ),
+      );
+      File(p.join(canonical.root.path, '.shorebird-install/signed-ios.json'))
+        ..createSync(recursive: true)
+        ..writeAsStringSync('{}');
+      final tool =
+          File(
+              p.join(
+                canonical.flutterRoot.path,
+                'bin/cache/artifacts/engine/ios-release/ios_linker',
+              ),
+            )
+            ..createSync(recursive: true)
+            ..writeAsStringSync('fake linker');
+      canonical.stubResolver(
+        'ios-linker',
+        report: canonical.report(tool),
+        offline: true,
+      );
+      await expectLater(
+        canonical.run(resolveManagedIosLinker),
+        throwsA(
+          _failureContaining(
+            'signed iOS tool failed installation verification',
+          ),
+        ),
+      );
+      canonical.verifyResolver('ios-linker', offline: true);
+      verifyNoMoreInteractions(child);
+    });
+
     test('does not resolve an iOS linker for another producer scope', () async {
       when(() => canonical.env.hasProtectedIosAotLink).thenReturn(false);
       await expectLater(

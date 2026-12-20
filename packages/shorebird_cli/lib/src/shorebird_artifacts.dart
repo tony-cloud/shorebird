@@ -186,6 +186,9 @@ Future<String> _resolveSignedTool(
     Abi.windowsX64 => 'windows-x64',
     _ => fail('the current Dart host is unsupported.'),
   };
+  final apple = shorebirdEnv.appleBuildState != null;
+  final signedIos =
+      apple && shorebirdSignedIosClaimed(shorebirdEnv.shorebirdRoot.path);
   final offline = switch (platform.environment['SHOREBIRD_ARTIFACT_OFFLINE']) {
     '1' || 'true' => true,
     _ => false,
@@ -203,7 +206,7 @@ Future<String> _resolveSignedTool(
         '--host',
         host,
         if (target != null) ...['--target', target],
-        if (offline) '--offline',
+        if (signedIos || offline) '--offline',
       ],
       runInShell: false,
     );
@@ -247,7 +250,6 @@ Future<String> _resolveSignedTool(
 
   final flutterRoot = shorebirdEnv.flutterDirectory;
   final file = File(path);
-  final apple = shorebirdEnv.appleBuildState != null;
   if (name == 'ios-linker' && (!apple || host != 'darwin-arm64')) {
     fail('the linker must come from the protected iOS ARM64 installation.');
   }
@@ -283,7 +285,14 @@ Future<String> _resolveSignedTool(
     if (!p.equals(path, p.join(root.path, member))) {
       fail('the resolver path differs from the protected Apple tool path.');
     }
-    if (!shorebirdAppleMountsValid(shorebirdEnv.shorebirdRoot.path, [path])) {
+    if (signedIos) {
+      if (!shorebirdEnv.hasProtectedIosAotLink ||
+          !shorebirdSignedIosValid(shorebirdEnv.shorebirdRoot.path, [path])) {
+        fail('the signed iOS tool failed installation verification.');
+      }
+    } else if (!shorebirdAppleMountsValid(shorebirdEnv.shorebirdRoot.path, [
+      path,
+    ])) {
       fail('the protected Apple tool must be on the boot Data volume.');
     }
   }
