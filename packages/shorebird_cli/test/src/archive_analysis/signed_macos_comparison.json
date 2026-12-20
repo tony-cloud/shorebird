@@ -1,0 +1,61 @@
+{
+  "pin": {
+    "schema": "open-shorebird.release-root",
+    "contract_version": 2,
+    "version": 1,
+    "threshold": 1,
+    "keys": [
+      {
+        "key_id": "sha256:714ad8fb5954d661996f8154b2e4e37c27ce25ea9b3c12f1f5d265dae9f77762",
+        "public_key": "BxIT4QF9QMG6KU8LUeL+ituo8aupANTo52nd9ukdsUg="
+      }
+    ],
+    "expires_at": "2099-01-01T00:00:00Z"
+  },
+  "trust": {
+    "schema": "open-shorebird.release-trust",
+    "contract_version": 2,
+    "root_chain": [],
+    "delegations": {
+      "payload": "eyJjb250cmFjdF92ZXJzaW9uIjoyLCJleHBpcmVzX2F0IjoiMjA5OS0wMS0wMVQwMDowMDowMFoiLCJpc3N1ZWRfYXQiOiIyMDIwLTAxLTAxVDAwOjAwOjAwWiIsInJldm9rZWRfa2V5X2lkcyI6W10sInJvbGVzIjp7ImFydGlmYWN0LWNhdGFsb2ciOltdLCJidWlsZC1tYW5pZmVzdCI6W3sia2V5X2lkIjoic2hhMjU2OmZiMjcwZmRlMmYwMWI3OWVlY2ZiNmJlNjIxMWZlM2VmNTMwZWYzY2YxZDdjYzQyZTBkZjdmMWMwMDUwYzc2ZWQiLCJub3RfYWZ0ZXIiOiIyMDk5LTAxLTAxVDAwOjAwOjAwWiIsIm5vdF9iZWZvcmUiOiIyMDIwLTAxLTAxVDAwOjAwOjAwWiIsInB1YmxpY19rZXkiOiI3V1h4ejdQZHJLbTFsVjRMYVlaV2M4emZvUG5CeW9hb2hBK1BlODgzbVQ4PSJ9XX0sInJvb3RfdmVyc2lvbiI6MSwic2NoZW1hIjoib3Blbi1zaG9yZWJpcmQucmVsZWFzZS1kZWxlZ2F0aW9ucyIsInZlcnNpb24iOjF9",
+      "signatures": [
+        {
+          "key_id": "sha256:714ad8fb5954d661996f8154b2e4e37c27ce25ea9b3c12f1f5d265dae9f77762",
+          "signature": "WESVyw5jepTOAGa15lZIPH0M3MTALLLsHaa/SxGdZ98HOPL1f8HwZ8cBdABvKDcp24OL5MvczXKB1P55RBI+Aw=="
+        }
+      ]
+    }
+  },
+  "manifest": {
+    "schema": "open-shorebird.build-manifest",
+    "contract_version": 2,
+    "security_profile": "hardened",
+    "toolchain_id": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "development_exceptions": false,
+    "signer_key_id": "sha256:fb270fde2f01b79eecfb6be6211fe3ef530ef3cf1d7cc42e0df7f1c0050c76ed",
+    "delegations_sha256": "6d41a2244a1932620da348d8f29b56dde0738fa7fd5fc98f22ef890750da1494",
+    "modules": [
+      {
+        "platform": "macos",
+        "arch": "aarch64",
+        "measurement": "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+      }
+    ],
+    "package_identity": {
+      "android_signing_cert_sha256": [],
+      "apple_team_ids": [
+        "ABCDEF1234"
+      ]
+    }
+  },
+  "signatures": {
+    "release": "EmKqvdsv7bC-HXdOVuoC1rvzopIDwGMHLzxnsmXn8rExz9CEcCRbGp32eEId1lf4TZKXIgn-IR3-DPgbMCCWCQ",
+    "comparison": "6pwrl1HvnWgCgOFGbI4KpjpaQFRAxoz9QiZYipHqOpIGYl1ggG7AlSRzD_rlg9zgekIuCsBvxl7LtBXc6RGqCQ",
+    "policy": "sC9OGYcS-p0XK1Z77Ii8V6P29dXjWIasynvMcsCIl5NtJDPlYIBg5VPFpCRwd8f7R8rchuEh-Xi6FXKfcFMlBQ",
+    "team": "I6F3-xrFw0Jt-dF4Ppt2NA27pwGQGWRKQbU1owlPlcFY8EnxeOJHb3YGrvnxJOrC2OW8rObvew3L2rvKDNSEAA",
+    "module": "TikXW3dZ3yqb7aCplQH03o-VQlrPJ7UmtBjljMTd0NiOFrzFBkejzzHPcPM2mk1sv6XvR7MfrgQ7pSJShlkBBA",
+    "app": "EiGBNdXM0YdJdi7fRTpuXuR1xGbQwRlDcpHzcpfIpdHy6beCHIHTeEEYDZO_SbcsesjFO-2-ldc8y3UpBLo2BQ",
+    "version": "3nAQLsZAK6wy3smfukpRt3lRII71VDhPa-b7sklv2qYBBYrvDZiVcm7Mpap2m18yxrRSS2__iCJjR7OFoOhiBA",
+    "formatting": "_0l63Sw5DhoMuxW-klkA5FQ_ZdpBoxBTgw5HjMg7N0U_I9bKN5G-rX4R5P8AHi8U_9anuxEQR_-t8-qNlB8HBQ"
+  }
+}

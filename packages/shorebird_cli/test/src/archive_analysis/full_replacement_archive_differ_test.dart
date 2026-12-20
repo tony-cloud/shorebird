@@ -10,6 +10,7 @@ import 'package:shorebird_cli/src/archive_analysis/full_replacement_archive_diff
 import 'package:shorebird_cli/src/archive_analysis/shorebird_native_assets_descriptor.dart';
 import 'package:shorebird_cli/src/logging/logging.dart';
 import 'package:shorebird_cli/src/patch_diff_checker.dart';
+import 'package:shorebird_cli/src/security_profile.dart';
 import 'package:shorebird_cli/src/shorebird_env.dart';
 import 'package:test/test.dart';
 
@@ -325,6 +326,281 @@ void main() {
         differ.changedFiles(old.path, updated.path),
         throwsFormatException,
       );
+    });
+  });
+
+  group('protocol 3 signed macOS comparison', () {
+    const assets =
+        'Contents/Frameworks/App.framework/Versions/A/Resources/flutter_assets';
+    const policyPath = '$assets/shorebird.yaml';
+    const scopePath = '$assets/shorebird_release_scope_macos_aarch64.json';
+    const other = '$assets/assets/config.json';
+    final fixtureFile = File(
+      packagePath('test/src/archive_analysis/signed_macos_comparison.json'),
+    );
+    final fixture =
+        jsonDecode(fixtureFile.readAsStringSync()) as Map<String, Object?>;
+    final manifest = fixture['manifest']! as Map<String, Object?>;
+    final signatures = fixture['signatures']! as Map<String, Object?>;
+    final toolchain = ToolchainSecurity(
+      profile: SecurityProfile.hardened,
+      toolchainId: manifest['toolchain_id']! as String,
+      developmentExceptions: false,
+      releaseRoot: base64.encode(utf8.encode(canonicalJson(fixture['pin']))),
+    );
+
+    setUp(() {
+      differ = FullReplacementArchiveDiffer(
+        releaseBaseHash: sha256Hex(released),
+        comparisonBaseHash: sha256Hex(comparison),
+        nativeAssetsTarget: 'macos_arm64',
+      );
+    });
+
+    // Ed25519 signatures cover the exact generated config for each variant.
+    // The fixture contains only public keys, delegation and signatures.
+    File signedArchive(
+      String variant, {
+      Map<String, Object?> scopeOverrides = const {},
+      bool omitScope = false,
+      bool tamperSignature = false,
+      bool tamperConfig = false,
+      bool changeTrustEncoding = false,
+      bool protocol2 = false,
+      int asset = 1,
+    }) {
+      final baseline = variant == 'release' ? released : comparison;
+      final app = variant == 'app'
+          ? '22222222-2222-4222-8222-222222222222'
+          : '11111111-1111-4111-8111-111111111111';
+      final version = variant == 'version' ? '2.0.0+1' : '1.2.3+4';
+      final host = FullReplacementBundle.decode(baseline).manifest.hostAbiHex;
+      final hash = sha256Hex(baseline);
+      final config =
+          '''
+app_id: $app
+base_url: https://updates.example.com
+auto_update: ${variant == 'formatting' ? ' ' : ''}${variant != 'policy'}
+selection_protocol: 3
+patch_verification: strict
+patch_response_verification: required
+security_profile: hardened
+security_contract_version: 2
+toolchain_id: ${toolchain.toolchainId}
+aot_patch_app_build_id: $version
+aot_patch_runtime_mode: dart-bytecode-interpreter
+aot_patch_full_replacement: true
+aot_patch_replacement_base: shorebird_replacement_base.sbr
+aot_patch_base_snapshot_hash: $hash
+aot_patch_host_abi: '$host'
+deployment_trust: macos-team
+''';
+      final body = canonicalJson({
+        ...manifest,
+        'config_sha256': sha256Hex(utf8.encode(config)),
+        if (variant == 'team')
+          'package_identity': {
+            'android_signing_cert_sha256': <String>[],
+            'apple_team_ids': ['ZZZZZZ1234'],
+          },
+        if (variant == 'module')
+          'modules': [
+            {
+              'platform': 'macos',
+              'arch': 'aarch64',
+              'measurement': 'sha256:${'c' * 64}',
+            },
+          ],
+      });
+      String encode(String text) =>
+          base64Url.encode(utf8.encode(text)).replaceAll('=', '');
+      final signature = tamperSignature ? 'A' * 86 : signatures[variant]!;
+      final trust =
+          canonicalJson(fixture['trust']) + (changeTrustEncoding ? '\n' : '');
+      final token = 'v2.${encode(body)}.$signature.${encode(trust)}';
+      final yaml = tamperConfig
+          ? config.replaceFirst('updates.', 'other.')
+          : config;
+      return _writeArchive(
+        temp,
+        variant,
+        {
+          policyPath: utf8.encode(
+            protocol2
+                ? jsonEncode({
+                    ..._policy(baseline),
+                    'selection_protocol': 2,
+                    'app_id': app,
+                    'aot_patch_app_build_id': version,
+                  })
+                : '${yaml}shorebird_build_manifest: $token\n',
+          ),
+          '$assets/shorebird_replacement_base.sbr': baseline,
+          '$assets/shorebird_native_assets.json': _descriptor(
+            target: 'macos_arm64',
+          ),
+          if (!omitScope)
+            scopePath: utf8.encode(
+              jsonEncode({
+                'app_id': app,
+                'release_version': version,
+                'platform': 'macos',
+                'arch': 'aarch64',
+                'base_artifact_hash': hash,
+                'host_abi_hash': host,
+                'runtime_profile': 'interpreter-full',
+                ...scopeOverrides,
+              }),
+            ),
+          other: [asset],
+        }.entries.toList(),
+      );
+    }
+
+    Future<void> compare(
+      File old,
+      File updated,
+      Set<String> expected, {
+      ToolchainSecurity? installed,
+    }) => runScoped(
+      () async {
+        final changes = await differ.changedFiles(old.path, updated.path);
+        expect(changes.addedPaths, isEmpty);
+        expect(changes.removedPaths, isEmpty);
+        expect(changes.changedPaths, expected);
+        expect(
+          differ.containsPotentiallyBreakingAssetDiffs(changes),
+          expected.isNotEmpty,
+        );
+      },
+      values: {toolchainSecurityRef.overrideWith(() => installed ?? toolchain)},
+    );
+
+    test(
+      'allows only the projected hash and its authenticated derivatives',
+      () async {
+        final old = signedArchive('release');
+        await compare(old, signedArchive('comparison'), {});
+        await compare(old, signedArchive('comparison', asset: 2), {other});
+      },
+    );
+
+    for (final (from, to) in [(2, 3), (3, 2)]) {
+      test('rejects protocol $from to $to with matching scopes', () async {
+        await expectLater(
+          compare(
+            signedArchive('release', protocol2: from == 2),
+            signedArchive('comparison', protocol2: to == 2),
+            {},
+          ),
+          throwsA(
+            isA<FormatException>().having(
+              (error) => error.message,
+              'message',
+              'Native comparison selection scope differs from release.',
+            ),
+          ),
+        );
+      });
+    }
+
+    for (final variant in ['team', 'module', 'policy', 'formatting']) {
+      test('retains a validly signed $variant change', () async {
+        await compare(signedArchive('release'), signedArchive(variant), {
+          policyPath,
+        });
+      });
+    }
+
+    test('retains changed trust bytes with equivalent delegations', () async {
+      await compare(
+        signedArchive('release'),
+        signedArchive('comparison', changeTrustEncoding: true),
+        {policyPath},
+      );
+    });
+
+    test('enforces the installed root version and delegation floor', () async {
+      final old = signedArchive('release');
+      final updated = signedArchive('comparison');
+      final nextRoot = canonicalJson({
+        ...fixture['pin']! as Map<String, Object?>,
+        'version': 2,
+      });
+      for (final newerRoot in [false, true]) {
+        final installed = ToolchainSecurity(
+          profile: toolchain.profile,
+          toolchainId: toolchain.toolchainId,
+          developmentExceptions: false,
+          releaseRoot: newerRoot
+              ? base64.encode(utf8.encode(nextRoot))
+              : toolchain.releaseRoot,
+          minDelegationsVersion: newerRoot ? 1 : 2,
+        );
+        await expectLater(
+          compare(old, updated, {}, installed: installed),
+          throwsFormatException,
+        );
+      }
+    });
+
+    for (final variant in ['app', 'version']) {
+      test('rejects a validly signed $variant scope change', () async {
+        await expectLater(
+          compare(signedArchive('release'), signedArchive(variant), {}),
+          throwsFormatException,
+        );
+      });
+    }
+
+    for (final release in [false, true]) {
+      test(
+        'checks signatures on the ${release ? 'release' : 'comparison'}',
+        () async {
+          await expectLater(
+            compare(
+              signedArchive('release', tamperSignature: release),
+              signedArchive('comparison', tamperSignature: !release),
+              {},
+            ),
+            throwsFormatException,
+          );
+        },
+      );
+    }
+
+    test('rejects an altered YAML prefix under an intact signature', () async {
+      await expectLater(
+        compare(
+          signedArchive('release'),
+          signedArchive('comparison', tamperConfig: true),
+          {},
+        ),
+        throwsFormatException,
+      );
+    });
+
+    test('rejects missing or misbound projection scope', () async {
+      final old = signedArchive('release');
+      await expectLater(
+        compare(old, signedArchive('comparison', omitScope: true), {}),
+        throwsFormatException,
+      );
+      for (final mutation in [
+        {'base_artifact_hash': sha256Hex(released)},
+        {'host_abi_hash': 'f' * 64},
+        {'arch': 'x86_64'},
+        {'runtime_profile': 'interpreter-body'},
+      ]) {
+        await expectLater(
+          compare(
+            old,
+            signedArchive('comparison', scopeOverrides: mutation),
+            {},
+          ),
+          throwsFormatException,
+        );
+      }
     });
   });
 
@@ -1121,15 +1397,18 @@ void main() {
   });
 }
 
-List<int> _descriptor({String? mappingHash, bool newline = true}) =>
-    utf8.encode(
-      '${jsonEncode({
-        'schema': 1,
-        'target': 'ios_arm64',
-        'carrier_present': mappingHash != null,
-        'mapping_sha256': ?mappingHash,
-      })}${newline ? '\n' : ''}',
-    );
+List<int> _descriptor({
+  String? mappingHash,
+  bool newline = true,
+  String target = 'ios_arm64',
+}) => utf8.encode(
+  '${jsonEncode({
+    'schema': 1,
+    'target': target,
+    'carrier_present': mappingHash != null,
+    'mapping_sha256': ?mappingHash,
+  })}${newline ? '\n' : ''}',
+);
 
 List<int> _baseline(
   int value, {

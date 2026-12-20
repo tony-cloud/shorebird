@@ -8,6 +8,10 @@ import 'package:shorebird_cli/src/archive_analysis/apple_zip_validator.dart';
 import 'package:shorebird_cli/src/archive_analysis/file_set_diff.dart';
 import 'package:shorebird_cli/src/archive_analysis/shorebird_native_assets_descriptor.dart';
 import 'package:shorebird_cli/src/artifact_builder/artifact_builder.dart';
+import 'package:shorebird_cli/src/security_profile.dart';
+import 'package:shorebird_cli/src/selection_v3/package_evidence.dart';
+import 'package:shorebird_cli/src/selection_v3/producer.dart';
+import 'package:shorebird_code_push_protocol/selection_v3.dart';
 import 'package:shorebird_code_push_protocol/shorebird_code_push_protocol.dart';
 import 'package:yaml/yaml.dart';
 
@@ -47,7 +51,11 @@ class FullReplacementArchiveDiffer extends AppleArchiveDiffer {
     String newArchivePath,
   ) async {
     final released = await _readBaselines(oldArchivePath, releaseBaseHash);
-    final comparison = await _readBaselines(newArchivePath, comparisonBaseHash);
+    final comparison = await _readBaselines(
+      newArchivePath,
+      comparisonBaseHash,
+      publicationTime: v3Now,
+    );
     final identity = released.first;
     if ([...released, ...comparison].any(
       (bundle) =>
@@ -112,8 +120,9 @@ class FullReplacementArchiveDiffer extends AppleArchiveDiffer {
 
   Future<List<_BaselineAssets>> _readBaselines(
     String archivePath,
-    String expectedHash,
-  ) async {
+    String expectedHash, {
+    int? publicationTime,
+  }) async {
     if (!_hashPattern.hasMatch(expectedHash)) {
       throw const FormatException('Invalid expected replacement wrapper hash.');
     }
@@ -182,7 +191,8 @@ class FullReplacementArchiveDiffer extends AppleArchiveDiffer {
             24 + fullReplacementMaxManifest + fullReplacementMaxComponent) {
           throw const FormatException('Replacement baseline exceeds limit.');
         }
-        final policy = loadYaml(utf8.decode(policyFile.content as List<int>));
+        final policyBytes = policyFile.content as List<int>;
+        final policy = loadYaml(utf8.decode(policyBytes));
         if (policy is! YamlMap || policy.keys.any((key) => key is! String)) {
           throw const FormatException('Invalid compiled replacement policy.');
         }
@@ -220,7 +230,8 @@ class FullReplacementArchiveDiffer extends AppleArchiveDiffer {
           ..remove('aot_patch_base_snapshot_hash');
         String? scopePath;
         String? normalizedScope;
-        if (policy['selection_protocol'] == 2) {
+        final protocol = policy['selection_protocol'];
+        if (protocol == 2 || protocol == 3) {
           final platform = switch (nativeAssetsTarget) {
             'ios_arm64' => 'ios',
             'macos_arm64' || 'macos_x64' => 'macos',
@@ -265,9 +276,44 @@ class FullReplacementArchiveDiffer extends AppleArchiveDiffer {
               'Native comparison selection scope binding mismatch.',
             );
           }
-          normalizedScope = canonicalJson(
-            scope.toJson()..remove('base_artifact_hash'),
-          );
+          normalizedScope = canonicalJson({
+            'selection_protocol': protocol,
+            'scope': scope.toJson()..remove('base_artifact_hash'),
+          });
+          if (protocol == 3) {
+            // Release admission binds the original package to the authority.
+            // Verify both manifests against the local pin before comparing
+            // their signed contents. Only the new build needs a live signer.
+            final toolchain = toolchainSecurity;
+            requireV3(
+              toolchain.profile.isHardened && !toolchain.developmentExceptions,
+              'trust_unverified',
+              'native comparison requires a production toolchain',
+            );
+            final verified = verifyV3PackagedManifest(
+              yamlBytes: policyBytes,
+              pin: selectionV3Base64(
+                toolchain.releaseRoot,
+                selectionV3TrustBytes,
+              ),
+              minDelegations: toolchain.minDelegationsVersion,
+              scope: scope,
+              release: {
+                'app_id': scope.appId,
+                'release_version': scope.releaseVersion,
+                'toolchain_id': toolchain.toolchainId,
+                'security_profile': toolchain.profile.value,
+                'diversification_profile_id':
+                    toolchain.diversificationProfileId,
+              },
+              publicationTime: publicationTime,
+            );
+            normalized['shorebird_build_manifest'] =
+                verified.baselineComparisonDigest ??
+                (throw const FormatException(
+                  'Missing verified full replacement comparison digest.',
+                ));
+          }
           scopeFile.clear();
         }
         result.add(

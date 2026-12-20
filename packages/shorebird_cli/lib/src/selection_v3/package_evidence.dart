@@ -39,12 +39,17 @@ final class V3PackagedManifest {
     this.signer,
     this.trust,
     this.nativeLimit,
+    this.baselineComparisonDigest,
   );
 
   final String digest;
   final String signer;
   final SelectionV3Trust trust;
   final int nativeLimit;
+
+  /// Binds the verified manifest, trust token and signed configuration except
+  /// for the projected baseline hash. Publication always uses [digest].
+  final String? baselineComparisonDigest;
 }
 
 /// Checks a bounded packaged P3 manifest against the verified producer and
@@ -269,7 +274,29 @@ V3PackagedManifest verifyV3PackagedManifest({
       'P3 native byte ceiling encoding',
     );
   }
-  return V3PackagedManifest(digest, signer, trust, limit as int);
+  String? baselineComparisonDigest;
+  if (scope.runtimeProfile == 'interpreter-full') {
+    // Use the parsed value's span so a matching hash elsewhere in the signed
+    // config (for example, in another policy field) still affects the diff.
+    final span = yaml.nodes['aot_patch_base_snapshot_hash']!.span;
+    final normalizedConfig = config.replaceRange(
+      span.start.offset,
+      span.end.offset,
+      '',
+    );
+    baselineComparisonDigest = selectionV3JsonDigest({
+      'manifest': {...manifest}..remove('config_sha256'),
+      'config': selectionV3Digest(utf8.encode(normalizedConfig)),
+      'trust': match[4],
+    });
+  }
+  return V3PackagedManifest(
+    digest,
+    signer,
+    trust,
+    limit as int,
+    baselineComparisonDigest,
+  );
 }
 
 /// Each verified target includes exact YAML and its draft artifact associations.
