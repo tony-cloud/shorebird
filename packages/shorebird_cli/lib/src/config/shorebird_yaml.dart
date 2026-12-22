@@ -70,6 +70,7 @@ class ShorebirdYaml {
     this.selectionProtocol,
     this.baseUrl,
     this.updateServiceCaDer,
+    this.updateServiceSpkiPins,
     this.autoUpdate,
     this.nativePatchMaxBytes,
     this.patchVerification,
@@ -115,6 +116,61 @@ class ShorebirdYaml {
           'ShorebirdYaml',
           'update_service_ca_der must be a nonempty canonical base64 string.',
         );
+      }
+    }
+    if (json.containsKey('update_service_spki_pins')) {
+      final rawPins = json['update_service_spki_pins'];
+      if (rawPins is! String || rawPins.isEmpty || rawPins.length > 512) {
+        throw CheckedFromJsonException(
+          json,
+          'update_service_spki_pins',
+          'ShorebirdYaml',
+          'update_service_spki_pins must be a bounded comma-separated list of '
+              'sha256/<base64> SPKI pins.',
+        );
+      }
+      final parts = rawPins.split(',');
+      if (parts.length < 2 || parts.length > 8) {
+        throw CheckedFromJsonException(
+          json,
+          'update_service_spki_pins',
+          'ShorebirdYaml',
+          'update_service_spki_pins requires between 2 and 8 distinct pins '
+              '(current + backup).',
+        );
+      }
+      final seen = <String>{};
+      for (final part in parts) {
+        if (!part.startsWith('sha256/')) {
+          throw CheckedFromJsonException(
+            json,
+            'update_service_spki_pins',
+            'ShorebirdYaml',
+            'update_service_spki_pins entries must start with sha256/.',
+          );
+        }
+        final b64 = part.substring('sha256/'.length);
+        try {
+          if (b64.length != 44 || selectionV3Base64(b64, 32).length != 32) {
+            throw const FormatException('invalid pin digest');
+          }
+        } on FormatException {
+          throw CheckedFromJsonException(
+            json,
+            'update_service_spki_pins',
+            'ShorebirdYaml',
+            'update_service_spki_pins entries must be 44-character canonical '
+                'base64 SHA-256 digests.',
+          );
+        }
+        if (!seen.add(b64)) {
+          throw CheckedFromJsonException(
+            json,
+            'update_service_spki_pins',
+            'ShorebirdYaml',
+            'update_service_spki_pins must not contain duplicate pins.',
+          );
+        }
       }
     }
     if (json.containsKey('native_patch_max_bytes')) {
@@ -206,6 +262,10 @@ class ShorebirdYaml {
   /// Optional private update service root in checked-in shorebird.yaml.
   @JsonKey(includeIfNull: false)
   final String? updateServiceCaDer;
+
+  /// Optional comma-separated first-party SPKI SHA-256 pins (current + backup).
+  @JsonKey(includeIfNull: false)
+  final String? updateServiceSpkiPins;
 
   /// Whether or not to automatically update the app.
   final bool? autoUpdate;

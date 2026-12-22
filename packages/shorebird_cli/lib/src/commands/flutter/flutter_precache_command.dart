@@ -113,7 +113,7 @@ Defaults to the version this Shorebird uses when building with
         message:
             'Flutter $versionOrHash is not available to Shorebird. To request '
             'it, open an issue at '
-            'https://github.com/shorebirdtech/shorebird/issues/new.',
+            'https://github.com/tony-cloud/shorebird/issues/new.',
         hint: 'Run: shorebird flutter versions list',
         exitCode: ExitCode.software,
       );

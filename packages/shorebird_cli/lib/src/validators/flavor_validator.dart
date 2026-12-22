@@ -61,7 +61,7 @@ class FlavorValidator extends Validator {
                 '${shorebirdYaml.appId}'
           : 'or pass one of: ${buildable.join(', ')}';
       final guide = platform == ReleasePlatform.ios
-          ? ' (see https://docs.shorebird.dev/code-push/guides/flavors/ios/)'
+          ? ' (see https://github.com/tony-cloud/shorebird/blob/main/docs/code-push/guides/flavors/ios.md)'
           : '';
       return [
         ValidationIssue.error(

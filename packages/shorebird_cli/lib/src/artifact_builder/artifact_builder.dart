@@ -1335,10 +1335,14 @@ Reason: Exited with code $exitCode.''',
         )
         .toList();
     if (stamps.length > 1) {
+      final dirs = stamps
+          .map((stamp) => p.basename(stamp.parent.path))
+          .toList()
+        ..sort();
       throw ArtifactBuildException(
         'Found kernels from more than one $description build in '
         '${flutterBuildDir.path}: '
-        '${stamps.map((stamp) => p.basename(stamp.parent.path)).join(', ')}.',
+        '${dirs.join(', ')}.',
         fixRecommendation:
             'Another build for this platform ran in this project at the same '
             'time. Wait for it to finish, then run this command again.',

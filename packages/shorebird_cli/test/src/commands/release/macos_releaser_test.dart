@@ -974,7 +974,7 @@ void main() {
         expect(
           runWithOverrides(() => releaser.postReleaseInstructions),
           contains(
-            'https://docs.shorebird.dev/code-push/release/#notarize-a-macos-app',
+            'https://github.com/tony-cloud/shorebird/blob/main/docs/code-push/release.md#notarize-a-macos-app',
           ),
         );
       });
@@ -1006,7 +1006,7 @@ void main() {
               contains('may fail to install after the app is re-signed'),
               contains('Flutter 3.47.7 or newer'),
               contains(
-                'https://github.com/shorebirdtech/shorebird/issues/3223',
+                'https://github.com/tony-cloud/shorebird/issues/3223',
               ),
             ),
           );

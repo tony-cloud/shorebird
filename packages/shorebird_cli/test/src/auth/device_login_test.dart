@@ -292,20 +292,23 @@ void main() {
       );
     });
 
-    test('reports the OAuth error of an unexpected refusal', () async {
+    test('redacts the OAuth error body of an unexpected refusal', () async {
       await expectLater(
         login(polls: [() => _oauthError('invalid_client')]),
         throwsA(
           isA<ShorebirdAuthException>().having(
             (e) => e.message,
             'message',
-            contains('invalid_client'),
+            allOf(
+              equals('Login failed (400).'),
+              isNot(contains('invalid_client')),
+            ),
           ),
         ),
       );
     });
 
-    test('throws on a network error while polling', () async {
+    test('throws a redacted message on a network error while polling', () async {
       await expectLater(
         login(
           polls: [() => throw const SocketException('no route to host')],
@@ -315,8 +318,9 @@ void main() {
             (e) => e.message,
             'message',
             allOf(
-              contains('no route to host'),
+              contains('Could not reach the Shorebird auth service'),
               contains('Check your network connection'),
+              isNot(contains('no route to host')),
             ),
           ),
         ),
@@ -345,23 +349,29 @@ void main() {
       expect(prompts, isEmpty);
     });
 
-    test('throws when the auth service refuses to start a login', () async {
-      await expectLater(
-        login(
-          start: _json({
-            'error': 'unauthorized_client',
-          }, status: HttpStatus.badRequest),
-        ),
-        throwsA(
-          isA<ShorebirdAuthException>().having(
-            (e) => e.message,
-            'message',
-            allOf(contains('400'), contains('unauthorized')),
+    test(
+      'redacts the body when the auth service refuses to start a login',
+      () async {
+        await expectLater(
+          login(
+            start: _json({
+              'error': 'unauthorized_client',
+            }, status: HttpStatus.badRequest),
           ),
-        ),
-      );
-      expect(prompts, isEmpty);
-    });
+          throwsA(
+            isA<ShorebirdAuthException>().having(
+              (e) => e.message,
+              'message',
+              allOf(
+                equals('Could not start a login (400).'),
+                isNot(contains('unauthorized')),
+              ),
+            ),
+          ),
+        );
+        expect(prompts, isEmpty);
+      },
+    );
 
     for (final (description, body) in [
       ('is not JSON', 'not json'),

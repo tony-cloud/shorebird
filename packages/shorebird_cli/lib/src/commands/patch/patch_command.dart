@@ -1205,6 +1205,7 @@ NOTE: this is ${styleBold.wrap('not')} recommended. A patch built with different
   /// Returns what was published, or `null` on `--dry-run`.
   @visibleForTesting
   Future<PublishedPatch?> createPatch(Patcher patcher) async {
+    await _assertCanPatch(patcher);
     try {
       final staged = await _stagePatch(patcher);
       if (staged == null) return null;
@@ -1992,7 +1993,7 @@ NOTE: this is ${styleBold.wrap('not')} recommended. A patch built with different
         'Without it, shorebird builds your app an extra time with Flutter '
         '$flutterVersionString to guess which release to patch, which is '
         'slower and less accurate. See '
-        'https://github.com/shorebirdtech/shorebird/issues/4354',
+        'https://github.com/tony-cloud/shorebird/issues/4354',
       );
       inferredReleaseVersion = true;
       final versionArtifact = await _tryBuildingArtifact<File>(

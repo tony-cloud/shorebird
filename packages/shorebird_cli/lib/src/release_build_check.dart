@@ -695,11 +695,11 @@ class ReleaseBuildCheck {
   static String _sha256(String path) =>
       sha256.convert(File(path).readAsBytesSync()).toString();
 
-  /// Strings only the Shorebird updater puts in a Flutter engine: a function
-  /// it exports, and the server it talks to by default.
+  /// Strings only the Shorebird updater puts in a Flutter engine: exported
+  /// initialization entry points.
   static final _updaterMarkers = [
     'shorebird_init'.codeUnits,
-    'api.shorebird.dev'.codeUnits,
+    'shorebird_init_selection_v3'.codeUnits,
   ];
 
   /// Whether the engine binary [bytes] holds the Shorebird updater.

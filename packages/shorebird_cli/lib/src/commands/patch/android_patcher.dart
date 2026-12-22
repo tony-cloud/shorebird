@@ -36,7 +36,7 @@ class AndroidPatcher extends Patcher with AndroidPatcherMixin {
 
   /// Flutter versions prior to 3.24.2 have a bug that can cause patches to
   /// be erroneously uninstalled on Android. See the November 17, 2025 note at
-  /// https://docs.shorebird.dev/getting-started/flutter-version/#flutter-version-notes
+  /// https://github.com/tony-cloud/shorebird/blob/main/docs/getting-started/flutter-version.md
   static final updaterPatchErrorWarning =
       '''
 Your version of flutter contains a known issue that can cause patches to be erroneously uninstalled in apps that use package:flutter_foreground_task or other plugins that start their own Flutter engines.

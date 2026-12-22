@@ -130,7 +130,7 @@ void main() {
               equals([
                 ValidationIssue.error(
                   message:
-                      '''The iOS project has no Xcode scheme for flavor "flavorA", so it cannot be built with --flavor=flavorA. Add a scheme named "flavorA" (see https://docs.shorebird.dev/code-push/guides/flavors/ios/), or re-run without --flavor to use the default app id $appId.''',
+                      '''The iOS project has no Xcode scheme for flavor "flavorA", so it cannot be built with --flavor=flavorA. Add a scheme named "flavorA" (see https://github.com/tony-cloud/shorebird/blob/main/docs/code-push/guides/flavors/ios.md), or re-run without --flavor to use the default app id $appId.''',
                 ),
               ]),
             );
@@ -156,7 +156,7 @@ void main() {
                 equals([
                   ValidationIssue.error(
                     message:
-                        '''The iOS project has no Xcode scheme for flavor "Prod", so it cannot be built with --flavor=Prod. Add a scheme named "Prod" (see https://docs.shorebird.dev/code-push/guides/flavors/ios/), or pass one of: Dev.''',
+                        '''The iOS project has no Xcode scheme for flavor "Prod", so it cannot be built with --flavor=Prod. Add a scheme named "Prod" (see https://github.com/tony-cloud/shorebird/blob/main/docs/code-push/guides/flavors/ios.md), or pass one of: Dev.''',
                   ),
                 ]),
               );

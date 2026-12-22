@@ -95,7 +95,7 @@ Uint8List fat(List<Uint8List> slices) {
 }
 
 /// An engine binary that holds the Shorebird updater.
-final shorebirdEngine = utf8.encode('engine https://api.shorebird.dev engine');
+final shorebirdEngine = utf8.encode('engine shorebird_init_selection_v3 engine');
 
 /// An engine binary without it.
 final flutterEngine = utf8.encode('engine');

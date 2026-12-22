@@ -172,7 +172,7 @@ abstract class Releaser {
             '$expected, the app ID of flavor "$flavor".',
         hint:
             'Please file an issue: '
-            'https://github.com/shorebirdtech/shorebird/issues/new',
+            'https://github.com/tony-cloud/shorebird/issues/new',
         exitCode: ExitCode.software,
       );
     }

@@ -58,7 +58,7 @@ class MembersRemoveCommand extends ShorebirdCommand
       'Example output:\n'
       '  Opening the Shorebird console to remove bob@acme.com from '
       '"Acme":\n'
-      '  https://console.shorebird.dev/enterprise/people\n\n'
+      '  https://console.example.com/enterprise/people\n\n'
       'Under --json, or without a terminal, it opens nothing and fails '
       'with console_required, naming the URL.';
 

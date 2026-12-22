@@ -409,6 +409,36 @@ patch_verification: install_only
       expect(config.patchResponseVerification, isNull);
     });
 
+    test('serializes valid update_service_spki_pins (current + backup)', () {
+      const pinA = 'sha256/AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=';
+      const pinB = 'sha256/AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE=';
+      final config = checkedYamlDecode(
+        'app_id: test_app_id\nupdate_service_spki_pins: $pinA,$pinB\n',
+        (map) => ShorebirdYaml.fromJson(map!),
+      );
+      expect(config.updateServiceSpkiPins, '$pinA,$pinB');
+      expect(config.toJson()['update_service_spki_pins'], '$pinA,$pinB');
+    });
+
+    test('rejects single or duplicate update_service_spki_pins', () {
+      const pinA = 'sha256/AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=';
+      for (final bad in [pinA, '$pinA,$pinA', 'invalid-pin,$pinA']) {
+        expect(
+          () => checkedYamlDecode(
+            'app_id: test_app_id\nupdate_service_spki_pins: $bad\n',
+            (map) => ShorebirdYaml.fromJson(map!),
+          ),
+          throwsA(
+            isA<ParsedYamlException>().having(
+              (error) => error.message,
+              'message',
+              contains('update_service_spki_pins'),
+            ),
+          ),
+        );
+      }
+    });
+
     test('can be deserialized with open AOT patch metadata', () {
       const yaml = '''
 app_id: test_app_id

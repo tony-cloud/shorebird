@@ -248,7 +248,7 @@ If left checked, Xcode will rewrite the build number in the uploaded IPA, so the
   /// Xcode 27's linker writes no debug map for Dart's snapshot on Flutter
   /// versions whose Dart emits an empty `DW_AT_comp_dir`, so dsymutil makes
   /// a dSYM with no DWARF. See
-  /// https://github.com/shorebirdtech/shorebird/issues/4270.
+  /// https://github.com/tony-cloud/shorebird/issues/4270.
   @visibleForTesting
   void warnIfDebugSymbolsHaveNoDwarf(String directory) {
     final symbolsFile = File(
@@ -266,7 +266,7 @@ If left checked, Xcode will rewrite the build number in the uploaded IPA, so the
       '''
 ${p.relative(symbolsFile.path, from: projectRoot.path)} has no Dart debug info (no __debug_info section), so Dart frames in this release's crash reports will have no function names.
 
-The likely cause is Xcode 27's linker with a Flutter version that doesn't support it yet. To get Dart symbols, run `flutter clean` and build the release with Xcode 26. https://github.com/shorebirdtech/shorebird/issues/4270 tracks the fix.''',
+The likely cause is Xcode 27's linker with a Flutter version that doesn't support it yet. To get Dart symbols, run `flutter clean` and build the release with Xcode 26. https://github.com/tony-cloud/shorebird/issues/4270 tracks the fix.''',
     );
   }
 
