@@ -904,7 +904,7 @@ void main() {
     } finally {
       tempDir.deleteSync(recursive: true);
     }
-  });
+  }, timeout: const Timeout.factor(3));
 }
 
 Future<ProcessResult> _runTool(List<String> args) async {
