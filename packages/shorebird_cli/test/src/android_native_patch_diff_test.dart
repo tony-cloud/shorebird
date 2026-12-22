@@ -75,7 +75,7 @@ void main() {
         throwsA(isA<UnpatchableChangeException>()),
       );
       verify(
-        () => logger.warn(
+        () => logger.err(
           'Your app contains native changes, '
           'which cannot be applied with a patch.',
         ),
