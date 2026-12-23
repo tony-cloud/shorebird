@@ -83,6 +83,7 @@ V3PackagedManifest verifyV3PackagedManifest({
     'compiled YAML encoding',
   );
   final lineEnd = text.endsWith('\n') ? text.length - 1 : text.length;
+  requireV3(lineEnd > 0, 'malformed', 'missing final P3 manifest token');
   final lastLine = text.lastIndexOf('\n', lineEnd - 1) + 1;
   final match = _token.firstMatch(text.substring(lastLine));
   requireV3(match != null, 'malformed', 'missing final P3 manifest token');

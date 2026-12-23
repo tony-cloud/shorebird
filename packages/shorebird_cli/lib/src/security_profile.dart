@@ -416,7 +416,7 @@ class ToolchainSecurity {
 
     final Object? decoded;
     try {
-      decoded = jsonDecode(source);
+      decoded = decodeJsonWithoutDuplicateKeys(source);
     } on FormatException catch (error) {
       fail('not valid JSON (${error.message}).');
     }

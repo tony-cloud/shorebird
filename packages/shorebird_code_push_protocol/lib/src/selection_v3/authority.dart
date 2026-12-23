@@ -614,7 +614,10 @@ Map<String, SelectionV3Json> verifySelectionV3Associations(
   Object? associations,
 ) {
   final targets = authority.targets;
-  final entries = selectionV3Objects(associations);
+  final entries = [
+    for (final entry in selectionV3Objects(associations))
+      validateSelectionV3Body('target-uploads', entry),
+  ];
   requireV3(
     entries.length == targets.length &&
         entries.indexed.every((item) {

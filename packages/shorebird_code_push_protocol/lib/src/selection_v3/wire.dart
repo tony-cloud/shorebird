@@ -372,9 +372,19 @@ final class _Object extends _Shape {
 }
 
 /// Extract a known field after validating its closed wrapper.
-SelectionV3Json selectionV3Object(Object? value) => value as SelectionV3Json;
-List<SelectionV3Json> selectionV3Objects(Object? value) =>
-    (value as List<Object?>).cast<SelectionV3Json>();
+SelectionV3Json selectionV3Object(Object? value) {
+  if (value is! SelectionV3Json) {
+    throw const SelectionV3Exception('malformed', 'expected JSON object');
+  }
+  return value;
+}
+
+List<SelectionV3Json> selectionV3Objects(Object? value) {
+  if (value is! List<Object?>) {
+    throw const SelectionV3Exception('malformed', 'expected JSON object array');
+  }
+  return [for (final item in value) selectionV3Object(item)];
+}
 
 int _number(SelectionV3Json value, String key) =>
     int.parse(value[key]! as String);
