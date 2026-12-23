@@ -58,10 +58,13 @@ class VmcodeHeader {
     if (u32(36) != linkEntryBytes ||
         u32(40) != fixedBytes ||
         u32(44) != 0 ||
+        elfOffset < 0 ||
+        elfSize < 0 ||
         headerBytes != elfOffset ||
         elfOffset % elfAlignment != 0 ||
         fixedBytes + linkCount * linkEntryBytes > elfOffset ||
-        elfOffset + elfSize != bytes.length) {
+        elfOffset > bytes.length ||
+        elfSize != bytes.length - elfOffset) {
       throw const FormatException('vmcode: inconsistent header geometry');
     }
     final linkedCodeBytes = u32(120);

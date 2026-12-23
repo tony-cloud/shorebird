@@ -79,6 +79,9 @@ extension SelectionV3PublisherApi on CodePushClient {
 
   /// Writes the transport to the private staging grant with no API credentials.
   Future<void> uploadV3PatchArtifact(String url, String artifactPath) async {
+    if (CodePushClient._invalidUploadUrlCharacters.hasMatch(url)) {
+      throw const SelectionV3Exception('malformed', 'invalid HTTPS URL');
+    }
     final uri = selectionV3HttpsUrl(url);
     final client = _uploadHttpClient ?? _storageHttpClientFactory();
     Future<void> transfer() async {
@@ -89,6 +92,12 @@ extension SelectionV3PublisherApi on CodePushClient {
       if (!response.isSuccess) {
         await response.stream.listen(null).cancel();
         throw _uploadFailed(response);
+      }
+      if ((response.contentLength ?? 0) > selectionV3ControlBytes) {
+        await response.stream.listen(null).cancel();
+        throw const CodePushUploadException(
+          message: 'Staging receipt exceeds the byte limit.',
+        );
       }
       var size = 0;
       await for (final bytes in response.stream) {
@@ -244,6 +253,14 @@ extension SelectionV3PublisherApi on CodePushClient {
       }
       return decodeSelectionV3Body(responseKind, bytes.takeBytes());
     } on http.ClientException {
+      throw const CodePushException(
+        message: 'Could not complete the selection protocol 3 operation.',
+      );
+    } on HttpException {
+      throw const CodePushException(
+        message: 'Could not complete the selection protocol 3 operation.',
+      );
+    } on TlsException {
       throw const CodePushException(
         message: 'Could not complete the selection protocol 3 operation.',
       );

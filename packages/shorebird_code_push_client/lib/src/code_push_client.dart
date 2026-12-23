@@ -140,12 +140,21 @@ class _CodePushHttpClient extends http.BaseClient {
 
   @override
   Future<http.StreamedResponse> send(http.BaseRequest request) async {
-    if (!_isEndpoint(request.url) || !_sameOrigin(request.url, _hostedUri)) {
+    if (!_isEndpoint(_hostedUri) ||
+        !_isEndpoint(request.url) ||
+        !_sameOrigin(request.url, _hostedUri)) {
       throw const CodePushException(
         message: 'CodePush requests require the configured HTTPS origin.',
       );
     }
     request.followRedirects = false;
+    final headerNames = {
+      for (final name in _headers.keys) name.toLowerCase(),
+    };
+    [
+      for (final name in request.headers.keys)
+        if (headerNames.contains(name.toLowerCase())) name,
+    ].forEach(request.headers.remove);
     request.headers.addAll(_headers);
     final response = await _client.send(request);
     if (_isRedirect(response)) {
@@ -155,7 +164,7 @@ class _CodePushHttpClient extends http.BaseClient {
         statusCode: response.statusCode,
       );
     }
-    final notice = response.headers[CodePushClient.noticeHeader];
+    final notice = _headerValue(response.headers, CodePushClient.noticeHeader);
     if (notice != null && notice.isNotEmpty) {
       parseNotices(notice).forEach((n) => _onNotice?.call(n));
     }
@@ -183,11 +192,23 @@ bool _isEndpoint(Uri uri) =>
 bool _sameOrigin(Uri a, Uri b) =>
     a.scheme == b.scheme && a.host == b.host && a.port == b.port;
 
+String? _headerValue(Map<String, String> headers, String lowerName) {
+  final direct = headers[lowerName];
+  if (direct != null) return direct;
+  for (final entry in headers.entries) {
+    if (entry.key.toLowerCase() == lowerName) return entry.value;
+  }
+  return null;
+}
+
+bool _hasHeader(Map<String, String> headers, String lowerName) =>
+    _headerValue(headers, lowerName) != null;
+
 bool _isRedirect(http.BaseResponse response) =>
     response.statusCode >= 300 &&
     response.statusCode < 400 &&
     (response.statusCode != HttpStatus.notModified ||
-        response.headers.containsKey('location'));
+        _hasHeader(response.headers, 'location'));
 
 /// {@template code_push_client}
 /// Dart client for the Shorebird CodePush API.
@@ -593,7 +614,7 @@ class CodePushClient {
     try {
       final decoded = jsonDecode(readBody());
       if (decoded is Map<String, dynamic>) return fromJson(decoded);
-    } on FormatException {
+    } on Object {
       // Decoding errors can include private response contents.
     }
     throw invalidResponse;
@@ -603,6 +624,20 @@ class CodePushClient {
     r'[\x00-\x20\x7f\\]|%(?![0-9a-fA-F]{2})',
   );
 
+  Uri _parseValidatedStorageUri(
+    String url, {
+    required CodePushException invalidUrl,
+  }) {
+    final uri = Uri.tryParse(url);
+    if (_invalidUploadUrlCharacters.hasMatch(url) ||
+        uri == null ||
+        !_isEndpoint(uri) ||
+        (uri.scheme != 'https' && !_sameOrigin(uri, hostedUri))) {
+      throw invalidUrl;
+    }
+    return uri;
+  }
+
   /// Uploads an artifact's bytes to storage using the method the server
   /// selected in the create response.
   Future<void> _uploadArtifact({
@@ -610,16 +645,13 @@ class CodePushClient {
     required String url,
     required ArtifactUploadMethod? uploadMethod,
   }) async {
-    final uri = Uri.tryParse(url);
-    if (_invalidUploadUrlCharacters.hasMatch(url) ||
-        uri == null ||
-        !_isEndpoint(uri) ||
-        (uri.scheme != 'https' && !_sameOrigin(uri, hostedUri))) {
-      throw const CodePushUploadException(
+    final uri = _parseValidatedStorageUri(
+      url,
+      invalidUrl: const CodePushUploadException(
         message:
             'The server returned an invalid or insecure artifact upload URL.',
-      );
-    }
+      ),
+    );
 
     final client = _uploadHttpClient ?? _storageHttpClientFactory();
     try {
@@ -740,7 +772,7 @@ class CodePushClient {
           // (per the resumable upload status-check docs). Treat a lack of
           // forward progress as a failure so a stuck session can't spin
           // forever.
-          final next = _parseRangeEnd(response.headers['range']) ?? 0;
+          final next = _resumeOffsetFromResponse(response, total: total);
           if (next > offset) {
             failures = 0;
           } else if (++failures > _maxUploadFailures) {
@@ -789,23 +821,37 @@ class CodePushClient {
     await response.stream.drain<void>();
     if (status == HttpStatus.ok || status == HttpStatus.created) return total;
     if (_isResumeIncomplete(response)) {
-      return _parseRangeEnd(response.headers['range']) ?? 0;
+      return _resumeOffsetFromResponse(response, total: total);
     }
     throw _uploadFailed(response);
   }
 
   bool _isResumeIncomplete(http.BaseResponse response) =>
       response.statusCode == _resumeIncompleteStatus &&
-      !response.headers.containsKey('location');
+      !_hasHeader(response.headers, 'location');
+
+  static final _resumeRangePattern = RegExp(r'^bytes=0-([0-9]+)$');
+
+  int _resumeOffsetFromResponse(
+    http.BaseResponse response, {
+    required int total,
+  }) {
+    final range = _headerValue(response.headers, 'range');
+    if (range == null) return 0;
+    final next = _parseRangeEnd(range, total: total);
+    if (next == null) throw _uploadFailed(response);
+    return next;
+  }
 
   /// Parses the next byte offset from a GCS `Range: bytes=0-X` header,
-  /// returning `X + 1`, or null if the header is absent/malformed.
-  int? _parseRangeEnd(String? range) {
-    if (range == null) return null;
-    final dash = range.lastIndexOf('-');
-    if (dash == -1) return null;
-    final last = int.tryParse(range.substring(dash + 1));
-    return last == null ? null : last + 1;
+  /// returning `X + 1` when `0 <= X < total - 1`, or null if malformed or
+  /// out of bounds for an incomplete upload.
+  int? _parseRangeEnd(String range, {required int total}) {
+    final match = _resumeRangePattern.firstMatch(range.trim());
+    if (match == null) return null;
+    final last = int.tryParse(match[1]!);
+    if (last == null || last < 0 || last >= total - 1) return null;
+    return last + 1;
   }
 
   /// The exception thrown when an artifact upload request fails.
@@ -960,7 +1006,7 @@ class CodePushClient {
     );
 
     if (!response.isSuccess) {
-      throw _parseErrorResponse(response.statusCode, response.body);
+      throw _parseErrorResponse(response.statusCode, null);
     }
 
     final decoded = _decodePrivateResponse(
@@ -1050,7 +1096,7 @@ class CodePushClient {
     );
 
     if (!response.isSuccess) {
-      throw _parseErrorResponse(response.statusCode, response.body);
+      throw _parseErrorResponse(response.statusCode, null);
     }
 
     return _decodePrivateResponse(
@@ -1129,8 +1175,9 @@ class CodePushClient {
         release.selectionProtocol != selectionProtocol) {
       throw CodePushException(
         message:
-            'The server returned selection protocol ${release.selectionProtocol} '
-            'for a release that requires protocol $selectionProtocol.',
+            'The server returned selection protocol '
+            '${release.selectionProtocol} for a release that requires '
+            'protocol $selectionProtocol.',
       );
     }
     return release;
@@ -2571,11 +2618,10 @@ class CodePushClient {
     );
 
     if (!response.isSuccess) {
-      throw _parseErrorResponse(response.statusCode, response.body);
+      throw _parseErrorResponse(response.statusCode, null);
     }
 
-    final jsonBody = json.decode(response.body) as Map<String, dynamic>;
-    return Uri.parse(jsonBody['upload_url'] as String);
+    return _decodeDiagnosticUrl(response.body, field: 'upload_url');
   }
 
   /// Returns a GCP download link for measuring download speed.
@@ -2585,11 +2631,28 @@ class CodePushClient {
     );
 
     if (!response.isSuccess) {
-      throw _parseErrorResponse(response.statusCode, response.body);
+      throw _parseErrorResponse(response.statusCode, null);
     }
 
-    final jsonBody = json.decode(response.body) as Map<String, dynamic>;
-    return Uri.parse(jsonBody['download_url'] as String);
+    return _decodeDiagnosticUrl(response.body, field: 'download_url');
+  }
+
+  Uri _decodeDiagnosticUrl(String body, {required String field}) {
+    const invalidResponse = CodePushException(
+      message: 'The server returned an invalid or insecure diagnostic URL.',
+    );
+    final url = _decodePrivateResponse(
+      () => body,
+      (json) {
+        final raw = json[field];
+        if (raw is! String || raw.isEmpty) {
+          throw const FormatException('Missing diagnostic URL.');
+        }
+        return raw;
+      },
+      invalidResponse: invalidResponse,
+    );
+    return _parseValidatedStorageUri(url, invalidUrl: invalidResponse);
   }
 
   /// Fetches patch installs for [appId] over a time window.
@@ -2813,10 +2876,17 @@ class CodePushClient {
 
     final ErrorResponse error;
     try {
-      final body = json.decode(response) as Map<String, dynamic>;
+      final body = json.decode(response);
+      if (body is! Map<String, dynamic>) {
+        return exceptionBuilder(
+          message: unknownErrorMessageFor(statusCode),
+          details: _truncateBody(response),
+          statusCode: statusCode,
+        );
+      }
       error = ErrorResponse.fromJson(body);
-    } on Exception {
-      throw exceptionBuilder(
+    } on Object {
+      return exceptionBuilder(
         message: unknownErrorMessageFor(statusCode),
         details: _truncateBody(response),
         statusCode: statusCode,
@@ -2830,13 +2900,32 @@ class CodePushClient {
     );
   }
 
-  /// Returns a single-line, length-capped form of [body], or `null` if there is
-  /// nothing useful to show.
+  static final _authSchemePattern = RegExp(
+    r'\b(Bearer|Basic)\s+[^\s,;"]+',
+    caseSensitive: false,
+  );
+  static final _sensitiveHeaderPattern = RegExp(
+    r'\b(authorization|proxy-authorization|cookie|set-cookie|x-api-key)'
+    r'\s*:\s*[^\r\n,;"]+',
+    caseSensitive: false,
+  );
+  static final _urlUserInfoPattern = RegExp(r'(https?://)[^/\s@]+@');
+  static final _urlQueryPattern = RegExp(r'(https?://[^\s?#]+)\?[^\s#"]+');
+
+  static String _redactSecrets(String text) => text
+      .replaceAllMapped(_authSchemePattern, (m) => '${m[1]} [REDACTED]')
+      .replaceAllMapped(_sensitiveHeaderPattern, (m) => '${m[1]}: [REDACTED]')
+      .replaceAllMapped(_urlUserInfoPattern, (m) => '${m[1]}[REDACTED]@')
+      .replaceAllMapped(_urlQueryPattern, (m) => '${m[1]}?[REDACTED]');
+
+  /// Returns a single-line, secret-redacted, length-capped form of [body], or
+  /// `null` if there is nothing useful to show.
   static String? _truncateBody(String body) {
     final collapsed = body.replaceAll(RegExp(r'\s+'), ' ').trim();
     if (collapsed.isEmpty) return null;
-    if (collapsed.length <= _maxUnknownErrorBodyLength) return collapsed;
-    return '${collapsed.substring(0, _maxUnknownErrorBodyLength)}...';
+    final redacted = _redactSecrets(collapsed);
+    if (redacted.length <= _maxUnknownErrorBodyLength) return redacted;
+    return '${redacted.substring(0, _maxUnknownErrorBodyLength)}...';
   }
 }
 

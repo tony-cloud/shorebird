@@ -292,15 +292,25 @@ class FullReplacementBundle {
 
   /// Binds this update to an original released baseline wrapper.
   ///
-  /// Host ABI, baseline component digest, root and B must match exactly. New
-  /// current libraries are permitted and removed libraries are already checked
-  /// by the manifest's B minus U invariant.
+  /// Host ABI, baseline component digest, root, B and diversification profile
+  /// must match exactly. New current libraries are permitted and removed
+  /// libraries are already checked by the manifest's B minus U invariant.
   void validateUpdateAgainst(FullReplacementBundle releasedBase) {
     final base = releasedBase.manifest;
     if (!base.isBaseline) {
       throw const FormatException('Released replacement must be a baseline.');
     }
-    if (!_equal(manifest.hostAbi, base.hostAbi) ||
+    final profileMatches =
+        (bytecodeProfileDigest == null &&
+            releasedBase.bytecodeProfileDigest == null) ||
+        (bytecodeProfileDigest != null &&
+            releasedBase.bytecodeProfileDigest != null &&
+            _equal(
+              bytecodeProfileDigest!,
+              releasedBase.bytecodeProfileDigest!,
+            ));
+    if (!profileMatches ||
+        !_equal(manifest.hostAbi, base.hostAbi) ||
         !_equal(manifest.baselineDigest, base.baselineDigest) ||
         manifest.rootUri != base.rootUri ||
         !_equal(manifest.baselineUris, base.baselineUris)) {

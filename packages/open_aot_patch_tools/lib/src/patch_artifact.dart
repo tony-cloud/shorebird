@@ -69,8 +69,8 @@ class PatchMetadata {
   ) => PatchMetadata(
     appId: _string(json, 'app_id'),
     appBuildId: _string(json, 'app_build_id'),
-    baseFlavorId: json['base_flavor_id'] as String?,
-    baseLicenseType: json['base_license_type'] as String?,
+    baseFlavorId: _optionalString(json, 'base_flavor_id'),
+    baseLicenseType: _optionalString(json, 'base_license_type'),
     flavorId: _string(json, 'flavor_id'),
     licenseType: _string(json, 'license_type'),
     sdkHash: _string(json, 'sdk_hash'),
@@ -78,8 +78,8 @@ class PatchMetadata {
     patchSnapshotHash: _string(json, 'patch_snapshot_hash'),
     targetOs: _string(json, 'target_os'),
     targetArch: _string(json, 'target_arch'),
-    runtimeMode: json['runtime_mode'] as String? ?? runtimeModeNativeAot,
-    obfuscationMapHash: json['obfuscation_map_hash'] as String?,
+    runtimeMode: _optionalString(json, 'runtime_mode') ?? runtimeModeNativeAot,
+    obfuscationMapHash: _optionalString(json, 'obfuscation_map_hash'),
     offlineExpiresAt: offlineExpiresAt,
     bytecodeProfileId: _optionalBytecodeProfileId(json),
   );
@@ -204,19 +204,32 @@ class PatchArtifact {
       throw FormatException('Unsupported artifact format: $format');
     }
     final payloadKind =
-        json['payload_kind'] as String? ?? payloadKindFullSnapshot;
-    final payload = base64Decode(_string(json, 'payload_base64'));
-    final payloadHash = json['payload_sha256'] as String?;
+        _optionalString(json, 'payload_kind') ?? payloadKindFullSnapshot;
+    if (!_knownPayloadKinds.contains(payloadKind)) {
+      throw FormatException('Unsupported payload kind: $payloadKind');
+    }
+    final payloadBase64 = json['payload_base64'];
+    if (payloadBase64 is! String ||
+        (payloadBase64.isEmpty && payloadKind != payloadKindEmpty)) {
+      throw const FormatException(
+        'Expected non-empty string field "payload_base64".',
+      );
+    }
+    final payload = _decodeCanonicalBase64(payloadBase64, 'payload_base64');
+    final payloadHash = _optionalString(json, 'payload_sha256');
     if (payloadHash != null && payloadHash != sha256Hex(payload)) {
       throw const FormatException('Patch payload hash mismatch.');
     }
+    final rawSize = json['reconstructed_size'];
+    if (json.containsKey('reconstructed_size') &&
+        (rawSize is! int || rawSize < 0)) {
+      throw const FormatException('Invalid reconstructed size.');
+    }
     return PatchArtifact(
-      metadata: PatchMetadata.fromJson(
-        (json['metadata']! as Map).cast<String, Object?>(),
-      ),
+      metadata: PatchMetadata.fromJson(_envelopeObject(json, 'metadata')),
       payload: payload,
       payloadKind: payloadKind,
-      reconstructedSize: (json['reconstructed_size'] as num?)?.toInt(),
+      reconstructedSize: rawSize as int?,
     );
   }
 
@@ -272,8 +285,10 @@ class EncryptedPatchArtifact {
   factory EncryptedPatchArtifact.fromBytes(List<int> bytes) =>
       EncryptedPatchArtifact.fromJson(readPatchArtifactJson(bytes));
 
-  /// Reads an encrypted artifact JSON map. Use
-  /// [EncryptedPatchArtifact.fromBytes] to detect duplicate names in wire input.
+  /// Reads an encrypted artifact JSON map.
+  ///
+  /// Use [EncryptedPatchArtifact.fromBytes] to detect duplicate names in wire
+  /// input.
   factory EncryptedPatchArtifact.fromJson(Map<String, Object?> json) {
     _validateEnvelopeFields(json, _encryptedRootFields);
     if (json['format'] != encryptedArtifactFormat) {
@@ -288,7 +303,18 @@ class EncryptedPatchArtifact {
     _validateEnvelopeFields(metadata, _metadataFields);
     final expiry = metadata['offline_expires_at'] as String?;
     if (expiry != null) _validateEncryptedExpiry(expiry);
-    return EncryptedPatchArtifact._read(json, metadata, encryption, expiry);
+    final payloadKind =
+        json['payload_kind'] as String? ?? payloadKindFullSnapshot;
+    if (!_knownPayloadKinds.contains(payloadKind)) {
+      throw FormatException('Unsupported payload kind: $payloadKind');
+    }
+    return EncryptedPatchArtifact._read(
+      json,
+      metadata,
+      encryption,
+      expiry,
+      payloadKind,
+    );
   }
 
   EncryptedPatchArtifact._read(
@@ -296,13 +322,14 @@ class EncryptedPatchArtifact {
     Map<String, Object?> fields,
     Map<String, Object?> encryption,
     String? expiry,
+    this.payloadKind,
   ) : metadata = PatchMetadata._read(fields, expiry),
       _hasRuntimeMode = fields.containsKey('runtime_mode'),
-      encryptedPayload = base64Decode(
+      encryptedPayload = _decodeCanonicalBase64(
         json['encrypted_payload_base64'] as String? ??
             (throw const FormatException('Encrypted payload is missing.')),
+        'encrypted_payload_base64',
       ),
-      payloadKind = json['payload_kind'] as String? ?? payloadKindFullSnapshot,
       reconstructedSize = json['reconstructed_size'] as int?,
       keyId = _string(encryption, 'key_id'),
       nonce = _decodeFixedBase64(encryption, 'nonce_base64', 12),
@@ -364,6 +391,17 @@ class EncryptedPatchArtifact {
 
   /// Decrypts and authenticates the compact payload with [key].
   PatchArtifact decrypt(List<int> key) {
+    _validateKeyBytes(
+      key,
+      expectedBytes: 32,
+      name: 'key',
+      lengthMessage: 'AES-256 needs 32 bytes',
+    );
+    if (nonce.length != 12 || tag.length != 16) {
+      throw const FormatException('Invalid AES-256-GCM nonce or tag length.');
+    }
+    _validateByteValues(nonce, name: 'nonce');
+    _validateByteValues(tag, name: 'tag');
     final aad = canonicalJson(_metadataJson());
     final actualAadSha = sha256Hex(utf8.encode(aad));
     if (actualAadSha != aadSha256) {
@@ -431,20 +469,18 @@ EncryptedPatchArtifact encryptArtifact({
   required List<int> key,
   required List<int> nonce,
 }) {
-  if (key.length != 32) {
-    throw ArgumentError.value(
-      key.length,
-      'key.length',
-      'AES-256 needs 32 bytes',
-    );
-  }
-  if (nonce.length != 12) {
-    throw ArgumentError.value(
-      nonce.length,
-      'nonce.length',
-      'AES-GCM nonce must be 12 bytes',
-    );
-  }
+  _validateKeyBytes(
+    key,
+    expectedBytes: 32,
+    name: 'key',
+    lengthMessage: 'AES-256 needs 32 bytes',
+  );
+  _validateKeyBytes(
+    nonce,
+    expectedBytes: 12,
+    name: 'nonce',
+    lengthMessage: 'AES-GCM nonce must be 12 bytes',
+  );
   final aad = canonicalJson(artifact.metadata.toJson());
   final cipher = GCMBlockCipher(AESEngine())
     ..init(
@@ -540,8 +576,18 @@ List<int> reconstructPatchSnapshot({
 }) {
   switch (payloadKind) {
     case payloadKindEmpty:
+      if (payload.isNotEmpty) {
+        throw const FormatException('Empty payload must have zero bytes.');
+      }
+      if (reconstructedSize != null &&
+          reconstructedSize != baseSnapshot.length) {
+        throw const FormatException('Empty payload size mismatch.');
+      }
       return List<int>.of(baseSnapshot);
     case payloadKindFullSnapshot:
+      if (reconstructedSize != null && reconstructedSize != payload.length) {
+        throw const FormatException('Full snapshot size mismatch.');
+      }
       return List<int>.of(payload);
     case payloadKindBinaryDiff:
       if (reconstructedSize == null) {
@@ -563,7 +609,8 @@ List<int> reconstructPatchSnapshot({
 String canonicalJson(Object? value) {
   Object? normalize(Object? input) {
     if (input is Map) {
-      final keys = input.keys.cast<String>().toList()..sort();
+      final keys = input.keys.cast<String>().toList()
+        ..sort(_compareCodePoints);
       return {for (final key in keys) key: normalize(input[key])};
     }
     if (input is Iterable) {
@@ -573,6 +620,17 @@ String canonicalJson(Object? value) {
   }
 
   return jsonEncode(normalize(value));
+}
+
+int _compareCodePoints(String a, String b) {
+  final aa = a.runes.iterator;
+  final bb = b.runes.iterator;
+  while (true) {
+    final hasA = aa.moveNext();
+    final hasB = bb.moveNext();
+    if (!hasA || !hasB) return hasA ? 1 : (hasB ? -1 : 0);
+    if (aa.current != bb.current) return aa.current.compareTo(bb.current);
+  }
 }
 
 /// Computes a lowercase hexadecimal SHA-256 digest for [bytes].
@@ -588,6 +646,8 @@ List<int> readNonce(String nonceHex) {
   return readHexBytes(nonceHex, expectedBytes: 12, name: 'AES-GCM nonce');
 }
 
+final _hexPattern = RegExp(r'^[0-9a-fA-F]+$');
+
 /// Reads exactly [expectedBytes] bytes from hexadecimal text.
 List<int> readHexBytes(
   String hex, {
@@ -595,7 +655,8 @@ List<int> readHexBytes(
   required String name,
 }) {
   final normalized = hex.trim();
-  if (normalized.length != expectedBytes * 2) {
+  if (normalized.length != expectedBytes * 2 ||
+      !_hexPattern.hasMatch(normalized)) {
     throw ArgumentError('$name must be ${expectedBytes * 2} hex characters.');
   }
   return [
@@ -631,12 +692,45 @@ Map<String, Object?> readPatchArtifactJson(List<int> bytes) {
   return json;
 }
 
+const _knownPayloadKinds = {
+  payloadKindEmpty,
+  payloadKindFullSnapshot,
+  payloadKindBinaryDiff,
+};
+
 String _string(Map<String, Object?> json, String key) {
   final value = json[key];
-  if (value is! String || value.isEmpty) {
+  if (value is! String || value.isEmpty || !_isArtifactString(value)) {
     throw FormatException('Expected non-empty string field "$key".');
   }
   return value;
+}
+
+String? _optionalString(Map<String, Object?> json, String key) {
+  final value = json[key];
+  if (value == null) return null;
+  if (value is! String || !_isArtifactString(value)) {
+    throw FormatException('Invalid string field "$key".');
+  }
+  return value;
+}
+
+void _validateKeyBytes(
+  List<int> bytes, {
+  required int expectedBytes,
+  required String name,
+  required String lengthMessage,
+}) {
+  if (bytes.length != expectedBytes) {
+    throw ArgumentError.value(bytes.length, '$name.length', lengthMessage);
+  }
+  _validateByteValues(bytes, name: name);
+}
+
+void _validateByteValues(List<int> bytes, {required String name}) {
+  if (bytes is! Uint8List && bytes.any((byte) => byte < 0 || byte > 255)) {
+    throw ArgumentError.value(name, name, 'Must contain byte values 0..255');
+  }
 }
 
 String? _optionalIso8601UtcString(Map<String, Object?> json, String key) {
@@ -736,12 +830,20 @@ bool _isArtifactString(String value) {
   return true;
 }
 
+List<int> _decodeCanonicalBase64(String raw, String field) {
+  final bytes = base64Decode(raw);
+  if (base64Encode(bytes) != raw) {
+    throw FormatException('Non-canonical base64 in "$field".');
+  }
+  return bytes;
+}
+
 List<int> _decodeFixedBase64(
   Map<String, Object?> json,
   String field,
   int size,
 ) {
-  final bytes = base64Decode(_string(json, field));
+  final bytes = _decodeCanonicalBase64(_string(json, field), field);
   if (bytes.length != size) {
     throw FormatException('Invalid decoded size of "$field".');
   }
@@ -898,11 +1000,8 @@ String? _optionalBytecodeProfileId(Map<String, Object?> json) {
 }
 
 String _normalizeIso8601Utc(String value, String name) {
-  final parsed = DateTime.tryParse(value);
-  if (parsed == null) {
-    throw FormatException('Expected ISO-8601 UTC timestamp for "$name".');
-  }
-  return parsed.toUtc().toIso8601String();
+  _validateEncryptedExpiry(value);
+  return DateTime.parse(value).toUtc().toIso8601String();
 }
 
 _CompactPayload _compactPayload(
@@ -1014,12 +1113,17 @@ List<int> _encodeBinaryDiff({
   return output;
 }
 
+const _maxBinaryDiffOutputSize = 512 * 1024 * 1024;
+
 List<int> _applyBinaryDiff({
   required List<int> baseSnapshot,
   required List<int> diff,
   required int reconstructedSize,
 }) {
   const magic = [0x4f, 0x41, 0x50, 0x44, 0x31]; // OAPD1.
+  if (reconstructedSize < 0 || reconstructedSize > _maxBinaryDiffOutputSize) {
+    throw const FormatException('Invalid binary diff reconstructed size.');
+  }
   if (diff.length < magic.length + 8 + 4) {
     throw const FormatException('Binary diff payload is too short.');
   }
@@ -1031,20 +1135,16 @@ List<int> _applyBinaryDiff({
   var cursor = magic.length;
   final targetSize = _readUint64(diff, cursor);
   cursor += 8;
-  if (targetSize != reconstructedSize) {
+  if (targetSize < 0 || targetSize != reconstructedSize) {
     throw const FormatException('Binary diff target size mismatch.');
   }
   final chunkCount = _readUint32(diff, cursor);
   cursor += 4;
 
-  final output = Uint8List(reconstructedSize);
-  final copied = baseSnapshot.length < reconstructedSize
-      ? baseSnapshot.length
-      : reconstructedSize;
-  output.setRange(0, copied, baseSnapshot);
-
+  // Validate all chunk bounds and trailing bytes before allocating output.
+  final chunks = <({int offset, int length, int dataOffset})>[];
   for (var i = 0; i < chunkCount; i++) {
-    if (cursor + 12 > diff.length) {
+    if (diff.length - cursor < 12) {
       throw const FormatException('Truncated binary diff chunk header.');
     }
     final chunkOffset = _readUint64(diff, cursor);
@@ -1053,20 +1153,31 @@ List<int> _applyBinaryDiff({
     cursor += 4;
     if (chunkOffset < 0 ||
         chunkLength < 0 ||
-        chunkOffset + chunkLength > reconstructedSize ||
-        cursor + chunkLength > diff.length) {
+        chunkOffset > reconstructedSize ||
+        chunkLength > reconstructedSize - chunkOffset ||
+        chunkLength > diff.length - cursor) {
       throw const FormatException('Invalid binary diff chunk bounds.');
     }
-    output.setRange(
-      chunkOffset,
-      chunkOffset + chunkLength,
-      diff,
-      cursor,
-    );
+    chunks.add((offset: chunkOffset, length: chunkLength, dataOffset: cursor));
     cursor += chunkLength;
   }
   if (cursor != diff.length) {
     throw const FormatException('Unexpected trailing binary diff data.');
+  }
+
+  final output = Uint8List(reconstructedSize);
+  final copied = baseSnapshot.length < reconstructedSize
+      ? baseSnapshot.length
+      : reconstructedSize;
+  output.setRange(0, copied, baseSnapshot);
+
+  for (final chunk in chunks) {
+    output.setRange(
+      chunk.offset,
+      chunk.offset + chunk.length,
+      diff,
+      chunk.dataOffset,
+    );
   }
   return output;
 }
