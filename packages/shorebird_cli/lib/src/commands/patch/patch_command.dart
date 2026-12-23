@@ -1791,10 +1791,9 @@ NOTE: this is ${styleBold.wrap('not')} recommended. A patch built with different
   /// name the profile the toolchain was built with, which then encodes the
   /// patch's bytecode and is bound into its envelope.
   ///
-  // TODO(hardening-p4b): compare with the security_profile, toolchain_id and
-  // release root recorded in the release (`security_record`) and have the
-  // server reject mismatched patches (docs/HARDENING_CONTRACTS.md §10.9).
-  // Until then the toolchain's floor is the only profile the CLI knows.
+  /// Authoritative release root, security_profile, toolchain_id, and target
+  /// verification against the server's registered update authority is enforced
+  /// in [V3PatchPublication.prepare] before cache updates and compilation.
   void _assertHardenedPatchAdmitted(Patcher patcher) {
     final releasePlatform = patcher.releaseType.releasePlatform.name;
     final toolchain = loadToolchainSecurityOrExit();
