@@ -264,5 +264,36 @@ void main() {
         }
       }
     });
+
+    test('redacts signed request URL on transport exception', () async {
+      final signedUrl = Uri.parse(
+        'https://pipelines.actions.githubusercontent.com/abc/idtoken'
+        '?api-version=2.0&sig=signed-url-secret-value',
+      );
+      supplier = GitHubActionsSubjectTokenSupplier(
+        requestUrl: signedUrl,
+        requestToken: requestToken,
+        audience: audience,
+        httpClient: httpClient,
+      );
+      when(
+        () => httpClient.get(any(), headers: any(named: 'headers')),
+      ).thenThrow(http.ClientException('connection reset', signedUrl));
+
+      await expectLater(
+        supplier.subjectToken(),
+        throwsA(
+          isA<CredentialSourceException>().having(
+            (e) => e.message,
+            'message',
+            allOf(
+              equals('Could not request an OIDC token from GitHub Actions.'),
+              isNot(contains('signed-url-secret-value')),
+              isNot(contains('pipelines.actions.githubusercontent.com')),
+            ),
+          ),
+        ),
+      );
+    });
   });
 }

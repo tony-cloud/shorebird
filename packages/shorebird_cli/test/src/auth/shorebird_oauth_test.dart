@@ -464,6 +464,42 @@ void main() {
       );
     });
 
+    test(
+      'redacts tokens, cookies, and response bodies in malformed token '
+      'exchange errors',
+      () async {
+        const secretAccess = 'sb_at_super_secret_access';
+        const secretRefresh = 'sb_rt_super_secret_refresh';
+        const secretCookie = 'session_id=cookie_secret_value';
+        answerTokenRequestsWith(
+          http.Response(
+            jsonEncode({
+              'access_token': secretAccess,
+              'refresh_token': secretRefresh,
+              'cookie': secretCookie,
+            }),
+            HttpStatus.ok,
+            headers: {'content-type': 'application/json'},
+          ),
+        );
+
+        await expectLater(
+          loginRedirectingWith({'code': 'test_code'}),
+          throwsA(
+            isA<FormatException>().having(
+              (e) => e.toString(),
+              'message',
+              allOf(
+                isNot(contains(secretAccess)),
+                isNot(contains(secretRefresh)),
+                isNot(contains(secretCookie)),
+              ),
+            ),
+          ),
+        );
+      },
+    );
+
     test('throws on network error during token exchange', () async {
       when(
         () => httpClient.post(
@@ -581,6 +617,39 @@ void main() {
             (e) => e.message,
             'message',
             contains('Token revocation failed (401)'),
+          ),
+        ),
+      );
+    });
+
+    test('redacts URLs and tokens on transport failure', () async {
+      when(
+        () => httpClient.post(
+          any(),
+          headers: any(named: 'headers'),
+          body: any(named: 'body'),
+        ),
+      ).thenThrow(
+        http.ClientException(
+          'failed with sb_rt_secret_token',
+          Uri.parse('https://auth.shorebird.dev/revoke?token=sb_rt_secret_token'),
+        ),
+      );
+
+      await expectLater(
+        revokeShorebirdRefreshToken(
+          'sb_rt_secret_token',
+          httpClient,
+          authBaseUrl: Uri.parse('https://auth.shorebird.dev'),
+        ),
+        throwsA(
+          isA<http.ClientException>().having(
+            (e) => e.toString(),
+            'message',
+            allOf(
+              isNot(contains('sb_rt_secret_token')),
+              isNot(contains('auth.shorebird.dev')),
+            ),
           ),
         ),
       );

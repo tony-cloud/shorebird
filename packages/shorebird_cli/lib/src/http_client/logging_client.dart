@@ -1,4 +1,5 @@
 import 'package:http/http.dart' as http;
+import 'package:shorebird_cli/src/auth/redaction.dart';
 import 'package:shorebird_cli/src/logging/logging.dart';
 
 /// An http client that logs request at the verbose level.
@@ -10,7 +11,9 @@ class LoggingClient extends http.BaseClient {
 
   @override
   Future<http.StreamedResponse> send(http.BaseRequest request) async {
-    logger.detail('[HTTP] $request');
+    logger.detail(
+      '[HTTP] ${request.method} ${sanitizeUrlForLogging(request.url)}',
+    );
     return _baseClient.send(request);
   }
 }

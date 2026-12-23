@@ -7,6 +7,7 @@ import 'package:clock/clock.dart';
 import 'package:http/http.dart' as http;
 import 'package:oauth2/oauth2.dart' as oauth2;
 import 'package:path/path.dart' as p;
+import 'package:shorebird_cli/src/auth/redaction.dart';
 
 /// Exception thrown when the Shorebird auth flow fails.
 class ShorebirdAuthException implements Exception {
@@ -115,9 +116,17 @@ Future<oauth2.Credentials> obtainCredentialsViaLoopbackLogin({
     );
     final oauth2.Client client;
     try {
-      client = await grant.handleAuthorizationResponse(
-        request.uri.queryParameters,
-      );
+      try {
+        client = await grant.handleAuthorizationResponse(
+          request.uri.queryParameters,
+        );
+      } on FormatException catch (error) {
+        // `package:oauth2` appends the full HTTP response body (after `\n\n`)
+        // to FormatException messages, which can leak tokens, cookies, or
+        // sensitive URLs. Keep only the sanitized summary line.
+        final summary = error.message.split('\n\n').first;
+        throw FormatException(redactSensitiveText(summary));
+      }
       await completeLogin?.call(client.credentials);
     } on Object {
       await _respondToBrowser(
@@ -559,14 +568,19 @@ Future<void> revokeShorebirdRefreshToken(
   http.Client httpClient, {
   required Uri authBaseUrl,
 }) async {
-  final response = await httpClient.post(
-    _endpoint(authBaseUrl, 'revoke'),
-    body: {
-      'token': refreshToken,
-      'token_type_hint': 'refresh_token',
-      'client_id': shorebirdCliClientId,
-    },
-  );
+  final http.Response response;
+  try {
+    response = await httpClient.post(
+      _endpoint(authBaseUrl, 'revoke'),
+      body: {
+        'token': refreshToken,
+        'token_type_hint': 'refresh_token',
+        'client_id': shorebirdCliClientId,
+      },
+    );
+  } on http.ClientException {
+    throw http.ClientException('Token revocation request failed.');
+  }
 
   _throwUnlessOk(response, 'Token revocation failed');
 }

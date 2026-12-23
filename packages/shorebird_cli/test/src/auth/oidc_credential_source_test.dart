@@ -560,4 +560,31 @@ void main() {
     expect(await authorization(), 'Bearer $accessToken');
     expect(subjectTokens(), ['id.token1', 'id.token2']);
   });
+
+  test('redacts tokens, cookies, and URLs in OIDC refusal descriptions',
+      () async {
+    answerExchangesWith([
+      jsonResponse({
+        'error': 'invalid_grant',
+        'error_description':
+            'rejected Bearer sb_at_secret_tok Set-Cookie: sid=topsecret '
+            'https://auth.example.com/token?sig=querysecret',
+      }, status: HttpStatus.badRequest),
+    ]);
+
+    await expectLater(
+      authorization(),
+      throwsA(
+        isA<CredentialSourceException>().having(
+          (e) => e.message,
+          'message',
+          allOf(
+            isNot(contains('sb_at_secret_tok')),
+            isNot(contains('topsecret')),
+            isNot(contains('querysecret')),
+          ),
+        ),
+      ),
+    );
+  });
 }

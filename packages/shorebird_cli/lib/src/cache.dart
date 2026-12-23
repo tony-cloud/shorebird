@@ -229,19 +229,46 @@ class Cache {
     return removed;
   }
 
+  static final _unsafeSegmentChars = RegExp(r'[\x00-\x1f\x7f/\\]');
+
+  static Directory _safeChildDirectory(
+    Directory parent,
+    String segment, {
+    required String label,
+  }) {
+    if (segment.isEmpty ||
+        segment == '.' ||
+        segment == '..' ||
+        _unsafeSegmentChars.hasMatch(segment) ||
+        RegExp('^[A-Za-z]:').hasMatch(segment)) {
+      throw FormatException('Invalid $label.');
+    }
+    final candidate = Directory(p.join(parent.path, segment));
+    final canonicalParent = p.canonicalize(parent.path);
+    final canonicalCandidate = p.canonicalize(candidate.path);
+    if (!p.isWithin(canonicalParent, canonicalCandidate)) {
+      throw FormatException('Invalid $label.');
+    }
+    return candidate;
+  }
+
   /// Get a named directory from with the cache's artifact directory;
   /// for example, `foo` would return `bin/cache/artifacts/foo`.
   Directory getArtifactDirectory(String name) {
-    return Directory(
-      p.join(shorebirdArtifactsDirectory.path, p.withoutExtension(name)),
+    return _safeChildDirectory(
+      shorebirdArtifactsDirectory,
+      p.withoutExtension(name),
+      label: 'artifact directory name',
     );
   }
 
   /// Get a named directory from with the cache's preview directory;
   /// for example, `foo` would return `bin/cache/previews/foo`.
   Directory getPreviewDirectory(String name) {
-    return Directory(
-      p.join(shorebirdPreviewsDirectory.path, p.withoutExtension(name)),
+    return _safeChildDirectory(
+      shorebirdPreviewsDirectory,
+      p.withoutExtension(name),
+      label: 'preview directory name',
     );
   }
 
@@ -558,11 +585,19 @@ abstract class CachedArtifact {
   /// Used to validate that the artifact was fully downloaded and extracted.
   File get stampFile => File('${file.path}.stamp');
 
+  /// Maximum bytes allowed when downloading a cached artifact.
+  static const maxDownloadBytes =
+      ArtifactManager.defaultMaxReleaseArtifactBytes;
+
+  static const _maxRedirects = 5;
+
   /// Whether the artifact is valid (has a matching checksum).
   Future<bool> isValid() async {
     if (_requiresSignedResolution ||
-        !file.existsSync() ||
-        !stampFile.existsSync()) {
+        FileSystemEntity.typeSync(file.path, followLinks: false) !=
+            FileSystemEntityType.file ||
+        FileSystemEntity.typeSync(stampFile.path, followLinks: false) !=
+            FileSystemEntityType.file) {
       return false;
     }
 
@@ -574,6 +609,118 @@ abstract class CachedArtifact {
     }
 
     return checksumChecker.checkFile(file, checksum!);
+  }
+
+  /// Sends a GET request for [initialUri], manually following redirects up to
+  /// [_maxRedirects] hops while refusing HTTPS -> HTTP downgrades, invalid
+  /// schemes, or credentials embedded in redirect targets.
+  Future<http.StreamedResponse> _sendDownloadRequest(
+    Uri initialUri,
+    String displayUrl,
+  ) async {
+    var currentUri = initialUri;
+    for (var redirects = 0; ; redirects++) {
+      final request = http.Request('GET', currentUri)..followRedirects = false;
+      final http.StreamedResponse response;
+      try {
+        response = await httpClient.send(request);
+      } catch (error) {
+        throw CacheUpdateFailure('''
+Failed to download $fileName: $error
+If you're behind a firewall/proxy, please, make sure shorebird_cli is
+allowed to access $displayUrl.''');
+      }
+
+      const redirectStatuses = {
+        HttpStatus.movedPermanently,
+        HttpStatus.found,
+        HttpStatus.seeOther,
+        HttpStatus.temporaryRedirect,
+        HttpStatus.permanentRedirect,
+      };
+      final location = response.headers[HttpHeaders.locationHeader];
+      if (!redirectStatuses.contains(response.statusCode) ||
+          location == null ||
+          location.isEmpty) {
+        return response;
+      }
+
+      await response.stream.listen(null).cancel();
+      if (redirects >= _maxRedirects) {
+        throw CacheUpdateFailure(
+          'Failed to download $fileName: too many redirects.',
+          retryable: false,
+        );
+      }
+      final nextUri = Uri.tryParse(location);
+      if (nextUri == null) {
+        throw CacheUpdateFailure(
+          'Failed to download $fileName: invalid redirect location.',
+          retryable: false,
+        );
+      }
+      final resolved = currentUri.resolveUri(nextUri);
+      final isDowngrade =
+          currentUri.scheme == 'https' && resolved.scheme != 'https';
+      final isAllowedScheme =
+          resolved.scheme == 'https' || resolved.scheme == 'http';
+      if (!isAllowedScheme ||
+          isDowngrade ||
+          !resolved.hasAuthority ||
+          resolved.host.isEmpty ||
+          resolved.authority.contains('@')) {
+        throw CacheUpdateFailure(
+          'Failed to download $fileName: refused insecure redirect.',
+          retryable: false,
+        );
+      }
+      currentUri = resolved;
+    }
+  }
+
+  http.ByteStream _boundedByteStream(
+    http.ByteStream source, {
+    required int maxBytes,
+  }) {
+    var total = 0;
+    return http.ByteStream(
+      source.map((chunk) {
+        if (chunk.length > maxBytes - total) {
+          throw CacheUpdateFailure(
+            'Failed to download $fileName: artifact exceeded maximum allowed '
+            'size of $maxBytes bytes.',
+            retryable: false,
+          );
+        }
+        total += chunk.length;
+        return chunk;
+      }),
+    );
+  }
+
+  void _publishStagedDirectory(
+    Directory stagingDirectory,
+    Directory artifactDirectory,
+  ) {
+    artifactDirectory.createSync(recursive: true);
+    for (final entity in stagingDirectory.listSync(followLinks: false)) {
+      final targetPath = p.join(
+        artifactDirectory.path,
+        p.basename(entity.path),
+      );
+      final existingType = FileSystemEntity.typeSync(
+        targetPath,
+        followLinks: false,
+      );
+      if (existingType == FileSystemEntityType.file) {
+        File(targetPath).deleteSync();
+      } else if (existingType == FileSystemEntityType.link) {
+        Link(targetPath).deleteSync();
+      } else if (existingType == FileSystemEntityType.directory) {
+        Directory(targetPath).deleteSync(recursive: true);
+      }
+      entity.renameSync(targetPath);
+    }
   }
 
   /// Re-fetch the artifact from the storage URL.
@@ -601,19 +748,16 @@ abstract class CachedArtifact {
       updateProgress.fail();
       rethrow;
     }
-    final request = http.Request('GET', Uri.parse(url));
     final http.StreamedResponse response;
     try {
-      response = await httpClient.send(request);
-    } catch (error) {
+      response = await _sendDownloadRequest(Uri.parse(url), url);
+    } catch (_) {
       updateProgress.fail();
-      throw CacheUpdateFailure('''
-Failed to download $fileName: $error
-If you're behind a firewall/proxy, please, make sure shorebird_cli is
-allowed to access $url.''');
+      rethrow;
     }
 
     if (response.statusCode != HttpStatus.ok) {
+      await response.stream.listen(null).cancel();
       if (!required && response.statusCode == HttpStatus.notFound) {
         logger.detail(
           '[cache] optional artifact: "$fileName" was not found, skipping...',
@@ -635,13 +779,28 @@ allowed to access $url.''');
       );
     }
 
+    final contentLength = response.contentLength;
+    if (contentLength != null && contentLength > maxDownloadBytes) {
+      await response.stream.listen(null).cancel();
+      updateProgress.fail();
+      throw CacheUpdateFailure(
+        'Failed to download $fileName: artifact exceeded maximum allowed size '
+        'of $maxDownloadBytes bytes.',
+        retryable: false,
+      );
+    }
+
     updateProgress.complete();
 
     final extractProgress = logger.progress('Extracting $fileName...');
     final artifactDirectory = Directory(p.dirname(file.path));
     Directory? downloadDirectory;
+    Directory? stagingDirectory;
     try {
-      var stream = response.stream;
+      var stream = _boundedByteStream(
+        response.stream,
+        maxBytes: maxDownloadBytes,
+      );
       if (pinned != null) {
         // Check the bytes as served (for the patch tool, the zip) before
         // extracting any of them.
@@ -656,39 +815,47 @@ allowed to access $url.''');
         }
         stream = http.ByteStream(download.openRead());
       }
-      await extractArtifact(stream, artifactDirectory.path);
-    } catch (_) {
-      extractProgress.fail();
+      artifactDirectory.parent.createSync(recursive: true);
+      stagingDirectory = artifactDirectory.parent.createTempSync(
+        '.shorebird-cache-stage-',
+      );
+      await extractArtifact(stream, stagingDirectory.path);
+
+      final stagedFile = File(p.join(stagingDirectory.path, fileName));
+      final expectedChecksum = checksum;
+      if (expectedChecksum == null) {
+        logger.detail(
+          '''No checksum provided for $fileName, skipping file corruption validation''',
+        );
+      } else if (!checksumChecker.checkFile(stagedFile, expectedChecksum)) {
+        throw CacheUpdateFailure(
+          '''Failed to download $fileName from $url: checksum mismatch''',
+        );
+      }
+
+      if (!platform.isWindows && isExecutable) {
+        final result = await process.start('chmod', ['+x', stagedFile.path]);
+        final exitCode = await result.exitCode;
+        if (exitCode != 0) {
+          extractProgress.fail('Failed to make $fileName executable');
+          // Staging directory is deleted in finally; no stamp or partial file
+          // is left behind.
+          throw CacheUpdateFailure(
+            '''Failed to make $fileName executable: chmod exited with code $exitCode''',
+          );
+        }
+      }
+
+      _publishStagedDirectory(stagingDirectory, artifactDirectory);
+    } catch (error) {
+      if (error is! CacheUpdateFailure ||
+          !error.message.startsWith('Failed to make $fileName executable')) {
+        extractProgress.fail();
+      }
       rethrow;
     } finally {
       downloadDirectory?.deleteTemporarySync();
-    }
-
-    final expectedChecksum = checksum;
-    if (expectedChecksum == null) {
-      logger.detail(
-        '''No checksum provided for $fileName, skipping file corruption validation''',
-      );
-    } else if (!checksumChecker.checkFile(file, expectedChecksum)) {
-      extractProgress.fail();
-      // Delete the artifact directory, so if the download is retried, it will
-      // be re-downloaded.
-      artifactDirectory.deleteSync(recursive: true);
-      throw CacheUpdateFailure(
-        '''Failed to download $fileName from $url: checksum mismatch''',
-      );
-    }
-
-    if (!platform.isWindows && isExecutable) {
-      final result = await process.start('chmod', ['+x', file.path]);
-      final exitCode = await result.exitCode;
-      if (exitCode != 0) {
-        extractProgress.fail('Failed to make $fileName executable');
-        // No stamp is written, so the next run downloads the artifact again.
-        throw CacheUpdateFailure(
-          '''Failed to make $fileName executable: chmod exited with code $exitCode''',
-        );
-      }
+      stagingDirectory?.deleteTemporarySync();
     }
 
     extractProgress.complete();

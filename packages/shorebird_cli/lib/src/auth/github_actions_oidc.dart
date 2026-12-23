@@ -84,9 +84,11 @@ class GitHubActionsSubjectTokenSupplier implements SubjectTokenSupplier {
           'Accept': 'application/json',
         },
       );
-    } on Exception catch (e) {
-      throw CredentialSourceException(
-        'Could not request an OIDC token from GitHub Actions: $e',
+    } on Exception {
+      // Transport exceptions can include ACTIONS_ID_TOKEN_REQUEST_URL with its
+      // signed query token (`sig=...`); never echo them.
+      throw const CredentialSourceException(
+        'Could not request an OIDC token from GitHub Actions.',
       );
     }
 

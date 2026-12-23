@@ -5,6 +5,7 @@ import 'dart:convert';
 import 'dart:io';
 
 import 'package:collection/collection.dart';
+import 'package:crypto/crypto.dart';
 import 'package:mason_logger/mason_logger.dart';
 import 'package:meta/meta.dart';
 import 'package:path/path.dart' as p;
@@ -684,6 +685,13 @@ This is only applicable when previewing Android releases.''',
       platform: platform,
     );
 
+    final String expectedHash;
+    try {
+      expectedHash = _validatedExpectedHash(releaseAabArtifact);
+    } on Exception catch (error) {
+      reportDownloadFailure(releaseAabArtifact, error);
+    }
+
     final aabFile = File(
       getArtifactPath(
         appId: appId,
@@ -694,17 +702,35 @@ This is only applicable when previewing Android releases.''',
       ),
     );
 
-    if (!aabFile.existsSync() || aabFile.lengthSync() == 0) {
+    final isValidCachedAab =
+        FileSystemEntity.typeSync(aabFile.path, followLinks: false) ==
+            FileSystemEntityType.file &&
+        aabFile.lengthSync() == releaseAabArtifact.size &&
+        await _sha256Of(aabFile) == expectedHash;
+
+    if (!isValidCachedAab) {
+      Directory? stagingDirectory;
       try {
         aabFile.parent.createSync(recursive: true);
-        await artifactManager.downloadPresignedArtifact(
+        stagingDirectory = aabFile.parent.createTempSync(
+          Cache.previewStagingPrefix,
+        );
+        final downloaded = await artifactManager.downloadPresignedArtifact(
           releaseAabArtifact.url,
           expectedSize: releaseAabArtifact.size,
           message: 'Downloading ${releaseAabArtifact.arch}',
-          outputPath: aabFile.path,
+          outputPath: p.join(stagingDirectory.path, 'artifact.aab'),
         );
+        await _verifyArtifactDigest(
+          downloaded,
+          releaseAabArtifact,
+          expectedHash,
+        );
+        downloaded.renameSync(aabFile.path);
       } on Exception catch (error) {
         reportDownloadFailure(releaseAabArtifact, error);
+      } finally {
+        stagingDirectory?.deleteTemporarySync();
       }
     }
 
@@ -979,6 +1005,37 @@ Skipping the ios-deploy fallback because it does not support iOS 17 or later.'''
     }
   }
 
+  static final _sha256HexPattern = RegExp(r'^[0-9a-fA-F]{64}$');
+  static final _unsafeArtifactNameChars = RegExp(r'[\x00-\x1f\x7f/\\]');
+
+  static String _validatedExpectedHash(ReleaseArtifact artifact) {
+    if (artifact.hash.length != 64 ||
+        !_sha256HexPattern.hasMatch(artifact.hash)) {
+      throw FormatException(
+        'Release artifact ${artifact.id} has an invalid SHA-256 hash; '
+        'expected exactly 64 hexadecimal characters.',
+      );
+    }
+    return artifact.hash.toLowerCase();
+  }
+
+  static Future<String> _sha256Of(File file) async =>
+      (await sha256.bind(file.openRead()).first).toString();
+
+  static Future<void> _verifyArtifactDigest(
+    File file,
+    ReleaseArtifact artifact,
+    String expectedHash,
+  ) async {
+    final actualHash = await _sha256Of(file);
+    if (actualHash != expectedHash) {
+      throw FormatException(
+        'Release artifact ${artifact.id} failed SHA-256 verification: '
+        'expected $expectedHash, got $actualHash.',
+      );
+    }
+  }
+
   /// Resolves the artifact path and optionally records its use for pruning.
   String getArtifactPath({
     required String appId,
@@ -990,10 +1047,19 @@ Skipping the ios-deploy fallback because it does not support iOS 17 or later.'''
   }) {
     final previewDirectory = cache.getPreviewDirectory(appId);
     final ext = fileExtension != null ? '.$fileExtension' : '';
-    final path = p.join(
-      previewDirectory.path,
-      '${platform.name}_${release.version}_${artifact.id}$ext',
-    );
+    final fileName = '${platform.name}_${release.version}_${artifact.id}$ext';
+    if (release.version.isEmpty ||
+        release.version.contains('..') ||
+        _unsafeArtifactNameChars.hasMatch(fileName)) {
+      throw const FormatException('Invalid preview artifact path.');
+    }
+    final path = p.join(previewDirectory.path, fileName);
+    if (!p.isWithin(
+      p.canonicalize(previewDirectory.path),
+      p.canonicalize(path),
+    )) {
+      throw const FormatException('Invalid preview artifact path.');
+    }
     if (recordUse) cache.markPreviewUsed(path);
     return path;
   }
@@ -1149,6 +1215,12 @@ Skipping the ios-deploy fallback because it does not support iOS 17 or later.'''
     required String appName,
     Future<void> Function(File archive, Directory outputDirectory)? extract,
   }) async {
+    final String expectedHash;
+    try {
+      expectedHash = _validatedExpectedHash(artifact);
+    } on Exception catch (error) {
+      reportDownloadFailure(artifact, error);
+    }
     const readyFileName = 'ready.json';
     final readiness = jsonEncode({
       'schema': 1,
@@ -1157,7 +1229,7 @@ Skipping the ios-deploy fallback because it does not support iOS 17 or later.'''
       'platform': platform.name,
       'arch': artifact.arch,
       'archive_key': archiveKey,
-      'hash': artifact.hash,
+      'hash': expectedHash,
       'size': artifact.size,
     });
     final appDirectory = Directory(p.join(cacheDirectory.path, appName));
@@ -1202,6 +1274,7 @@ Skipping the ios-deploy fallback because it does not support iOS 17 or later.'''
         message: 'Downloading ${artifact.arch}',
         outputPath: p.join(staging.path, 'artifact.zip'),
       );
+      await _verifyArtifactDigest(archiveFile, artifact, expectedHash);
       if (extract != null) {
         await extract(archiveFile, stagedApp);
       } else {

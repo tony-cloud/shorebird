@@ -61,15 +61,30 @@ class ArtifactManager {
   ArtifactManager({
     http.Client Function()? createPresignedArtifactClient,
     Duration presignedArtifactTimeout = const Duration(minutes: 5),
+    int maxReleaseArtifactBytes = defaultMaxReleaseArtifactBytes,
   }) : _createPresignedArtifactClient =
            createPresignedArtifactClient ?? _newPresignedArtifactClient,
-       _presignedArtifactTimeout = presignedArtifactTimeout;
+       _presignedArtifactTimeout = presignedArtifactTimeout,
+       _maxReleaseArtifactBytes = maxReleaseArtifactBytes {
+    if (maxReleaseArtifactBytes <= 0) {
+      throw ArgumentError.value(
+        maxReleaseArtifactBytes,
+        'maxReleaseArtifactBytes',
+        'Must be positive.',
+      );
+    }
+  }
 
   final http.Client Function() _createPresignedArtifactClient;
   final Duration _presignedArtifactTimeout;
+  final int _maxReleaseArtifactBytes;
 
-  // Matches the server's release artifact upload limit.
-  static const _maxReleaseArtifactBytes = 2 << 30;
+  /// Default maximum size (2 GiB) for downloaded release artifacts.
+  /// Matches the server's release artifact upload limit.
+  static const defaultMaxReleaseArtifactBytes = 2 << 30;
+
+  /// Default maximum total uncompressed size (4 GiB) when extracting archives.
+  static const defaultMaxExtractedArchiveBytes = 4 << 30;
 
   static http.Client _newPresignedArtifactClient() =>
       publicationHttpClient(autoUncompress: false);
@@ -90,7 +105,7 @@ class ArtifactManager {
     'Expected between 1 byte and 2 GiB.',
   );
 
-  static bool _isValidReleaseArtifactSize(int size) =>
+  bool _isValidReleaseArtifactSize(int size) =>
       size > 0 && size <= _maxReleaseArtifactBytes;
 
   /// Downloads a release artifact from its storage URL without API credentials
@@ -116,7 +131,10 @@ class ArtifactManager {
               !_invalidPresignedArtifactUrl.hasMatch(url)
           ? Uri.tryParse(url)
           : null;
-      if (uri == null || uri.hasFragment) {
+      if (uri == null ||
+          uri.hasFragment ||
+          uri.host == '.' ||
+          uri.host == '..') {
         throw const FormatException(
           'The server returned an invalid or insecure artifact download URL.',
         );
@@ -142,7 +160,7 @@ class ArtifactManager {
               .timeout(
                 _presignedArtifactTimeout,
               );
-          if (response.statusCode != HttpStatus.ok) {
+          if (response.statusCode != HttpStatus.ok || response.isRedirect) {
             await response.stream.listen(null).cancel();
             throw _PresignedArtifactDownloadException(
               'Artifact download failed (HTTP ${response.statusCode}).',
@@ -162,6 +180,7 @@ class ArtifactManager {
             File(p.join(temporaryDirectory.path, 'artifact')),
             onProgress,
             expectedSize: expectedSize,
+            maxBytes: _maxReleaseArtifactBytes,
           );
           if (abort.isCompleted) {
             throw const _PresignedArtifactDownloadException(
@@ -244,21 +263,43 @@ class ArtifactManager {
     final response = await httpClient.send(request);
 
     if (response.statusCode != HttpStatus.ok) {
+      await response.stream.listen(null).cancel();
       throw Exception(
         '''Failed to download file: ${response.statusCode} ${response.reasonPhrase}''',
       );
     }
 
-    final File outFile;
-    if (outputPath != null) {
-      outFile = File(outputPath);
-    } else {
-      final tempDir = await Directory.systemTemp.createTemp();
-      outFile = File(p.join(tempDir.path, 'artifact'));
+    final contentLength = response.contentLength;
+    if (contentLength != null && contentLength > _maxReleaseArtifactBytes) {
+      await response.stream.listen(null).cancel();
+      throw _PresignedArtifactDownloadException(
+        'Artifact download exceeded maximum allowed size of '
+        '$_maxReleaseArtifactBytes bytes.',
+      );
     }
-    return _startStreamingDownload(
-      (onProgress) => _writeResponseToFile(response, outFile, onProgress),
-    );
+
+    return _startStreamingDownload((onProgress) async {
+      final parent = outputPath == null
+          ? Directory.systemTemp
+          : File(outputPath).parent;
+      final temporaryDirectory = await parent.createTemp('shorebird-download-');
+      var keepDirectory = false;
+      try {
+        final stagedFile = await _writeResponseToFile(
+          response,
+          File(p.join(temporaryDirectory.path, 'artifact')),
+          onProgress,
+          maxBytes: _maxReleaseArtifactBytes,
+        );
+        if (outputPath != null) {
+          return await stagedFile.rename(outputPath);
+        }
+        keepDirectory = true;
+        return stagedFile;
+      } finally {
+        if (!keepDirectory) temporaryDirectory.deleteTemporarySync();
+      }
+    });
   }
 
   FileDownload _startStreamingDownload(
@@ -283,15 +324,21 @@ class ArtifactManager {
     File outFile,
     void Function(double) onProgress, {
     int? expectedSize,
+    int? maxBytes,
   }) async {
     final output = await outFile.open(mode: FileMode.write);
     try {
       var downloadedBytes = 0;
+      final limit = expectedSize ?? maxBytes;
       final totalBytes = expectedSize ?? response.contentLength;
       await for (final chunk in response.stream) {
-        if (expectedSize != null &&
-            chunk.length > expectedSize - downloadedBytes) {
-          throw _artifactSizeMismatch;
+        if (limit != null && chunk.length > limit - downloadedBytes) {
+          throw expectedSize != null
+              ? _artifactSizeMismatch
+              : _PresignedArtifactDownloadException(
+                  'Artifact download exceeded maximum allowed size of '
+                  '$limit bytes.',
+                );
         }
         await output.writeFrom(chunk);
         downloadedBytes += chunk.length;
@@ -445,7 +492,10 @@ class ArtifactManager {
   /// exist (or can't be touched), so a missing copy is downloaded rather
   /// than recreated empty.
   static bool _markUsedIfExists(File file) {
-    if (!file.existsSync()) return false;
+    if (FileSystemEntity.typeSync(file.path, followLinks: false) !=
+        FileSystemEntityType.file) {
+      return false;
+    }
     try {
       file.setLastModifiedSync(clock.now());
       return true;
@@ -458,26 +508,188 @@ class ArtifactManager {
   static Future<String> _sha256Of(File file) async =>
       (await sha256.bind(file.openRead()).first).toString();
 
-  /// Extracts the [zipFile] to the [outputDirectory] directory in a separate
-  /// isolate.
-  Future<void> extractZip({
+  /// Validates that an archive entry path [name] cannot escape
+  /// [outputDirectoryPath] via path traversal, absolute paths, drive letters,
+  /// or control characters.
+  static void validateArchiveEntryPath(
+    String name,
+    String outputDirectoryPath,
+  ) {
+    if (name.isEmpty ||
+        RegExp(r'[\x00-\x1f\x7f]').hasMatch(name) ||
+        name.startsWith('/') ||
+        name.startsWith(r'\') ||
+        RegExp('^[A-Za-z]:').hasMatch(name)) {
+      throw ArchiveException('Archive contains an unsafe path.');
+    }
+    final normalized = name.replaceAll(r'\', '/');
+    final trimmed = normalized.endsWith('/')
+        ? normalized.substring(0, normalized.length - 1)
+        : normalized;
+    if (trimmed.isEmpty) {
+      throw ArchiveException('Archive contains an unsafe path.');
+    }
+    final segments = trimmed.split('/');
+    for (final segment in segments) {
+      if (segment.isEmpty || segment == '.' || segment == '..') {
+        throw ArchiveException('Archive contains an unsafe path.');
+      }
+    }
+    final canonicalRoot = p.canonicalize(outputDirectoryPath);
+    final canonicalTarget = p.canonicalize(
+      p.joinAll([canonicalRoot, ...segments]),
+    );
+    if (!p.isWithin(canonicalRoot, canonicalTarget)) {
+      throw ArchiveException('Archive contains an unsafe path.');
+    }
+  }
+
+  /// Validates every central directory record in a ZIP archive before any
+  /// entry is decompressed or written to disk.
+  static void validateZipDirectorySafe(
+    InputFileStream input, {
+    required String outputDirectoryPath,
+    int maxTotalBytes = defaultMaxExtractedArchiveBytes,
+  }) {
+    final directory = ZipDirectory()..read(input);
+    if (directory.filePosition < 0) {
+      throw ArchiveException('Invalid ZIP archive.');
+    }
+    var totalBytes = 0;
+    for (final header in directory.fileHeaders) {
+      validateArchiveEntryPath(header.filename, outputDirectoryPath);
+      final unixType = (header.externalFileAttributes >> 16) & 0xf000;
+      final dosAttributes = header.externalFileAttributes & 0xffff;
+      if (unixType == 0xa000 || (dosAttributes & 0x400) != 0) {
+        throw ArchiveException(
+          'Archive contains a symbolic link, which is not allowed.',
+        );
+      }
+      if (!{0, 0x8000, 0x4000}.contains(unixType)) {
+        throw ArchiveException(
+          'Archive contains an unsupported file type.',
+        );
+      }
+      if (header.uncompressedSize < 0 ||
+          header.uncompressedSize > maxTotalBytes - totalBytes) {
+        throw ArchiveException(
+          'Archive exceeds maximum extracted size of $maxTotalBytes bytes.',
+        );
+      }
+      totalBytes += header.uncompressedSize;
+    }
+    input.position = 0;
+  }
+
+  /// Validates every decoded entry of [archive] (ZIP or TAR) against path
+  /// traversal, symlinks/hard links, special file types, and size bombs.
+  static void validateDecodedArchiveSafe(
+    Archive archive, {
+    required String outputDirectoryPath,
+    int maxTotalBytes = defaultMaxExtractedArchiveBytes,
+  }) {
+    var totalBytes = 0;
+    for (final entry in archive) {
+      validateArchiveEntryPath(entry.name, outputDirectoryPath);
+      final unixType = entry.mode & 0xf000;
+      if (entry.isSymbolicLink || entry.isHardLink || unixType == 0xa000) {
+        throw ArchiveException(
+          'Archive contains a symbolic or hard link, which is not allowed.',
+        );
+      }
+      if (unixType != 0 && !{0x8000, 0x4000}.contains(unixType)) {
+        throw ArchiveException(
+          'Archive contains an unsupported file type.',
+        );
+      }
+      if (entry.isFile) {
+        if (entry.size < 0 || entry.size > maxTotalBytes - totalBytes) {
+          throw ArchiveException(
+            'Archive exceeds maximum extracted size of $maxTotalBytes bytes.',
+          );
+        }
+        totalBytes += entry.size;
+      }
+    }
+  }
+
+  /// Safely validates and extracts a ZIP archive to [outputDirectory] in a
+  /// separate isolate, refusing path traversal, symlinks, special files,
+  /// checksum corruption, and oversized extractions before writing to disk.
+  static Future<void> extractZipSafe({
     required File zipFile,
     required Directory outputDirectory,
+    int maxSize = defaultMaxExtractedArchiveBytes,
   }) async {
+    final zipPath = zipFile.path;
+    final outPath = outputDirectory.path;
     await Isolate.run(() async {
-      final inputStream = InputFileStream(zipFile.path);
+      final inputStream = InputFileStream(zipPath);
       try {
+        validateZipDirectorySafe(
+          inputStream,
+          outputDirectoryPath: outPath,
+          maxTotalBytes: maxSize,
+        );
         final archive = ZipDecoder().decodeStream(inputStream, verify: true);
+        validateDecodedArchiveSafe(
+          archive,
+          outputDirectoryPath: outPath,
+          maxTotalBytes: maxSize,
+        );
         await extractArchiveToDisk(
           archive,
-          outputDirectory.path,
+          outPath,
           throwOnError: true,
+          maxSize: maxSize,
         );
       } finally {
         inputStream.closeSync();
       }
     });
   }
+
+  /// Safely validates and extracts a TAR (or `.tar.gz`) archive to
+  /// [outputDirectory] in a separate isolate, refusing tar-slip path
+  /// traversal, symlinks, hard links, special files, and oversized extractions.
+  static Future<void> extractTarSafe({
+    required File tarFile,
+    required Directory outputDirectory,
+    bool gzip = false,
+    int maxSize = defaultMaxExtractedArchiveBytes,
+  }) async {
+    final tarPath = tarFile.path;
+    final outPath = outputDirectory.path;
+    await Isolate.run(() async {
+      final inputStream = InputFileStream(tarPath);
+      try {
+        final tarInput = gzip
+            ? const GZipDecoder().decodeLazy(inputStream)
+            : inputStream;
+        final archive = TarDecoder().decodeStream(tarInput, verify: true);
+        validateDecodedArchiveSafe(
+          archive,
+          outputDirectoryPath: outPath,
+          maxTotalBytes: maxSize,
+        );
+        await extractArchiveToDisk(
+          archive,
+          outPath,
+          throwOnError: true,
+          maxSize: maxSize,
+        );
+      } finally {
+        inputStream.closeSync();
+      }
+    });
+  }
+
+  /// Extracts the [zipFile] to the [outputDirectory] directory in a separate
+  /// isolate.
+  Future<void> extractZip({
+    required File zipFile,
+    required Directory outputDirectory,
+  }) => extractZipSafe(zipFile: zipFile, outputDirectory: outputDirectory);
 
   /// Validates and extracts a release supplement containing only regular files
   /// and directories. Every ZIP record is checked before extraction writes.
@@ -696,13 +908,25 @@ class ArtifactManager {
       // Entry contents are decompressed lazily from the input stream, so only
       // close it once every libapp.so has been written out.
       try {
+        final canonicalOut = p.canonicalize(outPath);
         final archive = ZipDecoder().decodeStream(inputStream, verify: true);
         for (final file in archive.files) {
           if (!file.isFile) continue;
           final match = libappEntry.firstMatch(file.name);
           if (match == null) continue;
           final arch = match.group(1)!;
-          File(p.join(outPath, arch, 'libapp.so'))
+          if (file.isSymbolicLink ||
+              arch == '.' ||
+              arch == '..' ||
+              arch.contains(r'\') ||
+              RegExp(r'[\x00-\x1f\x7f]').hasMatch(arch)) {
+            throw ArchiveException('Archive contains an unsafe path.');
+          }
+          final targetPath = p.join(outPath, arch, 'libapp.so');
+          if (!p.isWithin(canonicalOut, p.canonicalize(targetPath))) {
+            throw ArchiveException('Archive contains an unsafe path.');
+          }
+          File(targetPath)
             ..createSync(recursive: true)
             ..writeAsBytesSync(file.content as List<int>);
         }

@@ -1,4 +1,8 @@
+import 'dart:io';
+
+import 'package:archive/archive_io.dart';
 import 'package:mocktail/mocktail.dart';
+import 'package:path/path.dart' as p;
 import 'package:scoped_deps/scoped_deps.dart';
 import 'package:shorebird_cli/src/executables/executables.dart';
 import 'package:shorebird_cli/src/shorebird_process.dart';
@@ -79,6 +83,28 @@ void main() {
             () => process.run('ditto', ['-x', '-k', source, destination]),
           ).called(1);
         });
+      });
+
+      test('rejects ZIP-slip archive before invoking ditto', () async {
+        final tempDir = Directory.systemTemp.createTempSync();
+        addTearDown(() => tempDir.deleteSync(recursive: true));
+        final evilZip = File(p.join(tempDir.path, 'evil.zip'))
+          ..writeAsBytesSync(
+            ZipEncoder().encode(
+              Archive()..addFile(ArchiveFile.string('../escape.txt', 'evil')),
+            ),
+          );
+
+        await expectLater(
+          runWithOverrides(
+            () => ditto.extract(
+              source: evilZip.path,
+              destination: p.join(tempDir.path, 'out'),
+            ),
+          ),
+          throwsA(isA<FormatException>()),
+        );
+        verifyNever(() => process.run('ditto', any()));
       });
     });
 

@@ -6,6 +6,7 @@ import 'package:clock/clock.dart';
 import 'package:http/http.dart' as http;
 import 'package:shorebird_cli/src/auth/auth.dart';
 import 'package:shorebird_cli/src/auth/credential_source.dart';
+import 'package:shorebird_cli/src/auth/redaction.dart';
 import 'package:shorebird_cli/src/auth/shorebird_oauth.dart' as shorebird_oauth;
 import 'package:shorebird_cli/src/http_client/http_client.dart';
 import 'package:shorebird_cli/src/logging/logging.dart';
@@ -253,7 +254,7 @@ class OidcCredentialSource extends CredentialSource {
     } on Exception catch (e, s) {
       final exception = CredentialSourceException(
         'Could not reach the Shorebird auth service to sign in with '
-        '$provider OIDC: $e',
+        '$provider OIDC.',
       );
       if (isRetryableException(e, s)) {
         throw _TransientExchangeFailure(exception);
@@ -276,8 +277,8 @@ class OidcCredentialSource extends CredentialSource {
       if (error is String) {
         final description = json?['error_description'];
         final reason = [
-          error,
-          if (description is String) ': $description',
+          redactSensitiveText(error),
+          if (description is String) ': ${redactSensitiveText(description)}',
         ].join();
         throw CredentialSourceException(
           'The Shorebird auth service refused to sign in with $provider '

@@ -2,6 +2,7 @@ import 'dart:async';
 
 import 'package:mason_logger/mason_logger.dart';
 import 'package:shorebird_cli/src/auth/auth.dart';
+import 'package:shorebird_cli/src/auth/redaction.dart';
 import 'package:shorebird_cli/src/auth/shorebird_oauth.dart';
 import 'package:shorebird_cli/src/browser.dart';
 import 'package:shorebird_cli/src/logging/logging.dart';
@@ -114,7 +115,7 @@ class LoginCommand extends ShorebirdCommand {
         );
       return ExitCode.software.code;
     } on ShorebirdAuthException catch (error) {
-      logger.err(error.message);
+      logger.err(redactSensitiveText(error.message));
       return ExitCode.software.code;
     } on Exception {
       logger.err('Authentication failed. Run `shorebird login` to try again.');
@@ -136,9 +137,21 @@ class LoginCommand extends ShorebirdCommand {
   void prompt(String url) {
     final openBrowser = browser.canOpen;
     final uri = Uri.parse(url);
-    if (uri.queryParameters.containsKey('code_challenge')) {
+    final hasSensitiveQueryParam = uri.queryParameters.keys.any(
+      (key) => const {
+        'code_challenge',
+        'state',
+        'code',
+        'token',
+        'access_token',
+        'refresh_token',
+        'client_secret',
+      }.contains(key.toLowerCase()),
+    );
+    if (uri.userInfo.isNotEmpty || hasSensitiveQueryParam) {
       logger.info(
-        'Opening your browser. If it does not open, run `shorebird login --device`.',
+        'Opening your browser. If it does not open, run '
+        '`shorebird login --device`.',
       );
       unawaited(browser.open(uri));
       return;

@@ -1,6 +1,5 @@
 import 'dart:io';
 
-import 'package:archive/archive_io.dart';
 import 'package:args/args.dart';
 import 'package:args/command_runner.dart';
 import 'package:collection/collection.dart';
@@ -9,6 +8,7 @@ import 'package:mason_logger/mason_logger.dart';
 import 'package:meta/meta.dart';
 import 'package:scoped_deps/scoped_deps.dart';
 import 'package:shorebird_cli/src/api_error_exit.dart';
+import 'package:shorebird_cli/src/artifact_manager.dart';
 import 'package:shorebird_cli/src/command_error.dart';
 import 'package:shorebird_cli/src/common_arguments.dart';
 import 'package:shorebird_cli/src/extensions/arg_results.dart';
@@ -29,7 +29,10 @@ typedef UnzipFn = Future<void> Function(String zipFilePath, String outputDir);
 /// entry's checksum so a damaged zip throws an `ArchiveException` at the first
 /// damaged entry. Entries extracted before it stay on disk.
 Future<void> extractVerifiedZip(String zipFilePath, String outputDir) =>
-    extractFileToDisk(zipFilePath, outputDir, verify: true);
+    ArtifactManager.extractZipSafe(
+      zipFile: File(zipFilePath),
+      outputDirectory: Directory(outputDir),
+    );
 
 /// Signature for a function which builds a [CodePushClient].
 typedef CodePushClientBuilder =

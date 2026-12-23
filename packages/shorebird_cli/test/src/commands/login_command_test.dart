@@ -165,6 +165,25 @@ void main() {
         verifyNever(() => logger.err(any(that: contains(error.toString()))));
       });
 
+      test('redacts tokens, cookies, and sensitive URLs in auth errors',
+          () async {
+        when(() => browser.canOpen).thenReturn(false);
+        const error = ShorebirdAuthException(
+          'Denied Bearer sb_at_secret123 Set-Cookie: session=cookie456 '
+          'https://auth.example.com/token?sig=url789',
+        );
+        when(
+          () => auth.loginWithDeviceCode(prompt: any(named: 'prompt')),
+        ).thenThrow(error);
+
+        final result = await runWithOverrides(command.run);
+
+        expect(result, equals(ExitCode.software.code));
+        verifyNever(() => logger.err(any(that: contains('sb_at_secret123'))));
+        verifyNever(() => logger.err(any(that: contains('cookie456'))));
+        verifyNever(() => logger.err(any(that: contains('url789'))));
+      });
+
       test('is not used when a browser can be opened', () async {
         final result = await runWithOverrides(command.run);
 
@@ -458,6 +477,18 @@ Waiting for your authorization...''';
           ),
         ).called(1);
         verify(() => browser.open(Uri.parse(url))).called(1);
+      });
+
+      test('does not print URLs carrying OAuth state or credentials', () {
+        const sensitiveUrl =
+            'https://auth.example.com/login?state=secret-state-value';
+        when(() => browser.canOpen).thenReturn(true);
+        runWithOverrides(() => command.prompt(sensitiveUrl));
+
+        verifyNever(
+          () => logger.info(any(that: contains('secret-state-value'))),
+        );
+        verify(() => browser.open(Uri.parse(sensitiveUrl))).called(1);
       });
     });
   });

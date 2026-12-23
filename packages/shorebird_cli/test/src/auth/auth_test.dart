@@ -2534,6 +2534,79 @@ void main() {
         expect(auth.isAuthenticated, isFalse);
         expect(File(credentialsPath).existsSync(), isFalse);
       });
+
+      test('redacts tokens, cookies, and URLs in interactive login errors',
+          () async {
+        const secretToken = 'sb_rt_login_secret';
+        const secretCookie = 'sid=cookie_login_secret';
+        const secretQuery = 'sig=url_login_secret';
+        auth = runWithOverrides(
+          () => Auth(
+            credentialsDir: credentialsDir,
+            httpClient: httpClient,
+            attemptHttpClient: httpClient,
+            obtainCredentialsViaLoopbackLogin: ({
+              required http.Client httpClient,
+              required Uri authBaseUrl,
+              required void Function(String) userPrompt,
+              Duration timeout = const Duration(minutes: 5),
+              Future<void> Function(oauth2.Credentials)? completeLogin,
+            }) async => throw const ShorebirdAuthException(
+              'Failed: Bearer $secretToken Set-Cookie: $secretCookie '
+              'https://auth.example.com/cb?$secretQuery',
+            ),
+          ),
+        );
+
+        await expectLater(
+          runWithOverrides(() => auth.login(prompt: (_) {})),
+          throwsA(
+            isA<ShorebirdAuthException>().having(
+              (e) => e.message,
+              'message',
+              allOf(
+                isNot(contains(secretToken)),
+                isNot(contains(secretCookie)),
+                isNot(contains(secretQuery)),
+              ),
+            ),
+          ),
+        );
+      });
+
+      test('sanitizes OAuth AuthorizationException descriptions on login',
+          () async {
+        const secret = 'sb_at_oauth_desc_secret';
+        auth = runWithOverrides(
+          () => Auth(
+            credentialsDir: credentialsDir,
+            httpClient: httpClient,
+            attemptHttpClient: httpClient,
+            obtainCredentialsViaLoopbackLogin: ({
+              required http.Client httpClient,
+              required Uri authBaseUrl,
+              required void Function(String) userPrompt,
+              Duration timeout = const Duration(minutes: 5),
+              Future<void> Function(oauth2.Credentials)? completeLogin,
+            }) async => throw oauth2.AuthorizationException(
+              'access_denied',
+              'leaked $secret',
+              Uri.parse('https://auth.example.com/err?token=$secret'),
+            ),
+          ),
+        );
+
+        await expectLater(
+          runWithOverrides(() => auth.login(prompt: (_) {})),
+          throwsA(
+            isA<oauth2.AuthorizationException>()
+                .having((e) => e.error, 'error', 'access_denied')
+                .having((e) => e.description, 'description', isNull)
+                .having((e) => e.uri, 'uri', isNull)
+                .having((e) => e.toString(), 'text', isNot(contains(secret))),
+          ),
+        );
+      });
     });
 
     group('loginWithDeviceCode', () {

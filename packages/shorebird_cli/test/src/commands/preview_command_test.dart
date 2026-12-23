@@ -8,6 +8,7 @@ import 'dart:typed_data';
 import 'package:archive/archive_io.dart';
 import 'package:args/args.dart';
 import 'package:args/command_runner.dart';
+import 'package:crypto/crypto.dart';
 import 'package:mason_logger/mason_logger.dart';
 import 'package:mocktail/mocktail.dart';
 import 'package:path/path.dart' as p;
@@ -102,9 +103,14 @@ void main() {
       extension: '.app',
     );
 
+    const stubArchiveContents = 'zip';
+    final stubArchiveHash = sha256
+        .convert(utf8.encode(stubArchiveContents))
+        .toString();
+
     Future<File> stagePreviewDownload(Invocation invocation) async =>
         File(invocation.namedArguments[#outputPath] as String)
-          ..writeAsStringSync('zip');
+          ..writeAsStringSync(stubArchiveContents);
 
     void stubPreviewDownload() {
       when(
@@ -243,7 +249,12 @@ void main() {
 
       await ZipFileEncoder().zipDirectory(aabDirectory, filename: aabPath());
 
-      return File(aabPath());
+      final file = File(aabPath());
+      when(() => releaseArtifact.size).thenReturn(file.lengthSync());
+      when(
+        () => releaseArtifact.hash,
+      ).thenReturn(sha256.convert(file.readAsBytesSync()).toString());
+      return file;
     }
 
     R runWithOverrides<R>(
@@ -311,8 +322,8 @@ void main() {
       progress = MockProgress();
       release = MockRelease();
       releaseArtifact = MockReleaseArtifact();
-      when(() => releaseArtifact.size).thenReturn(3);
-      when(() => releaseArtifact.hash).thenReturn('release hash');
+      when(() => releaseArtifact.size).thenReturn(stubArchiveContents.length);
+      when(() => releaseArtifact.hash).thenReturn(stubArchiveHash);
       shorebirdEnv = MockShorebirdEnv();
       shorebirdValidator = MockShorebirdValidator();
       command = PreviewCommand()
@@ -597,14 +608,7 @@ void main() {
 
         when(() => releaseArtifact.id).thenReturn(androidArtifactId);
         when(() => argResults['platform']).thenReturn(releasePlatform.name);
-        when(
-          () => artifactManager.downloadPresignedArtifact(
-            any(),
-            expectedSize: any(named: 'expectedSize'),
-            message: any(named: 'message'),
-            outputPath: any(named: 'outputPath'),
-          ),
-        ).thenAnswer((_) async => File(''));
+        stubPreviewDownload();
         when(
           () => artifactManager.extractZip(
             zipFile: any(named: 'zipFile'),
@@ -1095,11 +1099,11 @@ void main() {
               outputPath: any(named: 'outputPath'),
             ),
           ).thenAnswer((invocation) async {
-            final target = File(
+            final staged = File(
               invocation.namedArguments[#outputPath] as String,
             );
-            expect(target.existsSync(), isFalse);
-            target.writeAsBytesSync(artifactBytes);
+            expect(staged.existsSync(), isFalse);
+            File(aabPath()).writeAsBytesSync(artifactBytes);
             throw exception;
           });
 
@@ -1116,6 +1120,12 @@ void main() {
         'replaces a zero-byte cached aab instead of treating it as a cache hit',
         () async {
           File(aabPath()).createSync(recursive: true);
+          const freshContents = 'fresh-aab';
+          final freshHash = sha256
+              .convert(utf8.encode(freshContents))
+              .toString();
+          when(() => releaseArtifact.size).thenReturn(freshContents.length);
+          when(() => releaseArtifact.hash).thenReturn(freshHash);
           when(
             () => artifactManager.extractZip(
               zipFile: any(named: 'zipFile'),
@@ -1125,23 +1135,23 @@ void main() {
           when(
             () => artifactManager.downloadPresignedArtifact(
               any(),
-              expectedSize: 3,
+              expectedSize: freshContents.length,
               message: any(named: 'message'),
               outputPath: any(named: 'outputPath'),
             ),
           ).thenAnswer((invocation) async {
             final outputPath = invocation.namedArguments[#outputPath] as String;
-            return File(outputPath)..writeAsStringSync('fresh-aab');
+            return File(outputPath)..writeAsStringSync(freshContents);
           });
 
           final result = await runWithOverrides(command.run);
 
           expect(result, equals(ExitCode.success.code));
-          expect(File(aabPath()).readAsStringSync(), equals('fresh-aab'));
+          expect(File(aabPath()).readAsStringSync(), equals(freshContents));
           verify(
             () => artifactManager.downloadPresignedArtifact(
               releaseArtifactUrl,
-              expectedSize: 3,
+              expectedSize: freshContents.length,
               message: 'Downloading app',
               outputPath: any(named: 'outputPath'),
             ),
@@ -1150,7 +1160,7 @@ void main() {
       );
 
       test('reuses a non-empty cached aab without downloading', () async {
-        await createAabFile(channel: null);
+        final aab = await createAabFile(channel: null);
         when(
           () => artifactManager.extractZip(
             zipFile: any(named: 'zipFile'),
@@ -1164,12 +1174,61 @@ void main() {
         verifyNever(
           () => artifactManager.downloadPresignedArtifact(
             any(),
-            expectedSize: 3,
+            expectedSize: aab.lengthSync(),
             message: any(named: 'message'),
             outputPath: any(named: 'outputPath'),
           ),
         );
       });
+
+      test(
+        'redownloads a cached aab whose digest does not match metadata',
+        () async {
+          File(aabPath())
+            ..createSync(recursive: true)
+            ..writeAsStringSync('bad');
+          stubPreviewDownload();
+          when(
+            () => artifactManager.extractZip(
+              zipFile: any(named: 'zipFile'),
+              outputDirectory: any(named: 'outputDirectory'),
+            ),
+          ).thenAnswer(setupAndroidShorebirdYaml);
+
+          final result = await runWithOverrides(command.run);
+
+          expect(result, equals(ExitCode.success.code));
+          expect(File(aabPath()).readAsStringSync(), stubArchiveContents);
+          verify(
+            () => artifactManager.downloadPresignedArtifact(
+              releaseArtifactUrl,
+              expectedSize: stubArchiveContents.length,
+              message: 'Downloading app',
+              outputPath: any(named: 'outputPath'),
+            ),
+          ).called(1);
+        },
+      );
+
+      test(
+        'rejects an Android aab download whose SHA-256 mismatches metadata',
+        () async {
+          when(() => releaseArtifact.hash).thenReturn('0' * 64);
+          stubPreviewDownload();
+
+          await expectLater(
+            runWithOverrides(command.run),
+            throwsA(isA<ProcessExit>()),
+          );
+
+          expect(File(aabPath()).existsSync(), isFalse);
+          expect(previewDirectory.listSync(), isEmpty);
+          verifyNever(() => bundletool.buildApks(
+                bundle: any(named: 'bundle'),
+                output: any(named: 'output'),
+              ));
+        },
+      );
 
       group('when unable to find shorebird.yaml', () {
         test('exits with code 70', () async {
@@ -1203,7 +1262,10 @@ void main() {
               releaseArtifactUrl,
               expectedSize: 3,
               message: 'Downloading app',
-              outputPath: aabPath(),
+              outputPath: any(
+                named: 'outputPath',
+                that: startsWith(previewDirectory.path),
+              ),
             ),
           ).called(1);
         },
@@ -2700,7 +2762,7 @@ void main() {
         process = MockProcess();
         linuxReleaseArtifact = MockReleaseArtifact();
         when(() => linuxReleaseArtifact.size).thenReturn(3);
-        when(() => linuxReleaseArtifact.hash).thenReturn('linux release hash');
+        when(() => linuxReleaseArtifact.hash).thenReturn(stubArchiveHash);
 
         platform = platform.copyWith(operatingSystem: NativePlatform.linux);
 
@@ -3027,7 +3089,23 @@ void main() {
           expect(await runWithOverrides(command.run), ExitCode.success.code);
           expect(partial.existsSync(), isFalse);
 
-          when(() => linuxReleaseArtifact.hash).thenReturn('different hash');
+          const secondPayload = 'z22';
+          final secondHash = sha256
+              .convert(utf8.encode(secondPayload))
+              .toString();
+          when(() => linuxReleaseArtifact.hash).thenReturn(secondHash);
+          when(
+            () => artifactManager.downloadPresignedArtifact(
+              any(),
+              expectedSize: any(named: 'expectedSize'),
+              message: any(named: 'message'),
+              outputPath: any(named: 'outputPath'),
+            ),
+          ).thenAnswer(
+            (invocation) async =>
+                File(invocation.namedArguments[#outputPath] as String)
+                  ..writeAsStringSync(secondPayload),
+          );
           expect(await runWithOverrides(command.run), ExitCode.success.code);
 
           verify(
@@ -3039,6 +3117,46 @@ void main() {
             ),
           ).called(2);
           verify(() => cache.markPreviewUsed(entry.path)).called(2);
+        },
+      );
+
+      test(
+        'rejects a downloaded preview archive whose SHA-256 mismatches '
+        'without extracting or caching',
+        () async {
+          when(() => linuxReleaseArtifact.hash).thenReturn('f' * 64);
+
+          await expectLater(
+            runWithOverrides(command.run),
+            throwsA(isA<ProcessExit>()),
+          );
+
+          verifyNever(
+            () => artifactManager.extractZip(
+              zipFile: any(named: 'zipFile'),
+              outputDirectory: any(named: 'outputDirectory'),
+            ),
+          );
+          verifyNever(() => shorebirdProcess.start(any(), any()));
+          expect(previewDirectory.listSync(recursive: true), isEmpty);
+        },
+      );
+
+      test(
+        'rejects path traversal in release version when building artifact path',
+        () {
+          when(() => release.version).thenReturn('../../evil');
+          expect(
+            () => runWithOverrides(
+              () => command.getArtifactPath(
+                appId: appId,
+                release: release,
+                artifact: linuxReleaseArtifact,
+                platform: ReleasePlatform.linux,
+              ),
+            ),
+            throwsA(isA<FormatException>()),
+          );
         },
       );
 
@@ -3507,7 +3625,7 @@ void main() {
 
         when(
           () => windowsReleaseArtifact.hash,
-        ).thenReturn('windows release hash');
+        ).thenReturn(stubArchiveHash);
         stubPreviewDownload();
         setupWindowsPreviewApp();
 
@@ -3808,12 +3926,14 @@ void main() {
         iosDeploy = MockIOSDeploy();
         iosReleaseArtifact = MockReleaseArtifact();
         when(() => iosReleaseArtifact.size).thenReturn(3);
-        when(() => iosReleaseArtifact.hash).thenReturn('ios release hash');
+        when(() => iosReleaseArtifact.hash).thenReturn(stubArchiveHash);
         when(() => iosReleaseArtifact.arch).thenReturn('runner');
         androidReleaseArtifact = MockReleaseArtifact();
         when(() => androidReleaseArtifact.size).thenReturn(3);
+        when(() => androidReleaseArtifact.hash).thenReturn(stubArchiveHash);
         macosReleaseArtifact = MockReleaseArtifact();
         when(() => macosReleaseArtifact.size).thenReturn(3);
+        when(() => macosReleaseArtifact.hash).thenReturn(stubArchiveHash);
 
         when(() => appleDevice.name).thenReturn('iPhone 12');
         when(() => appleDevice.udid).thenReturn('12345678-1234567890ABCDEF');
@@ -4048,7 +4168,11 @@ void main() {
             () => process.exitCode,
           ).thenAnswer((_) async => ExitCode.success.code);
 
-          await createAabFile(channel: null);
+          final aab = await createAabFile(channel: null);
+          when(() => androidReleaseArtifact.size).thenReturn(aab.lengthSync());
+          when(() => androidReleaseArtifact.hash).thenReturn(
+            sha256.convert(aab.readAsBytesSync()).toString(),
+          );
         });
 
         test('exits with success and calls install and launch app', () async {

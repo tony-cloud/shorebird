@@ -227,6 +227,49 @@ void main() {
 
         expect(result.path, endsWith('artifact'));
       });
+
+      test(
+        'enforces custom byte cap on streamed downloads without Content-Length',
+        () async {
+          artifactManager = ArtifactManager(
+            createPresignedArtifactClient: () => storageClient,
+            maxReleaseArtifactBytes: 8,
+          );
+          final tempDir = createSystemTemp();
+          final outputPath = p.join(tempDir.path, 'oversized.bin');
+          var cancelled = false;
+          final body = StreamController<List<int>>(
+            onCancel: () {
+              cancelled = true;
+            },
+          )
+            ..add([1, 2, 3, 4, 5])
+            ..add([6, 7, 8, 9]);
+          addTearDown(body.close);
+          when(() => httpClient.send(any())).thenAnswer(
+            (_) async => http.StreamedResponse(body.stream, HttpStatus.ok),
+          );
+
+          await expectLater(
+            runWithOverrides(
+              () => artifactManager.downloadFile(
+                Uri.parse('https://example.com/file'),
+                outputPath: outputPath,
+              ),
+            ),
+            throwsA(
+              isA<Exception>().having(
+                (e) => e.toString(),
+                'message',
+                contains('exceeded maximum allowed size'),
+              ),
+            ),
+          );
+          expect(cancelled, isTrue);
+          expect(File(outputPath).existsSync(), isFalse);
+          expect(tempDir.listSync(), isEmpty);
+        },
+      );
     });
 
     group('downloadFileWithProgress', () {
@@ -737,6 +780,92 @@ void main() {
         ).called(1);
       });
 
+      test(
+        'enforces custom cap for streamed presigned download without '
+        'Content-Length',
+        () async {
+          artifactManager = ArtifactManager(
+            createPresignedArtifactClient: () => storageClient,
+            maxReleaseArtifactBytes: 8,
+          );
+          await expectLater(
+            download(url, expectedSize: 9),
+            throwsA(isA<FormatException>()),
+          );
+          verifyNever(() => storageClient.send(any()));
+
+          var cancelled = false;
+          final body = StreamController<List<int>>(
+            onCancel: () {
+              cancelled = true;
+            },
+          )
+            ..add([1, 2, 3, 4, 5])
+            ..add([6, 7, 8, 9]);
+          addTearDown(body.close);
+          when(() => storageClient.send(any())).thenAnswer(
+            (_) async => http.StreamedResponse(body.stream, HttpStatus.ok),
+          );
+
+          await expectLater(download(url, expectedSize: 8), throwsSizeMismatch);
+          expect(cancelled, isTrue);
+          expect(output.existsSync(), isFalse);
+          expect(downloadDirectory.listSync(), isEmpty);
+        },
+      );
+
+      test(
+        'refuses HTTPS to HTTP downgrade redirect without leaking location',
+        () async {
+          var cancelled = false;
+          final body = StreamController<List<int>>(
+            onCancel: () {
+              cancelled = true;
+            },
+          );
+          addTearDown(body.close);
+          when(() => storageClient.send(any())).thenAnswer(
+            (_) async => http.StreamedResponse(
+              body.stream,
+              HttpStatus.movedPermanently,
+              headers: {
+                HttpHeaders.locationHeader:
+                    'http://insecure.example/object?token=leaked-secret',
+              },
+              isRedirect: true,
+            ),
+          );
+
+          await expectLater(
+            download(url),
+            throwsA(
+              isA<Exception>().having(
+                (error) => error.toString(),
+                'text',
+                allOf(
+                  equals('Artifact download failed (HTTP 301).'),
+                  isNot(contains('insecure.example')),
+                  isNot(contains('leaked-secret')),
+                ),
+              ),
+            ),
+          );
+          expect(cancelled, isTrue);
+          expect(output.existsSync(), isFalse);
+          expect(downloadDirectory.listSync(), isEmpty);
+        },
+      );
+
+      test('refuses bare dot hosts before sending a request', () async {
+        for (final host in ['.', '..']) {
+          await expectLater(
+            download('https://$host/object?signature=secret'),
+            throwsA(isA<FormatException>()),
+          );
+        }
+        verifyNever(() => storageClient.send(any()));
+      });
+
       test('aborts a stalled response and cleans up its output', () async {
         artifactManager = ArtifactManager(
           createPresignedArtifactClient: () => storageClient,
@@ -1112,6 +1241,154 @@ void main() {
           throwsA(isA<ArchiveException>()),
         );
       });
+
+      for (final unsafePath in [
+        '../escape.txt',
+        'nested/../../escape.txt',
+        r'..\escape.txt',
+        '/etc/passwd',
+        r'C:\Windows\evil.dll',
+      ]) {
+        test('refuses ZIP-slip path "$unsafePath"', () async {
+          final tempDir = createSystemTemp();
+          final outputDirectory = Directory(p.join(tempDir.path, 'out'))
+            ..createSync();
+          final archive = Archive()
+            ..addFile(ArchiveFile.string('safe.txt', 'ok'))
+            ..addFile(ArchiveFile.string(unsafePath, 'evil'));
+          final zipFile = File(p.join(tempDir.path, 'slip.zip'))
+            ..writeAsBytesSync(ZipEncoder().encode(archive));
+
+          await expectLater(
+            runWithOverrides(
+              () => artifactManager.extractZip(
+                zipFile: zipFile,
+                outputDirectory: outputDirectory,
+              ),
+            ),
+            throwsA(isA<ArchiveException>()),
+          );
+          expect(
+            File(p.join(tempDir.path, 'escape.txt')).existsSync(),
+            isFalse,
+          );
+          expect(outputDirectory.listSync(), isEmpty);
+        });
+      }
+
+      test('refuses ZIP containing a symbolic link', () async {
+        final tempDir = createSystemTemp();
+        final outputDirectory = Directory(p.join(tempDir.path, 'out'))
+          ..createSync();
+        final archive = Archive()
+          ..addFile(ArchiveFile.string('safe.txt', 'ok'))
+          ..addFile(ArchiveFile.symlink('evil_link', '../../etc/passwd'));
+        final zipFile = File(p.join(tempDir.path, 'symlink.zip'))
+          ..writeAsBytesSync(ZipEncoder().encode(archive));
+
+        await expectLater(
+          runWithOverrides(
+            () => artifactManager.extractZip(
+              zipFile: zipFile,
+              outputDirectory: outputDirectory,
+            ),
+          ),
+          throwsA(isA<ArchiveException>()),
+        );
+        expect(outputDirectory.listSync(), isEmpty);
+      });
+
+      test('refuses ZIP exceeding maxSize before writing', () async {
+        final tempDir = createSystemTemp();
+        final outputDirectory = Directory(p.join(tempDir.path, 'out'))
+          ..createSync();
+        final archive = Archive()
+          ..addFile(ArchiveFile.string('big.txt', 'a' * 128));
+        final zipFile = File(p.join(tempDir.path, 'big.zip'))
+          ..writeAsBytesSync(ZipEncoder().encode(archive));
+
+        await expectLater(
+          ArtifactManager.extractZipSafe(
+            zipFile: zipFile,
+            outputDirectory: outputDirectory,
+            maxSize: 64,
+          ),
+          throwsA(isA<ArchiveException>()),
+        );
+        expect(outputDirectory.listSync(), isEmpty);
+      });
+    });
+
+    group('extractTarSafe', () {
+      test('extracts a valid tar archive', () async {
+        final tempDir = createSystemTemp();
+        final outputDirectory = Directory(p.join(tempDir.path, 'out'))
+          ..createSync();
+        final archive = Archive()
+          ..addFile(ArchiveFile.string('dir/hello.txt', 'hello'));
+        final tarFile = File(p.join(tempDir.path, 'valid.tar'))
+          ..writeAsBytesSync(TarEncoder().encode(archive));
+
+        await ArtifactManager.extractTarSafe(
+          tarFile: tarFile,
+          outputDirectory: outputDirectory,
+        );
+
+        expect(
+          File(p.join(outputDirectory.path, 'dir', 'hello.txt'))
+              .readAsStringSync(),
+          equals('hello'),
+        );
+      });
+
+      for (final unsafePath in [
+        '../escape.txt',
+        'sub/../../escape.txt',
+        '/tmp/evil.txt',
+      ]) {
+        test('refuses tar-slip path "$unsafePath"', () async {
+          final tempDir = createSystemTemp();
+          final outputDirectory = Directory(p.join(tempDir.path, 'out'))
+            ..createSync();
+          final archive = Archive()
+            ..addFile(ArchiveFile.string('safe.txt', 'ok'))
+            ..addFile(ArchiveFile.string(unsafePath, 'evil'));
+          final tarFile = File(p.join(tempDir.path, 'slip.tar'))
+            ..writeAsBytesSync(TarEncoder().encode(archive));
+
+          await expectLater(
+            ArtifactManager.extractTarSafe(
+              tarFile: tarFile,
+              outputDirectory: outputDirectory,
+            ),
+            throwsA(isA<ArchiveException>()),
+          );
+          expect(
+            File(p.join(tempDir.path, 'escape.txt')).existsSync(),
+            isFalse,
+          );
+          expect(outputDirectory.listSync(), isEmpty);
+        });
+      }
+
+      test('refuses tar containing a symbolic link', () async {
+        final tempDir = createSystemTemp();
+        final outputDirectory = Directory(p.join(tempDir.path, 'out'))
+          ..createSync();
+        final archive = Archive()
+          ..addFile(ArchiveFile.symlink('link', '../../etc/passwd'));
+        final tarFile = File(p.join(tempDir.path, 'symlink.tar'))
+          ..writeAsBytesSync(TarEncoder().encode(archive));
+
+        await expectLater(
+          ArtifactManager.extractTarSafe(
+            tarFile: tarFile,
+            outputDirectory: outputDirectory,
+          ),
+          throwsA(isA<ArchiveException>()),
+        );
+        expect(outputDirectory.listSync(), isEmpty);
+      });
     });
 
     group('extractReleaseSupplement', () {
@@ -1334,6 +1611,28 @@ void main() {
           expect(libapp.existsSync(), isTrue, reason: arch);
           expect(libapp.lengthSync(), greaterThan(0), reason: arch);
         }
+      });
+
+      test('refuses path traversal in AAB arch segment', () async {
+        final tempDir = createSystemTemp();
+        final into = Directory(p.join(tempDir.path, 'out'))..createSync();
+        final maliciousAab = File(p.join(tempDir.path, 'evil.aab'))
+          ..writeAsBytesSync(
+            ZipEncoder().encode(
+              Archive()..addFile(
+                ArchiveFile.string('base/lib/../libapp.so', 'evil'),
+              ),
+            ),
+          );
+
+        await expectLater(
+          ArtifactManager.extractAndroidLibappsFromAab(
+            maliciousAab,
+            into: into,
+          ),
+          throwsA(isA<ArchiveException>()),
+        );
+        expect(File(p.join(tempDir.path, 'libapp.so')).existsSync(), isFalse);
       });
     });
 

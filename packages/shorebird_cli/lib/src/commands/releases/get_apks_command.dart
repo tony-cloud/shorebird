@@ -1,6 +1,5 @@
 import 'dart:io';
 
-import 'package:archive/archive_io.dart';
 import 'package:io/io.dart' show copyPath;
 import 'package:mason_logger/mason_logger.dart';
 import 'package:path/path.dart' as p;
@@ -174,10 +173,9 @@ class GetApksCommand extends ShorebirdCommand with AppScopedCommand {
     // Extract somewhere fresh first, so the apks reported are the ones this
     // run produced rather than whatever earlier runs left in the output
     // directory.
-    await extractFileToDisk(
-      apksZipFile.path,
-      extractedDirectory.path,
-      verify: true,
+    await ArtifactManager.extractZipSafe(
+      zipFile: apksZipFile,
+      outputDirectory: extractedDirectory,
     );
     final extractedApkNames = extractedDirectory
         .listSync()

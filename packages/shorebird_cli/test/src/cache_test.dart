@@ -175,6 +175,15 @@ void main() {
           isTrue,
         );
       });
+
+      for (final unsafe in ['..', '../escape', 'a/b', r'a\b', '/abs', '']) {
+        test('rejects path traversal "$unsafe"', () {
+          expect(
+            () => runWithOverrides(() => cache.getArtifactDirectory(unsafe)),
+            throwsA(isA<FormatException>()),
+          );
+        });
+      }
     });
 
     group('getPreviewDirectory', () {
@@ -187,6 +196,15 @@ void main() {
           isTrue,
         );
       });
+
+      for (final unsafe in ['..', '../../escape', 'a/b', r'a\b', '/abs', '']) {
+        test('rejects path traversal "$unsafe"', () {
+          expect(
+            () => runWithOverrides(() => cache.getPreviewDirectory(unsafe)),
+            throwsA(isA<FormatException>()),
+          );
+        });
+      }
     });
 
     group('artifactBaseUrl', () {
@@ -1736,6 +1754,72 @@ void main() {
             expect(cachedArtifact.stampFile.existsSync(), isFalse);
           },
         );
+      });
+
+      test(
+        'refuses HTTPS to HTTP downgrade redirect without retrying',
+        () async {
+        when(() => httpClient.send(any())).thenAnswer(
+          (_) async => http.StreamedResponse(
+            const Stream.empty(),
+            HttpStatus.found,
+            headers: {
+              HttpHeaders.locationHeader: 'http://insecure.example/tool.exe',
+            },
+          ),
+        );
+
+        await expectLater(
+          runWithOverrides(cachedArtifact.update),
+          throwsA(
+            isA<CacheUpdateFailure>()
+                .having((e) => e.retryable, 'retryable', isFalse)
+                .having(
+                  (e) => e.message,
+                  'message',
+                  contains('refused insecure redirect'),
+                ),
+          ),
+        );
+        expect(cachedArtifact.file.existsSync(), isFalse);
+        expect(cachedArtifact.stampFile.existsSync(), isFalse);
+      });
+
+      test(
+        'cleans up staged files when checksum verification fails',
+        () async {
+          cachedArtifact.checksumOverride = '0' * 64;
+          when(() => checksumChecker.checkFile(any(), any())).thenReturn(false);
+          when(() => httpClient.send(any())).thenAnswer(
+            (_) async => http.StreamedResponse(
+              Stream.value([1, 2, 3]),
+              HttpStatus.ok,
+            ),
+          );
+
+          await expectLater(
+            runWithOverrides(cachedArtifact.update),
+            throwsA(
+              isA<CacheUpdateFailure>().having(
+                (e) => e.message,
+                'message',
+                contains('checksum mismatch'),
+              ),
+            ),
+          );
+          expect(cachedArtifact.file.existsSync(), isFalse);
+          expect(cachedArtifact.stampFile.existsSync(), isFalse);
+          expect(cachedArtifact.file.parent.listSync(), isEmpty);
+        },
+      );
+
+      test('isValid returns false when artifact path is a symlink', () async {
+        final target = File(p.join(cachedArtifact.file.parent.path, 'real'))
+          ..writeAsStringSync('data');
+        Link(cachedArtifact.file.path).createSync(target.path);
+        cachedArtifact.stampFile.createSync();
+
+        expect(await runWithOverrides(cachedArtifact.isValid), isFalse);
       });
     });
   });

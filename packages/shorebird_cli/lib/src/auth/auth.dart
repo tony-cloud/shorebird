@@ -12,6 +12,7 @@ import 'package:scoped_deps/scoped_deps.dart';
 import 'package:shorebird_cli/src/auth/credential_source.dart';
 import 'package:shorebird_cli/src/auth/github_actions_oidc.dart';
 import 'package:shorebird_cli/src/auth/oidc_credential_source.dart';
+import 'package:shorebird_cli/src/auth/redaction.dart';
 import 'package:shorebird_cli/src/auth/shorebird_oauth.dart' as shorebird_oauth;
 import 'package:shorebird_cli/src/http_client/http_client.dart';
 import 'package:shorebird_cli/src/http_client/publication_http_client.dart';
@@ -564,6 +565,11 @@ class Auth {
             'The Shorebird auth service sent an unexpected answer.',
           );
         }
+        if (error is http.ClientException) {
+          throw http.ClientException(
+            'Could not reach the Shorebird auth service.',
+          );
+        }
         rethrow;
       }
       _earlyRefreshFailedFor = client.credentials.accessToken;
@@ -696,6 +702,30 @@ class Auth {
         _email = user.email;
         _flushCredentials(oauthClient.credentials);
       });
+    } on UserAlreadyLoggedInException {
+      rethrow;
+    } on UserNotFoundException {
+      rethrow;
+    } on shorebird_oauth.ShorebirdAuthException catch (error) {
+      throw shorebird_oauth.ShorebirdAuthException(
+        redactSensitiveText(error.message),
+      );
+    } on oauth2.AuthorizationException catch (error) {
+      // Strip untrusted error_description / error_uri which may echo secrets,
+      // cookies, or sensitive URLs.
+      throw oauth2.AuthorizationException(
+        _describeOAuthError(error),
+        null,
+        null,
+      );
+    } on FormatException {
+      throw const FormatException(
+        'The Shorebird auth service sent an unexpected answer.',
+      );
+    } on Exception {
+      throw const shorebird_oauth.ShorebirdAuthException(
+        'Authentication failed. Run `shorebird login` to try again.',
+      );
     } finally {
       client.close();
     }
@@ -729,7 +759,7 @@ class Auth {
       );
       return true;
     } on shorebird_oauth.ShorebirdAuthException catch (error) {
-      logger.detail(error.message);
+      logger.detail(redactSensitiveText(error.message));
       return false;
     } on Exception {
       logger.detail('Could not confirm session revocation.');
