@@ -2,7 +2,11 @@ import 'dart:convert';
 import 'dart:io';
 
 import 'package:crypto/crypto.dart';
+import 'package:scoped_deps/scoped_deps.dart';
+import 'package:shorebird_cli/src/security_profile.dart';
 import 'package:shorebird_cli/src/selection_v3/update_service_trust.dart';
+import 'package:shorebird_cli/src/shorebird_env.dart';
+import 'package:shorebird_code_push_protocol/selection_v3.dart';
 import 'package:test/test.dart';
 import 'package:yaml/yaml.dart';
 
@@ -140,5 +144,87 @@ void main() {
         );
       }
     });
+
+    test(
+      'assertV3SourceUpdateServiceTrust admits production toolchains and '
+      'refuses development, legacy, or malformed source SPKI pins',
+      () {
+        final tempDir = Directory.systemTemp.createTempSync('spki_trust_test_');
+        addTearDown(() => tempDir.deleteSync(recursive: true));
+        File('${tempDir.path}/pubspec.yaml').writeAsStringSync('name: test\n');
+        final shorebirdYaml = File('${tempDir.path}/shorebird.yaml');
+
+        const prodHardened = ToolchainSecurity(
+          profile: SecurityProfile.hardened,
+          toolchainId:
+              'sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',
+          developmentExceptions: false,
+          releaseRoot: 'AQID',
+        );
+        const prodDiversified = ToolchainSecurity(
+          profile: SecurityProfile.hardenedDiversified,
+          toolchainId:
+              'sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb',
+          developmentExceptions: false,
+          releaseRoot: 'AQID',
+          diversificationProfileId:
+              'sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc',
+        );
+        const devHardened = ToolchainSecurity(
+          profile: SecurityProfile.hardened,
+          toolchainId:
+              'sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',
+          developmentExceptions: true,
+          releaseRoot: 'AQID',
+        );
+
+        void runCheck(ToolchainSecurity toolchain) {
+          IOOverrides.runZoned(
+            () => runScoped(
+              () => assertV3SourceUpdateServiceTrust(
+                loadToolchain: () => toolchain,
+              ),
+              values: {
+                shorebirdEnvRef.overrideWith(
+                  () => ShorebirdEnv(flutterProjectRootOverride: tempDir.path),
+                ),
+              },
+            ),
+            getCurrentDirectory: () => tempDir,
+          );
+        }
+
+        shorebirdYaml.writeAsStringSync(
+          'app_id: app\n'
+          'base_url: https://updates.example.com\n'
+          'selection_protocol: 3\n'
+          'update_service_spki_pins: $pinA,$pinB\n',
+        );
+        expect(() => runCheck(prodHardened), returnsNormally);
+        expect(() => runCheck(prodDiversified), returnsNormally);
+        expect(
+          () => runCheck(devHardened),
+          throwsA(isA<SelectionV3Exception>()),
+        );
+        expect(
+          () => runCheck(ToolchainSecurity.legacyToolchain),
+          throwsA(isA<SelectionV3Exception>()),
+        );
+
+        for (final badSource in <String>[
+          'app_id: app\nbase_url: https://updates.example.com\nselection_protocol: 3\nupdate_service_spki_pins: $pinA\n',
+          'app_id: app\nbase_url: https://updates.example.com\nselection_protocol: 3\nupdate_service_spki_pins: $pinA,$pinA\n',
+          'app_id: app\nbase_url: http://updates.example.com\nselection_protocol: 3\nupdate_service_spki_pins: $pinA,$pinB\n',
+          'app_id: app\nbase_url: https://updates.example.com\nselection_protocol: 2\nupdate_service_spki_pins: $pinA,$pinB\n',
+        ]) {
+          shorebirdYaml.writeAsStringSync(badSource);
+          expect(
+            () => runCheck(prodHardened),
+            throwsA(isA<SelectionV3Exception>()),
+            reason: badSource,
+          );
+        }
+      },
+    );
   });
 }
