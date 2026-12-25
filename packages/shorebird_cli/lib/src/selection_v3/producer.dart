@@ -172,6 +172,32 @@ List<String>? v3Command(String setting, {bool required = false}) {
   return argv;
 }
 
+Map<String, String>? _minimalSignerEnvironment() {
+  if (!platform.isWindows) return null;
+  // On Windows, passing an empty environment with includeParentEnvironment:
+  // false fails CreateProcessW (and omits SYSTEMROOT/TEMP required by Win32
+  // DLLs and Python). Forward only non-credential OS bootstrap variables so
+  // publisher tokens and secrets are never inherited by the signer.
+  const allowed = <String>{
+    'SYSTEMROOT',
+    'WINDIR',
+    'COMSPEC',
+    'TEMP',
+    'TMP',
+    'SYSTEMDRIVE',
+    'OS',
+    'PROCESSOR_ARCHITECTURE',
+    'NUMBER_OF_PROCESSORS',
+  };
+  final env = <String, String>{};
+  for (final entry in platform.environment.entries) {
+    if (allowed.contains(entry.key.toUpperCase())) {
+      env[entry.key] = entry.value;
+    }
+  }
+  return env;
+}
+
 /// Runs a configured signer without inheriting the publisher's credentials.
 /// Failure messages carry neither process output nor signing input.
 Future<List<int>> runV3Signer(
@@ -184,6 +210,7 @@ Future<List<int>> runV3Signer(
     child = await Process.start(
       argv.first,
       [...argv.skip(1), ...arguments],
+      environment: _minimalSignerEnvironment(),
       includeParentEnvironment: false,
     );
   } on ProcessException {
