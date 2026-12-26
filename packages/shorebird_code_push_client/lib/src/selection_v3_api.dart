@@ -142,13 +142,22 @@ extension SelectionV3PublisherApi on CodePushClient {
     required String appId,
     required int releaseId,
     required SelectionV3Json body,
-  }) => _selectionV3(
-    'PATCH',
-    _v3Release(appId, releaseId),
-    'activation-response',
-    requestKind: 'activation-request',
-    body: body,
-  );
+  }) async {
+    final receipt = await _selectionV3(
+      'PATCH',
+      _v3Release(appId, releaseId),
+      'activation-response',
+      requestKind: 'activation-request',
+      body: body,
+    );
+    requireV3(
+      selectionV3JsonDigest(body['patch_groups']) ==
+          selectionV3JsonDigest(receipt['patch_groups']),
+      'scope_mismatch',
+      'activation receipt has different patch groups',
+    );
+    return receipt;
+  }
 
   /// Changes patch eligibility under the verified release generation.
   Future<SelectionV3Json> promoteV3Patch({

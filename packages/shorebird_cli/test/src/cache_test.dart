@@ -18,6 +18,7 @@ import 'package:shorebird_cli/src/artifact_manager.dart';
 import 'package:shorebird_cli/src/cache.dart';
 import 'package:shorebird_cli/src/cache_pruning.dart';
 import 'package:shorebird_cli/src/checksum_checker.dart';
+import 'package:shorebird_cli/src/flutter_download_access.dart';
 import 'package:shorebird_cli/src/flutter_version_constraints.dart';
 import 'package:shorebird_cli/src/http_client/http_client.dart';
 import 'package:shorebird_cli/src/logging/logging.dart';
@@ -48,6 +49,7 @@ void main() {
     late ChecksumChecker checksumChecker;
     late Directory shorebirdRoot;
     late Directory flutterDirectory;
+    late FlutterDownloadAccess flutterDownloadAccess;
     late http.Client httpClient;
     late ShorebirdLogger logger;
     late TestNativePlatform platform;
@@ -65,6 +67,7 @@ void main() {
           artifactManagerRef.overrideWith(() => artifactManager),
           cacheRef.overrideWith(() => cache),
           checksumCheckerRef.overrideWith(() => checksumChecker),
+          flutterDownloadAccessRef.overrideWith(() => flutterDownloadAccess),
           httpClientRef.overrideWith(() => httpClient),
           loggerRef.overrideWith(() => logger),
           platformRef.overrideWith(() => platform),
@@ -97,6 +100,7 @@ void main() {
       artifactManager = MockArtifactManager();
       chmodProcess = MockProcess();
       checksumChecker = MockChecksumChecker();
+      flutterDownloadAccess = MockFlutterDownloadAccess();
       httpClient = MockHttpClient();
       logger = MockShorebirdLogger();
       platform = TestNativePlatform(
@@ -1411,6 +1415,59 @@ void main() {
           expect(requests, equals(expected));
         });
 
+        for (final origin in [
+          Cache.defaultArtifactBaseUrl,
+          'https://download.shorebird.dev.evil.com',
+          'http://download.shorebird.dev',
+        ]) {
+          test('does not send the download token to $origin', () async {
+            when(() => flutterDownloadAccess.token).thenReturn('the-token');
+            setOperatingSystem(NativePlatform.linux);
+            platform = platform.copyWith(
+              environment: {
+                Cache.legacyAotToolsEnvironmentVariable: '1',
+                'SHOREBIRD_ARTIFACT_BASE_URL': origin,
+              },
+            );
+            cache = runWithOverrides(Cache.new);
+            await runWithOverrides(() => cache.updateAll(Duration.zero));
+            final requests = verify(
+              () => httpClient.send(captureAny()),
+            ).captured.cast<http.BaseRequest>();
+            expect(requests, isNotEmpty);
+            for (final request in requests) {
+              expect(request.headers['authorization'], isNull);
+            }
+          });
+        }
+
+        test('sends the download token to the download host only', () async {
+          when(() => flutterDownloadAccess.token).thenReturn('the-token');
+          setOperatingSystem(NativePlatform.linux);
+          platform = platform.copyWith(
+            environment: {
+              Cache.legacyAotToolsEnvironmentVariable: '1',
+              'SHOREBIRD_ARTIFACT_BASE_URL': downloadTokenAudience,
+            },
+          );
+          cache = runWithOverrides(Cache.new);
+          await runWithOverrides(() => cache.updateAll(Duration.zero));
+          await runWithOverrides(
+            () => cache.ensure('bundletool.jar', Duration.zero),
+          );
+
+          final authorizations = {
+            for (final request in verify(
+              () => httpClient.send(captureAny()),
+            ).captured.cast<http.BaseRequest>())
+              request.url.host: request.headers['authorization'],
+          };
+          expect(authorizations, {
+            'download.shorebird.dev': 'Bearer the-token',
+            'github.com': null,
+          });
+        });
+
         test('pulls every artifact from the mirror when set', () async {
           setOperatingSystem(NativePlatform.linux);
           platform = platform.copyWith(
@@ -1620,6 +1677,7 @@ void main() {
   group(CachedArtifact, () {
     late Cache cache;
     late ChecksumChecker checksumChecker;
+    late FlutterDownloadAccess flutterDownloadAccess;
     late http.Client httpClient;
     late ShorebirdLogger logger;
     late TestNativePlatform platform;
@@ -1632,6 +1690,7 @@ void main() {
         () => body(),
         values: {
           checksumCheckerRef.overrideWith(() => checksumChecker),
+          flutterDownloadAccessRef.overrideWith(() => flutterDownloadAccess),
           httpClientRef.overrideWith(() => httpClient),
           loggerRef.overrideWith(() => logger),
           shorebirdEnvRef.overrideWith(() => shorebirdEnv),
@@ -1647,6 +1706,7 @@ void main() {
     setUp(() {
       cache = MockCache();
       checksumChecker = MockChecksumChecker();
+      flutterDownloadAccess = MockFlutterDownloadAccess();
       httpClient = MockHttpClient();
       logger = MockShorebirdLogger();
       platform = TestNativePlatform();
@@ -1759,31 +1819,32 @@ void main() {
       test(
         'refuses HTTPS to HTTP downgrade redirect without retrying',
         () async {
-        when(() => httpClient.send(any())).thenAnswer(
-          (_) async => http.StreamedResponse(
-            const Stream.empty(),
-            HttpStatus.found,
-            headers: {
-              HttpHeaders.locationHeader: 'http://insecure.example/tool.exe',
-            },
-          ),
-        );
+          when(() => httpClient.send(any())).thenAnswer(
+            (_) async => http.StreamedResponse(
+              const Stream.empty(),
+              HttpStatus.found,
+              headers: {
+                HttpHeaders.locationHeader: 'http://insecure.example/tool.exe',
+              },
+            ),
+          );
 
-        await expectLater(
-          runWithOverrides(cachedArtifact.update),
-          throwsA(
-            isA<CacheUpdateFailure>()
-                .having((e) => e.retryable, 'retryable', isFalse)
-                .having(
-                  (e) => e.message,
-                  'message',
-                  contains('refused insecure redirect'),
-                ),
-          ),
-        );
-        expect(cachedArtifact.file.existsSync(), isFalse);
-        expect(cachedArtifact.stampFile.existsSync(), isFalse);
-      });
+          await expectLater(
+            runWithOverrides(cachedArtifact.update),
+            throwsA(
+              isA<CacheUpdateFailure>()
+                  .having((e) => e.retryable, 'retryable', isFalse)
+                  .having(
+                    (e) => e.message,
+                    'message',
+                    contains('refused insecure redirect'),
+                  ),
+            ),
+          );
+          expect(cachedArtifact.file.existsSync(), isFalse);
+          expect(cachedArtifact.stampFile.existsSync(), isFalse);
+        },
+      );
 
       test(
         'cleans up staged files when checksum verification fails',

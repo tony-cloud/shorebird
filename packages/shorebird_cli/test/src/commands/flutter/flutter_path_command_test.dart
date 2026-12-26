@@ -6,7 +6,9 @@ import 'package:mocktail/mocktail.dart';
 import 'package:path/path.dart' as p;
 import 'package:scoped_deps/scoped_deps.dart';
 import 'package:shorebird_cli/src/cache_pruning.dart';
+import 'package:shorebird_cli/src/command_error.dart';
 import 'package:shorebird_cli/src/commands/commands.dart';
+import 'package:shorebird_cli/src/flutter_download_access.dart';
 import 'package:shorebird_cli/src/json_output.dart';
 import 'package:shorebird_cli/src/logging/logging.dart';
 import 'package:shorebird_cli/src/security_profile.dart';
@@ -29,6 +31,7 @@ void main() {
 
     late ToolchainSecurity security;
     late ArgResults argResults;
+    late FlutterDownloadAccess flutterDownloadAccess;
     late ShorebirdLogger logger;
     late ShorebirdEnv shorebirdEnv;
     late ShorebirdFlutter shorebirdFlutter;
@@ -38,6 +41,7 @@ void main() {
       return runScoped(
         body,
         values: {
+          flutterDownloadAccessRef.overrideWith(() => flutterDownloadAccess),
           isJsonModeRef.overrideWith(() => json),
           toolchainSecurityRef.overrideWith(() => security),
           loggerRef.overrideWith(() => logger),
@@ -71,6 +75,7 @@ void main() {
       pinsDirectory = Directory(p.join(tempDirectory.path, 'flutter_pins'));
       security = ToolchainSecurity.legacyToolchain;
       argResults = MockArgResults();
+      flutterDownloadAccess = MockFlutterDownloadAccess();
       logger = MockShorebirdLogger();
       shorebirdEnv = MockShorebirdEnv();
       shorebirdFlutter = MockShorebirdFlutter();
@@ -83,6 +88,8 @@ void main() {
 
       when(() => argResults['flutter-version']).thenReturn(null);
       when(() => argResults['install']).thenReturn(false);
+      when(() => argResults['download-token']).thenReturn(false);
+      when(() => flutterDownloadAccess.isGated(any())).thenReturn(false);
       when(() => argResults['upgrade-check']).thenReturn(false);
       when(() => argResults.rest).thenReturn([]);
       when(() => logger.level).thenReturn(Level.info);
@@ -285,6 +292,19 @@ flutter_version: $value
           () => shorebirdFlutter.resolveInstalledFlutterRevision('3.38.5'),
         ).called(1);
         verifyNever(() => shorebirdFlutter.fetchRemoteRefs());
+      });
+
+      test('resolves an LTS line to its newest build on disk', () async {
+        pin('3.44-lts');
+        when(() => shorebirdFlutter.getInstalledVersions()).thenAnswer(
+          (_) async => ['3.44.9-lts.1', '3.44.9-lts.2', '3.44.9'],
+        );
+        final result = await runCommand();
+        expect(result.stdout, equals([requestedPath]));
+        verify(
+          () =>
+              shorebirdFlutter.resolveInstalledFlutterRevision('3.44.9-lts.2'),
+        ).called(1);
       });
 
       test('fails when no version on disk matches a prefix', () async {
@@ -541,6 +561,105 @@ flutter_version: $value
         });
       });
 
+      group('for a gated Flutter', () {
+        late ShorebirdEnv requestedEnv;
+
+        setUp(() {
+          File('shorebird.yaml').writeAsStringSync(
+            'flutter_version: 3.44.9-lts.2\n',
+          );
+          requestedEnv = MockShorebirdEnv();
+          when(() => requestedEnv.flutterRevision).thenReturn(
+            requestedRevision,
+          );
+          when(
+            () => shorebirdEnv.copyWith(
+              flutterRevisionOverride: requestedRevision,
+            ),
+          ).thenReturn(requestedEnv);
+          when(() => argResults['download-token']).thenReturn(true);
+          when(
+            () => flutterDownloadAccess.isGated(requestedRevision),
+          ).thenReturn(true);
+          // As the real one: only the requested Flutter has a token.
+          when(() => flutterDownloadAccess.token).thenAnswer(
+            (_) => read(shorebirdEnvRef).flutterRevision == requestedRevision
+                ? 'the-token'
+                : null,
+          );
+        });
+
+        test('prints the token on a second line, for the shims', () async {
+          final result = await runCommand();
+          expect(result.exitCode, equals(ExitCode.success.code));
+          expect(result.stdout, equals([requestedPath, 'the-token']));
+        });
+
+        test('writes no pin cache entry, so the shims ask again', () async {
+          await runCommand();
+          expect(pinsDirectory.existsSync(), isFalse);
+        });
+
+        test('prints only the path without --download-token', () async {
+          when(() => argResults['download-token']).thenReturn(false);
+          expect((await runCommand()).stdout, equals([requestedPath]));
+        });
+
+        test('prints only the path when there is no token', () async {
+          when(() => flutterDownloadAccess.token).thenReturn(null);
+          expect((await runCommand()).stdout, equals([requestedPath]));
+        });
+
+        test('says why it was refused, as the refusal exits', () async {
+          when(
+            () => shorebirdFlutter.installRevision(
+              revision: any(named: 'revision'),
+            ),
+          ).thenThrow(
+            CommandError(
+              message: 'No access.',
+              hint: 'Ask for it.',
+              exitCode: ExitCode.noPerm,
+            ),
+          );
+          final result = await runCommand();
+          expect(result.exitCode, equals(ExitCode.noPerm.code));
+          expect(result.stdout, isEmpty);
+          final (:exitCode, :error) = await runJsonError();
+          expect(exitCode, equals(ExitCode.noPerm.code));
+          expect(error['message'], equals('No access.'));
+          expect(error['hint'], equals('Ask for it.'));
+        });
+
+        test('leaves the token out of --json', () async {
+          final (:exitCode, :json) = await captureJson(
+            () => runWithOverrides(command.run, json: true),
+          );
+          expect(exitCode, equals(ExitCode.success.code));
+          expect('$json', isNot(contains('the-token')));
+        });
+
+        test("leaves the token out of the CLI's log file", () async {
+          final logFile = File(p.join(tempDirectory.path, 'test.log'))
+            ..createSync();
+          final captured = <String>[];
+          final realStdout = stdout;
+          await IOOverrides.runZoned(
+            () => runWithOverrides(command.run),
+            stdout: () => LoggingStdout(
+              baseStdOut: CapturingStdout(
+                baseStdOut: realStdout,
+                captured: captured,
+              ),
+              logFile: logFile,
+            ),
+          );
+          expect(captured, equals([requestedPath, 'the-token']));
+          expect(logFile.readAsStringSync(), contains(requestedPath));
+          expect(logFile.readAsStringSync(), isNot(contains('the-token')));
+        });
+      });
+
       test("writes no pin cache entry for the CLI's own Flutter", () async {
         await runCommand();
         expect(pinsDirectory.existsSync(), isFalse);
@@ -642,6 +761,14 @@ flutter_version: $value
             ),
           );
           expect(pinsDirectory.existsSync(), isFalse);
+        });
+
+        test('never offers an LTS build as the newest', () async {
+          when(
+            () => shorebirdFlutter.getVersions(),
+          ).thenAnswer((_) async => ['3.38.5', '3.41.2', '3.44.9-lts.1']);
+          final result = await runCommand();
+          expect(result.stdout, equals(['3.38.5', '3.41.2']));
         });
 
         test('emits both in JSON mode', () async {

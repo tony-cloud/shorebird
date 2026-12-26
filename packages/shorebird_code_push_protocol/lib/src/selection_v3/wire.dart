@@ -355,18 +355,24 @@ final class _Array extends _Shape {
 }
 
 final class _Object extends _Shape {
-  const _Object(this.fields);
+  const _Object(this.fields, {this.optional = const {}});
+  final Map<String, _Shape> optional;
   final Map<String, _Shape> fields;
 
   @override
   void check(Object? value, String path) {
     if (value is! SelectionV3Json ||
-        value.length != fields.length ||
-        !value.keys.every(fields.containsKey)) {
+        !fields.keys.every(value.containsKey) ||
+        !value.keys.every(
+          (key) => fields.containsKey(key) || optional.containsKey(key),
+        )) {
       throw SelectionV3Exception('malformed', '$path member set');
     }
     for (final MapEntry(:key, value: shape) in fields.entries) {
       shape.check(value[key], '$path.$key');
+    }
+    for (final MapEntry(:key, value: shape) in optional.entries) {
+      if (value.containsKey(key)) shape.check(value[key], '$path.$key');
     }
   }
 }

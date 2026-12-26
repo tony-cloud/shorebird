@@ -34,6 +34,56 @@ SelectionV3Authority _authority(
 );
 
 void main() {
+  for (final request in [true, false]) {
+    final kind = request ? 'activation-request' : 'activation-response';
+    test('$kind accepts only a bounded optional list of patch groups', () {
+      final prefix = request ? 'expected_' : '';
+      final fields = {
+        'version': 3,
+        'request_id': '22222222-2222-4222-8222-222222222222',
+        '${prefix}generation': '2',
+        '${prefix}delegation_sha256': 'a' * 64,
+        'platform': 'linux',
+        'status': 'active',
+        'arches': ['aarch64'],
+      };
+      validateSelectionV3Body(kind, fields);
+      validateSelectionV3Body(kind, {
+        ...fields,
+        'patch_groups': ['beta'],
+      });
+      for (final invalid in [
+        null,
+        <String>[],
+        [''],
+        [42],
+        List.filled(11, 'beta'),
+      ]) {
+        expect(
+          () => validateSelectionV3Body(kind, {
+            ...fields,
+            'patch_groups': invalid,
+          }),
+          throwsFormatException,
+        );
+      }
+      expect(
+        () => validateSelectionV3Body(kind, {...fields, 'unknown': true}),
+        throwsFormatException,
+      );
+      expect(
+        () => validateSelectionV3Body(
+          kind,
+          {
+            ...fields,
+            'patch_groups': ['beta'],
+          }..remove('platform'),
+        ),
+        throwsFormatException,
+      );
+    });
+  }
+
   final manifest = _map(_document('manifest.json'));
   test('the frozen protocol 3 corpus bytes match the workspace manifest', () {
     expect(selectionV3Digest(_read('manifest.json')), _manifestDigest);

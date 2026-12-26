@@ -165,24 +165,26 @@ void main() {
         verifyNever(() => logger.err(any(that: contains(error.toString()))));
       });
 
-      test('redacts tokens, cookies, and sensitive URLs in auth errors',
-          () async {
-        when(() => browser.canOpen).thenReturn(false);
-        const error = ShorebirdAuthException(
-          'Denied Bearer sb_at_secret123 Set-Cookie: session=cookie456 '
-          'https://auth.example.com/token?sig=url789',
-        );
-        when(
-          () => auth.loginWithDeviceCode(prompt: any(named: 'prompt')),
-        ).thenThrow(error);
+      test(
+        'redacts tokens, cookies, and sensitive URLs in auth errors',
+        () async {
+          when(() => browser.canOpen).thenReturn(false);
+          const error = ShorebirdAuthException(
+            'Denied Bearer sb_at_secret123 Set-Cookie: session=cookie456 '
+            'https://auth.example.com/token?sig=url789',
+          );
+          when(
+            () => auth.loginWithDeviceCode(prompt: any(named: 'prompt')),
+          ).thenThrow(error);
 
-        final result = await runWithOverrides(command.run);
+          final result = await runWithOverrides(command.run);
 
-        expect(result, equals(ExitCode.software.code));
-        verifyNever(() => logger.err(any(that: contains('sb_at_secret123'))));
-        verifyNever(() => logger.err(any(that: contains('cookie456'))));
-        verifyNever(() => logger.err(any(that: contains('url789'))));
-      });
+          expect(result, equals(ExitCode.software.code));
+          verifyNever(() => logger.err(any(that: contains('sb_at_secret123'))));
+          verifyNever(() => logger.err(any(that: contains('cookie456'))));
+          verifyNever(() => logger.err(any(that: contains('url789'))));
+        },
+      );
 
       test('is not used when a browser can be opened', () async {
         final result = await runWithOverrides(command.run);
@@ -403,6 +405,25 @@ Waiting for your authorization (the code expires in $expiry)...''';
       ).called(1);
       verify(
         () => logger.info(any(that: contains(ShorebirdEnv.defaultHostedUrl))),
+      ).called(1);
+    });
+
+    test('names the dev console when talking to the dev server', () async {
+      when(() => shorebirdEnv.hostedEnvironment).thenReturn(const (
+        hostedUrl: 'https://api-dev.operator.example',
+        authServiceUrl: 'https://auth-dev.operator.example',
+        consoleUrl: 'https://console-dev.operator.example',
+      ));
+      when(
+        () => auth.login(prompt: any(named: 'prompt')),
+      ).thenThrow(UserNotFoundException());
+
+      final result = await runWithOverrides(command.run);
+      expect(result, equals(ExitCode.software.code));
+      verify(
+        () => logger.info(
+          any(that: contains('https://console-dev.operator.example')),
+        ),
       ).called(1);
     });
 

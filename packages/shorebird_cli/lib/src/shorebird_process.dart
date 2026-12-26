@@ -1,10 +1,14 @@
+// cspell:words FFFD
 import 'dart:async';
+import 'dart:convert';
 import 'dart:io';
 
 import 'package:mason_logger/mason_logger.dart';
 import 'package:meta/meta.dart';
 import 'package:scoped_deps/scoped_deps.dart';
+import 'package:shorebird_cli/src/auth/auth.dart';
 import 'package:shorebird_cli/src/engine_config.dart';
+import 'package:shorebird_cli/src/flutter_download_access.dart';
 import 'package:shorebird_cli/src/json_output.dart';
 import 'package:shorebird_cli/src/logging/logging.dart';
 import 'package:shorebird_cli/src/platform.dart';
@@ -185,11 +189,11 @@ class ShorebirdProcess {
     String? workingDirectory,
     ProcessStartMode mode = ProcessStartMode.normal,
   }) {
-    final resolvedEnvironment = environment ?? {};
-    if (useVendedFlutter) {
-      // Note: this will overwrite existing environment values.
-      resolvedEnvironment.addAll(_environmentOverrides(executable: executable));
-    }
+    final resolvedEnvironment = _resolveEnvironment(
+      environment,
+      executable: executable,
+      useVendedFlutter: useVendedFlutter,
+    );
     final resolvedExecutable = _resolveExecutable(
       executable,
       useVendedFlutter: useVendedFlutter,
@@ -312,11 +316,24 @@ $stderr''');
 
   Map<String, String> _environmentOverrides({required String executable}) {
     if (executable == 'flutter') {
-      // If this ever changes we also need to update the `shorebird` shell
-      // wrapper which downloads runs Flutter to fetch artifacts the first time.
-      // Scoped origins (split by default), shared with the launchers and the
-      // Dart SDK bootstrap; see ShorebirdEnv.artifactOrigins.
-      return shorebirdEnv.flutterArtifactEnvironment;
+      return {
+        // If this ever changes we also need to update shared.sh and
+        // shorebird.ps1, which run Flutter to fetch artifacts the first time.
+        ...shorebirdEnv.flutterArtifactEnvironment,
+        // Empty, which is unset to Flutter, in place of a token inherited
+        // from an outer run: that one may be stale, or this run's storage
+        // host one that must not get it.
+        downloadTokenEnvVar:
+            ?flutterDownloadAccess.token ??
+            (platform.environment.containsKey(downloadTokenEnvVar) ? '' : null),
+        // Empty, which is unset to the CLI: Flutter has no use for the key, and
+        // would hand it on to Xcode, Gradle and the app's build scripts. A
+        // Flutter that needs a download token keeps it: a script that runs
+        // bin/flutter signs in again for a token of its own.
+        if (flutterDownloadAccess.token == null &&
+            platform.environment.containsKey(shorebirdTokenEnvVar))
+          shorebirdTokenEnvVar: '',
+      };
     }
 
     return {};
@@ -342,6 +359,16 @@ class ShorebirdProcessResult {
   final dynamic stderr;
 }
 
+/// How [ProcessWrapper.run] and [ProcessWrapper.runSync] decode output.
+///
+/// This is [systemEncoding], their default, except that a byte that isn't
+/// valid UTF-8 becomes U+FFFD. [systemEncoding] is strict UTF-8 everywhere but
+/// Windows, so one such byte throws a [FormatException] in place of the result
+/// and hides the exit code.
+final Encoding _outputEncoding = Platform.isWindows
+    ? systemEncoding
+    : const Utf8Codec(allowMalformed: true);
+
 /// A wrapper around [Process] that can be mocked for testing.
 // coverage:ignore-start
 @visibleForTesting
@@ -360,6 +387,8 @@ class ProcessWrapper {
       environment: environment,
       runInShell: runInShell,
       workingDirectory: workingDirectory,
+      stdoutEncoding: _outputEncoding,
+      stderrEncoding: _outputEncoding,
     );
     return ShorebirdProcessResult(
       exitCode: result.exitCode,
@@ -382,6 +411,8 @@ class ProcessWrapper {
       environment: environment,
       runInShell: runInShell,
       workingDirectory: workingDirectory,
+      stdoutEncoding: _outputEncoding,
+      stderrEncoding: _outputEncoding,
     );
     return ShorebirdProcessResult(
       exitCode: result.exitCode,

@@ -1,5 +1,6 @@
 import 'dart:io';
 
+import 'package:meta/meta.dart';
 import 'package:shorebird_cli/src/artifact_builder/artifact_builder.dart';
 import 'package:shorebird_cli/src/code_push_client_wrapper.dart';
 import 'package:shorebird_cli/src/logging/logging.dart';
@@ -47,6 +48,7 @@ final class V3ReleasePublication {
     required this.arches,
     required this.hosts,
     required this.nativeLimit,
+    this.patchGroups = const [],
     this.workDirectory,
     this.envelopeFile,
   });
@@ -57,6 +59,9 @@ final class V3ReleasePublication {
   final List<String> arches;
   final Map<String, String> hosts;
   final int? nativeLimit;
+
+  /// Group names to attach atomically when activating the release.
+  final List<String> patchGroups;
   final Directory? workDirectory;
   final File? envelopeFile;
   CodePushClient get _client => codePushClientWrapper.codePushClient;
@@ -158,6 +163,8 @@ final class V3ReleasePublication {
           ..checkCurrent(v3Now);
         if (release.platforms[platform]?.status != ReleaseStatus.active) {
           await _activate(prior, producer, identity, associations);
+        } else {
+          _requireAttachedGroups(release);
         }
         return true;
       }
@@ -367,6 +374,15 @@ final class V3ReleasePublication {
     }
   }
 
+  void _requireAttachedGroups(Release active) {
+    requireV3(
+      patchGroups.every(active.patchGroups.contains),
+      'scope_mismatch',
+      'active release is missing requested patch groups. '
+          'Use shorebird patch-groups add to update its membership.',
+    );
+  }
+
   Future<void> _activate(
     SelectionV3Authority authority,
     V3Producer producer,
@@ -386,6 +402,7 @@ final class V3ReleasePublication {
               'release_id': '${release.id}',
               'authority_sha256': authority.digest,
               'arch': sorted,
+              if (patchGroups.isNotEmpty) 'patch_groups': patchGroups,
               'associations': associations,
             },
             apiBase: _client.apiBaseUri,
@@ -395,14 +412,22 @@ final class V3ReleasePublication {
       'platform': platform.name,
       'status': 'active',
       'arches': sorted,
+      if (patchGroups.isNotEmpty) 'patch_groups': patchGroups,
     };
-    final body = journal?.request('activate', build) ?? build();
-    Future<SelectionV3Json> activate() => _client.activateV3Release(
-      appId: appId,
-      releaseId: release.id,
-      body: body,
-    );
     try {
+      var replayed = journal?.read('request:activate') != null;
+      final body = journal?.request('activate', build) ?? build();
+      requireV3(
+        selectionV3JsonDigest(body['patch_groups']) ==
+            selectionV3JsonDigest(patchGroups.isEmpty ? null : patchGroups),
+        'publication_state',
+        'saved activation request has different patch groups',
+      );
+      Future<SelectionV3Json> activate() => _client.activateV3Release(
+        appId: appId,
+        releaseId: release.id,
+        body: body,
+      );
       SelectionV3Json response;
       try {
         response = await activate();
@@ -438,25 +463,58 @@ final class V3ReleasePublication {
           'authority_conflict',
           'activation could not be reconciled to the verified authority',
         );
-        if (latest.platforms[platform]?.status == ReleaseStatus.active) return;
+        if (latest.platforms[platform]?.status == ReleaseStatus.active) {
+          _requireAttachedGroups(latest);
+          return;
+        }
         if (error.statusCode != null) rethrow;
+        replayed = true;
         response = await activate();
       }
-      verifyV3Receipt(
-        body,
-        response,
-        sameFields: {'platform': platform.name, 'status': 'active'},
-      );
-      requireV3(
-        selectionV3JsonDigest(sorted) ==
-            selectionV3JsonDigest(response['arches']),
-        'scope_mismatch',
-        'activation receipt has a different architecture set',
-      );
+      await confirmActivation(body, response, replayed: replayed);
       journal?.record('receipt:activate', response);
     } finally {
       journal?.close();
     }
+  }
+
+  /// A replayed receipt describes the original transaction. A later request
+  /// may have deactivated the platform or removed a group under the same
+  /// authority, so recovery must also check the current release.
+  @visibleForTesting
+  Future<void> confirmActivation(
+    SelectionV3Json body,
+    SelectionV3Json response, {
+    required bool replayed,
+  }) async {
+    verifyV3Receipt(
+      body,
+      response,
+      sameFields: {'platform': platform.name, 'status': 'active'},
+    );
+    requireV3(
+      selectionV3JsonDigest([...arches]..sort()) ==
+          selectionV3JsonDigest(response['arches']),
+      'scope_mismatch',
+      'activation receipt has a different architecture set',
+    );
+    if (!replayed) return;
+    final latest = await codePushClientWrapper.getRelease(
+      appId: appId,
+      releaseVersion: release.version,
+    );
+    requireV3(
+      latest.id == release.id &&
+          latest.appId == appId &&
+          latest.version == release.version &&
+          latest.flutterRevision == release.flutterRevision &&
+          latest.selectionProtocol == 3 &&
+          latest.platforms[platform]?.status == ReleaseStatus.active,
+      'authority_conflict',
+      'saved activation no longer matches the active release. '
+          'Use a new --authority-work-dir to reactivate it.',
+    );
+    _requireAttachedGroups(latest);
   }
 }
 

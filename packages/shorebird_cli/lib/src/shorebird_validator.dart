@@ -68,10 +68,7 @@ class UserNotAuthorizedException implements PreconditionFailedException {
   /// Creates a [UserNotAuthorizedException].
   UserNotAuthorizedException({
     this.message = 'You must be logged in to run this command.',
-    this.hint =
-        'If you already have an account, run `shorebird login` to sign in. '
-        "If you don't have a Shorebird account, go to "
-        'http://localhost:8080 to create one.',
+    this.hint,
   });
 
   @override
@@ -84,11 +81,46 @@ class UserNotAuthorizedException implements PreconditionFailedException {
   final String? hint;
 }
 
+/// What to tell a user who isn't signed in, and how to sign in from where
+/// this runs. Only for when [Auth.isAuthenticated] is false.
+UserNotAuthorizedException notSignedInProblem() {
+  // Such as a GitHub Actions job granted an OIDC token without
+  // SHOREBIRD_PROJECT_ID.
+  if (auth.unavailableCredentialsReason case final reason?) {
+    return UserNotAuthorizedException(
+      message: reason.message,
+      hint: reason.hint,
+    );
+  }
+  final console = ShorebirdWebConsole.baseUri;
+  if (platform.environment[githubActionsEnvVar] == 'true') {
+    // Neither SHOREBIRD_TOKEN nor the ID token request variables GitHub
+    // sets for a job granted `permissions: id-token: write`.
+    final oidcHint =
+        'To sign in from GitHub Actions without a stored secret, grant the '
+        'job `permissions: id-token: write`, set $shorebirdProjectIdEnvVar '
+        'to the id of your project, and add a GitHub Actions trust rule for '
+        'this workflow at $console.';
+    const apiKeyHint =
+        'Or set $shorebirdTokenEnvVar to a service account key: '
+        '$serviceAccountsUrl';
+    return UserNotAuthorizedException(hint: '$oidcHint\n$apiKeyHint');
+  }
+  return UserNotAuthorizedException(
+    hint:
+        'If you already have an account, run `shorebird login` to sign '
+        "in.\nIf you don't have a Shorebird account, go to "
+        '$console to create one.',
+  );
+}
+
+const _validationFailedMessage = 'Aborting due to validation errors.';
+
 /// An exception thrown when validation fails.
 class ValidationFailedException implements PreconditionFailedException {
   /// Creates a [ValidationFailedException].
   ValidationFailedException({
-    this.message = 'Aborting due to validation errors.',
+    this.message = _validationFailedMessage,
     this.hint,
   });
 
@@ -164,88 +196,36 @@ class ShorebirdValidator {
   }) async {
     if (supportedOperatingSystems != null &&
         !supportedOperatingSystems.contains(platform.operatingSystem)) {
-      final message =
-          '''This command is only supported on ${supportedOperatingSystems.join(', ')} (this machine is running ${platform.operatingSystem}).''';
-      logger.err(message);
-      throw UnsupportedOperatingSystemException(message: message);
+      _fail(
+        UnsupportedOperatingSystemException(
+          message:
+              '''This command is only supported on ${supportedOperatingSystems.join(', ')} (this machine is running ${platform.operatingSystem}).''',
+        ),
+      );
     }
 
     if (checkUserIsAuthenticated && !auth.isAuthenticated) {
-      // Such as a GitHub Actions job granted an OIDC token without
-      // SHOREBIRD_PROJECT_ID.
-      if (auth.unavailableCredentialsReason case final reason?) {
-        logger.err(reason.message);
-        if (reason.hint case final hint?) logger.info(hint);
-        throw UserNotAuthorizedException(
-          message: reason.message,
-          hint: reason.hint,
-        );
-      }
-    }
-
-    if (checkUserIsAuthenticated &&
-        !auth.isAuthenticated &&
-        platform.environment[githubActionsEnvVar] == 'true') {
-      // Neither SHOREBIRD_TOKEN nor the ID token request variables GitHub
-      // sets for a job granted `permissions: id-token: write`.
-      final console = ShorebirdWebConsole.baseUri;
-      final oidcHint =
-          'To sign in from GitHub Actions without a stored secret, grant the '
-          'job `permissions: id-token: write`, set $shorebirdProjectIdEnvVar '
-          'to the id of your project, and add a GitHub Actions trust rule for '
-          'this workflow at $console.';
-      const apiKeyHint =
-          'Or set $shorebirdTokenEnvVar to a service account key: '
-          '$serviceAccountsUrl';
-      logger
-        ..err('You must be logged in to run this command.')
-        ..info(oidcHint)
-        ..info(apiKeyHint);
-      throw UserNotAuthorizedException(hint: '$oidcHint $apiKeyHint');
-    }
-
-    if (checkUserIsAuthenticated && !auth.isAuthenticated) {
-      logger
-        ..err('You must be logged in to run this command.')
-        ..info(
-          '''If you already have an account, run ${lightCyan.wrap('shorebird login')} to sign in.''',
-        )
-        ..info(
-          '''If you don't have a Shorebird account, go to ${link(uri: ShorebirdWebConsole.uri(''))} to create one.''',
-        );
-      throw UserNotAuthorizedException();
+      _fail(notSignedInProblem());
     }
 
     if (checkShorebirdInitialized) {
       if (!shorebirdEnv.hasShorebirdYaml) {
-        logger
-          ..err(
-            '''Unable to find shorebird.yaml. Are you in a shorebird app directory?''',
-          )
-          ..info(
-            '''If you have not yet initialized your app, run ${lightCyan.wrap('shorebird init')} to get started.''',
-          );
-        throw ShorebirdNotInitializedException();
+        _fail(ShorebirdNotInitializedException());
       }
 
       if (!shorebirdEnv.pubspecContainsShorebirdYaml) {
-        logger
-          ..err(
-            '''Your pubspec.yaml does not have shorebird.yaml as a flutter asset.''',
-          )
-          ..info('''
+        _fail(
+          ShorebirdNotInitializedException(
+            message:
+                'Your pubspec.yaml does not have shorebird.yaml as a flutter '
+                'asset.',
+            hint: '''
 To fix, update your pubspec.yaml to include the following:
 
   flutter:
     assets:
-      - shorebird.yaml # Add this line
-''');
-        throw ShorebirdNotInitializedException(
-          message:
-              'Your pubspec.yaml does not have shorebird.yaml as a flutter '
-              'asset.',
-          hint:
-              'Add shorebird.yaml to the flutter assets in your pubspec.yaml.',
+      - shorebird.yaml # Add this line''',
+          ),
         );
       }
     }
@@ -253,18 +233,30 @@ To fix, update your pubspec.yaml to include the following:
     for (final validator in validators) {
       if (!validator.canRunInCurrentContext()) {
         final message = validator.incorrectContextMessage;
-        logger.err(message);
-        throw message == null
-            ? UnsupportedContextException()
-            : UnsupportedContextException(message: message);
+        _fail(
+          message == null
+              ? UnsupportedContextException()
+              : UnsupportedContextException(message: message),
+        );
       }
     }
 
     final validationIssues = await runValidators(validators);
     if (validationIssuesContainsError(validationIssues)) {
-      logValidationFailure(issues: validationIssues);
-      throw _validationFailed(validationIssues);
+      final failure = _validationFailed(validationIssues);
+      // [runValidators] has already logged the issues [failure] repeats.
+      logger.err(_validationFailedMessage);
+      if (failure.hint case final hint?) logger.info(hint);
+      throw failure;
     }
+  }
+
+  /// Logs [failure]'s message and hint, then throws it, so the terminal and
+  /// `--json` report the same text.
+  Never _fail(PreconditionFailedException failure) {
+    logger.err(failure.message);
+    if (failure.hint case final hint?) logger.info(hint);
+    throw failure;
   }
 
   /// Runs [Validator.validate] on all [validators] and writes results to
@@ -291,17 +283,13 @@ To fix, update your pubspec.yaml to include the following:
   }) async {
     if (!releasePlatform.supportsFlavors) {
       if (flavorArg != null) {
-        logger
-          ..err('Flavors are not supported on this platform.')
-          ..info(
-            '''Please re-run this command without the --flavor argument. The app id ${lightCyan.wrap(shorebirdEnv.getShorebirdYaml()!.appId)} will be used.''',
-          );
-
-        throw ValidationFailedException(
-          message: 'Flavors are not supported on this platform.',
-          hint:
-              'Re-run this command without the --flavor argument. The app id '
-              '${shorebirdEnv.getShorebirdYaml()!.appId} will be used.',
+        _fail(
+          ValidationFailedException(
+            message: 'Flavors are not supported on this platform.',
+            hint:
+                'Re-run this command without the --flavor argument. The app id '
+                '${shorebirdEnv.getShorebirdYaml()!.appId} will be used.',
+          ),
         );
       }
 
@@ -367,7 +355,7 @@ To fix, update your pubspec.yaml to include the following:
     final fixableCount = issues.where((issue) => issue.fix != null).length;
     return ValidationFailedException(
       message: [
-        'Aborting due to validation errors.',
+        _validationFailedMessage,
         ..._errorMessages(issues),
       ].join(' '),
       hint: fixableCount == 0
@@ -380,18 +368,4 @@ To fix, update your pubspec.yaml to include the following:
   Iterable<String> _errorMessages(List<ValidationIssue> issues) => issues
       .where((issue) => issue.severity == ValidationIssueSeverity.error)
       .map((issue) => issue.message);
-
-  /// Logs a message indicating that validation failed. If any of the issues
-  /// can be automatically fixed, this also prompts the user to run
-  /// `shorebird doctor --fix`.
-  void logValidationFailure({required List<ValidationIssue> issues}) {
-    logger.err('Aborting due to validation errors.');
-
-    final fixableIssues = issues.where((issue) => issue.fix != null);
-    if (fixableIssues.isNotEmpty) {
-      logger.info(
-        '''${fixableIssues.length} issue${fixableIssues.length == 1 ? '' : 's'} can be fixed automatically with ${lightCyan.wrap('shorebird doctor --fix')}.''',
-      );
-    }
-  }
 }

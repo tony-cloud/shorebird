@@ -368,11 +368,7 @@ class CodePushClient {
   Future<Plan> getPlan() async {
     final response = await _httpClient.get(Uri.parse('$_v1/plan'));
 
-    if (!response.isSuccess) {
-      throw _parseErrorResponse(response.statusCode, response.body);
-    }
-
-    return Plan.fromJson(json.decode(response.body) as Map<String, dynamic>);
+    return Plan.fromJson(_decodeBody(response));
   }
 
   /// Changes the overage settings on the billing account the currently
@@ -396,9 +392,7 @@ class CodePushClient {
       ),
     );
 
-    if (!response.isSuccess) {
-      throw _parseErrorResponse(response.statusCode, response.body);
-    }
+    checkSuccess(response);
   }
 
   /// Creates a Stripe billing portal session on the currently logged-in
@@ -421,12 +415,8 @@ class CodePushClient {
       ),
     );
 
-    if (!response.isSuccess) {
-      throw _parseErrorResponse(response.statusCode, response.body);
-    }
-
     return CreateBillingPortalSession200Response.fromJson(
-      json.decode(response.body) as Map<String, dynamic>,
+      _decodeBody(response),
     ).url;
   }
 
@@ -437,9 +427,7 @@ class CodePushClient {
       body: json.encode({'display_name': displayName}),
     );
 
-    if (!response.isSuccess) {
-      throw _parseErrorResponse(response.statusCode, response.body);
-    }
+    checkSuccess(response);
   }
 
   /// Whether the currently logged-in user receives email notifications.
@@ -448,11 +436,7 @@ class CodePushClient {
       Uri.parse('$_v1/users/me/notification_preferences'),
     );
 
-    if (!response.isSuccess) {
-      throw _parseErrorResponse(response.statusCode, response.body);
-    }
-
-    final body = json.decode(response.body) as Map<String, dynamic>;
+    final body = _decodeBody(response);
     final preferences = body['preferences'] as Map<String, dynamic>;
     return preferences['are_email_notifications_enabled'] as bool;
   }
@@ -464,9 +448,7 @@ class CodePushClient {
       body: json.encode({'are_email_notifications_enabled': enabled}),
     );
 
-    if (!response.isSuccess) {
-      throw _parseErrorResponse(response.statusCode, response.body);
-    }
+    checkSuccess(response);
   }
 
   /// Create a new artifact for a specific [patchId].
@@ -881,11 +863,7 @@ class CodePushClient {
       ),
     );
 
-    if (!response.isSuccess) {
-      throw _parseErrorResponse(response.statusCode, response.body);
-    }
-    final body = json.decode(response.body) as Map<String, dynamic>;
-    return App.fromJson(body);
+    return App.fromJson(_decodeBody(response));
   }
 
   /// Create a new channel for the app with the provided [appId].
@@ -898,11 +876,7 @@ class CodePushClient {
       body: json.encode({'channel': channel}),
     );
 
-    if (!response.isSuccess) {
-      throw _parseErrorResponse(response.statusCode, response.body);
-    }
-    final body = json.decode(response.body) as Map<String, dynamic>;
-    return Channel.fromJson(body);
+    return Channel.fromJson(_decodeBody(response));
   }
 
   /// Create a new patch for the given [releaseId].
@@ -932,12 +906,7 @@ class CodePushClient {
       body: json.encode(request.toJson()),
     );
 
-    if (!response.isSuccess) {
-      throw _parseErrorResponse(response.statusCode, response.body);
-    }
-
-    final body = json.decode(response.body) as Map<String, dynamic>;
-    return CreatePatchResponse.fromJson(body);
+    return CreatePatchResponse.fromJson(_decodeBody(response));
   }
 
   /// Registers one architecture's symbol file for [releaseId] and uploads
@@ -1076,12 +1045,7 @@ class CodePushClient {
       body: json.encode(request.toJson()),
     );
 
-    if (!response.isSuccess) {
-      throw _parseErrorResponse(response.statusCode, response.body);
-    }
-
-    final body = json.decode(response.body) as Map<String, dynamic>;
-    return CommitPatchAssetManifestResponse.fromJson(body);
+    return CommitPatchAssetManifestResponse.fromJson(_decodeBody(response));
   }
 
   /// Records a `shorebird release` or `shorebird patch` run of the app with
@@ -1128,9 +1092,7 @@ class CodePushClient {
       body: json.encode(UpdateBuildRunRequest(releaseId: releaseId).toJson()),
     );
 
-    if (!response.isSuccess) {
-      throw _parseErrorResponse(response.statusCode, response.body);
-    }
+    checkSuccess(response);
   }
 
   /// Uploads the file at [path] to [upload], the session the server opened
@@ -1166,10 +1128,7 @@ class CodePushClient {
       }),
     );
 
-    if (!response.isSuccess) {
-      throw _parseErrorResponse(response.statusCode, response.body);
-    }
-    final body = json.decode(response.body) as Map<String, dynamic>;
+    final body = _decodeBody(response);
     final release = CreateReleaseResponse.fromJson(body).release;
     if (selectionProtocol != null &&
         release.selectionProtocol != selectionProtocol) {
@@ -1206,9 +1165,7 @@ class CodePushClient {
       ),
     );
 
-    if (!response.isSuccess) {
-      throw _parseErrorResponse(response.statusCode, response.body);
-    }
+    checkSuccess(response);
   }
 
   /// Reads authenticated immutable scope registrations for a release.
@@ -1308,11 +1265,7 @@ class CodePushClient {
       Uri.parse('$_v1/apps/$appId/patch-groups/$encodedGroupName'),
     );
 
-    if (!response.isSuccess) {
-      throw _parseErrorResponse(response.statusCode, response.body);
-    }
-    final body = json.decode(response.body) as Map<String, dynamic>;
-    return GetPatchGroupResponse.fromJson(body).patchGroup;
+    return GetPatchGroupResponse.fromJson(_decodeBody(response)).patchGroup;
   }
 
   /// Adds releases by [releaseIds] or [releaseVersions] to [groupName] in
@@ -1334,11 +1287,9 @@ class CodePushClient {
       ),
     );
 
-    if (!response.isSuccess) {
-      throw _parseErrorResponse(response.statusCode, response.body);
-    }
-    final body = json.decode(response.body) as Map<String, dynamic>;
-    return AddPatchGroupReleasesResponse.fromJson(body).patchGroup;
+    return AddPatchGroupReleasesResponse.fromJson(
+      _decodeBody(response),
+    ).patchGroup;
   }
 
   /// Removes [releaseId] from patch group [groupName] in [appId].
@@ -1354,9 +1305,7 @@ class CodePushClient {
       ),
     );
 
-    if (!response.isSuccess) {
-      throw _parseErrorResponse(response.statusCode, response.body);
-    }
+    checkSuccess(response);
   }
 
   /// Promotes each active member release's latest uploaded patch in
@@ -1382,11 +1331,7 @@ class CodePushClient {
       ),
     );
 
-    if (!response.isSuccess) {
-      throw _parseErrorResponse(response.statusCode, response.body);
-    }
-    final body = json.decode(response.body) as Map<String, dynamic>;
-    return PromotePatchGroupResponse.fromJson(body);
+    return PromotePatchGroupResponse.fromJson(_decodeBody(response));
   }
 
   /// Raises the rollout percentage for each active member release's latest
@@ -1410,11 +1355,7 @@ class CodePushClient {
       ),
     );
 
-    if (!response.isSuccess) {
-      throw _parseErrorResponse(response.statusCode, response.body);
-    }
-    final body = json.decode(response.body) as Map<String, dynamic>;
-    return SetPatchGroupRolloutResponse.fromJson(body);
+    return SetPatchGroupRolloutResponse.fromJson(_decodeBody(response));
   }
 
   /// Rolls back each patched member release's latest patch in [groupName].
@@ -1433,11 +1374,7 @@ class CodePushClient {
             ),
     );
 
-    if (!response.isSuccess) {
-      throw _parseErrorResponse(response.statusCode, response.body);
-    }
-    final body = json.decode(response.body) as Map<String, dynamic>;
-    return RollbackPatchGroupResponse.fromJson(body);
+    return RollbackPatchGroupResponse.fromJson(_decodeBody(response));
   }
 
   /// Rolls forward each active member release's latest patch in [groupName].
@@ -1460,11 +1397,7 @@ class CodePushClient {
             ),
     );
 
-    if (!response.isSuccess) {
-      throw _parseErrorResponse(response.statusCode, response.body);
-    }
-    final body = json.decode(response.body) as Map<String, dynamic>;
-    return RollforwardPatchGroupResponse.fromJson(body);
+    return RollforwardPatchGroupResponse.fromJson(_decodeBody(response));
   }
 
   /// Deletes the release with the provided [releaseId], along with every
@@ -1477,9 +1410,7 @@ class CodePushClient {
       Uri.parse('$_v1/apps/$appId/releases/$releaseId'),
     );
 
-    if (!response.isSuccess) {
-      throw _parseErrorResponse(response.statusCode, response.body);
-    }
+    checkSuccess(response);
   }
 
   /// Deletes the [platform] artifacts of the release with the provided
@@ -1497,9 +1428,7 @@ class CodePushClient {
       ).replace(queryParameters: {'platform': platform.value}),
     );
 
-    if (!response.isSuccess) {
-      throw _parseErrorResponse(response.statusCode, response.body);
-    }
+    checkSuccess(response);
   }
 
   /// Gets whether the release with [releaseId] is production on each of its
@@ -1514,13 +1443,7 @@ class CodePushClient {
       Uri.parse('$_v1/apps/$appId/releases/$releaseId/production'),
     );
 
-    if (!response.isSuccess) {
-      throw _parseErrorResponse(response.statusCode, response.body);
-    }
-
-    return ReleaseProduction.fromJson(
-      json.decode(response.body) as Json,
-    );
+    return ReleaseProduction.fromJson(_decodeBody(response));
   }
 
   /// Sets the production [setting] of the [platform] of the release with
@@ -1543,22 +1466,14 @@ class CodePushClient {
       ),
     );
 
-    if (!response.isSuccess) {
-      throw _parseErrorResponse(response.statusCode, response.body);
-    }
-
-    return ReleasePlatformProduction.fromJson(
-      json.decode(response.body) as Json,
-    );
+    return ReleasePlatformProduction.fromJson(_decodeBody(response));
   }
 
   /// Delete the app with the provided [appId].
   Future<void> deleteApp({required String appId}) async {
     final response = await _httpClient.delete(Uri.parse('$_v1/apps/$appId'));
 
-    if (!response.isSuccess) {
-      throw _parseErrorResponse(response.statusCode, response.body);
-    }
+    checkSuccess(response);
   }
 
   /// Rename the app with the provided [appId] to [displayName].
@@ -1571,9 +1486,7 @@ class CodePushClient {
       body: json.encode({'name': displayName}),
     );
 
-    if (!response.isSuccess) {
-      throw _parseErrorResponse(response.statusCode, response.body);
-    }
+    checkSuccess(response);
   }
 
   /// Archive the app with the provided [appId], stopping it serving patches
@@ -1586,9 +1499,7 @@ class CodePushClient {
       Uri.parse('$_v1/apps/$appId/archive'),
     );
 
-    if (!response.isSuccess) {
-      throw _parseErrorResponse(response.statusCode, response.body);
-    }
+    checkSuccess(response);
   }
 
   /// Unarchive the app with the provided [appId], putting it back to serving
@@ -1600,9 +1511,7 @@ class CodePushClient {
       Uri.parse('$_v1/apps/$appId/unarchive'),
     );
 
-    if (!response.isSuccess) {
-      throw _parseErrorResponse(response.statusCode, response.body);
-    }
+    checkSuccess(response);
   }
 
   /// Move the app with the provided [appId] into [organizationId].
@@ -1618,9 +1527,7 @@ class CodePushClient {
       body: json.encode({'app_id': appId}),
     );
 
-    if (!response.isSuccess) {
-      throw _parseErrorResponse(response.statusCode, response.body);
-    }
+    checkSuccess(response);
   }
 
   /// Delete the channel with the provided [channelId] from [appId].
@@ -1632,9 +1539,7 @@ class CodePushClient {
       Uri.parse('$_v1/apps/$appId/channels/$channelId'),
     );
 
-    if (!response.isSuccess) {
-      throw _parseErrorResponse(response.statusCode, response.body);
-    }
+    checkSuccess(response);
   }
 
   /// Fetches the app with the provided [appId], or `null` if no such app is
@@ -1646,13 +1551,7 @@ class CodePushClient {
     final response = await _httpClient.get(Uri.parse('$_v1/apps/$appId'));
 
     if (response.statusCode == HttpStatus.notFound) return null;
-    if (!response.isSuccess) {
-      throw _parseErrorResponse(response.statusCode, response.body);
-    }
-
-    return AppMetadata.fromJson(
-      json.decode(response.body) as Map<String, dynamic>,
-    );
+    return AppMetadata.fromJson(_decodeBody(response));
   }
 
   /// List all apps for the current account.
@@ -1667,13 +1566,7 @@ class CodePushClient {
 
     final response = await _httpClient.get(uri);
 
-    if (!response.isSuccess) {
-      throw _parseErrorResponse(response.statusCode, response.body);
-    }
-
-    final decoded = GetAppsResponse.fromJson(
-      json.decode(response.body) as Map<String, dynamic>,
-    );
+    final decoded = GetAppsResponse.fromJson(_decodeBody(response));
     return decoded.apps;
   }
 
@@ -1683,9 +1576,7 @@ class CodePushClient {
       Uri.parse('$_v1/apps/$appId/channels'),
     );
 
-    if (!response.isSuccess) {
-      throw _parseErrorResponse(response.statusCode, response.body);
-    }
+    checkSuccess(response);
 
     final channels = json.decode(response.body) as List;
     return channels
@@ -1705,13 +1596,7 @@ class CodePushClient {
 
     final response = await _httpClient.get(uri);
 
-    if (!response.isSuccess) {
-      throw _parseErrorResponse(response.statusCode, response.body);
-    }
-
-    final decoded = GetReleasesResponse.fromJson(
-      json.decode(response.body) as Map<String, dynamic>,
-    );
+    final decoded = GetReleasesResponse.fromJson(_decodeBody(response));
     return decoded.releases;
   }
 
@@ -1724,13 +1609,7 @@ class CodePushClient {
       Uri.parse('$_v1/apps/$appId/releases/$releaseId/patches'),
     );
 
-    if (!response.isSuccess) {
-      throw _parseErrorResponse(response.statusCode, response.body);
-    }
-
-    return GetReleasePatchesResponse.fromJson(
-      json.decode(response.body) as Map<String, dynamic>,
-    ).patches;
+    return GetReleasePatchesResponse.fromJson(_decodeBody(response)).patches;
   }
 
   /// Fetches the managed patch-signing key a new build of [appId] embeds.
@@ -1741,13 +1620,7 @@ class CodePushClient {
       Uri.parse('$_v1/apps/$appId/signing-key'),
     );
 
-    if (!response.isSuccess) {
-      throw _parseErrorResponse(response.statusCode, response.body);
-    }
-
-    return GetSigningKeyResponse.fromJson(
-      json.decode(response.body) as Map<String, dynamic>,
-    ).signingKey;
+    return GetSigningKeyResponse.fromJson(_decodeBody(response)).signingKey;
   }
 
   /// Get all release artifacts for a specific [releaseId]
@@ -1821,9 +1694,7 @@ class CodePushClient {
       ),
     );
 
-    if (!response.isSuccess) {
-      throw _parseErrorResponse(response.statusCode, response.body);
-    }
+    checkSuccess(response);
   }
 
   /// Raises the share of its channel's devices that the patch with [patchId]
@@ -1852,9 +1723,7 @@ class CodePushClient {
       body: json.encode(request.toJson()),
     );
 
-    if (!response.isSuccess) {
-      throw _parseErrorResponse(response.statusCode, response.body);
-    }
+    checkSuccess(response);
   }
 
   /// Rolls back the patch with [patchId] under [releaseId] for [appId].
@@ -1888,9 +1757,7 @@ class CodePushClient {
     );
 
     if (response.statusCode == HttpStatus.notModified) return false;
-    if (!response.isSuccess) {
-      throw _parseErrorResponse(response.statusCode, response.body);
-    }
+    checkSuccess(response);
     return true;
   }
 
@@ -1922,9 +1789,7 @@ class CodePushClient {
     );
 
     if (response.statusCode == HttpStatus.notModified) return false;
-    if (!response.isSuccess) {
-      throw _parseErrorResponse(response.statusCode, response.body);
-    }
+    checkSuccess(response);
     return true;
   }
 
@@ -1933,12 +1798,8 @@ class CodePushClient {
   Future<List<OrganizationMembership>> getOrganizationMemberships() async {
     final response = await _httpClient.get(Uri.parse('$_v1/organizations'));
 
-    if (!response.isSuccess) {
-      throw _parseErrorResponse(response.statusCode, response.body);
-    }
-
     return GetOrganizationsResponse.fromJson(
-      json.decode(response.body) as Map<String, dynamic>,
+      _decodeBody(response),
     ).organizations;
   }
 
@@ -1949,13 +1810,7 @@ class CodePushClient {
       body: json.encode(CreateOrganizationRequest(name: name).toJson()),
     );
 
-    if (!response.isSuccess) {
-      throw _parseErrorResponse(response.statusCode, response.body);
-    }
-
-    return Organization.fromJson(
-      json.decode(response.body) as Map<String, dynamic>,
-    );
+    return Organization.fromJson(_decodeBody(response));
   }
 
   /// Renames organization [organizationId] to [name].
@@ -1968,9 +1823,7 @@ class CodePushClient {
       body: json.encode(UpdateOrganizationRequest(name: name).toJson()),
     );
 
-    if (!response.isSuccess) {
-      throw _parseErrorResponse(response.statusCode, response.body);
-    }
+    checkSuccess(response);
   }
 
   /// Gets the members of organization [organizationId] and their roles.
@@ -1981,43 +1834,20 @@ class CodePushClient {
       Uri.parse('$_v1/organizations/$organizationId/users'),
     );
 
-    if (!response.isSuccess) {
-      throw _parseErrorResponse(response.statusCode, response.body);
-    }
-
-    return GetOrganizationUsersResponse.fromJson(
-      json.decode(response.body) as Map<String, dynamic>,
-    ).users;
+    return GetOrganizationUsersResponse.fromJson(_decodeBody(response)).users;
   }
 
   /// Gets the pending invitations to organization [organizationId], most
   /// recently sent first, following every page.
   Future<List<InvitationSummary>> getOrganizationInvitations({
     required int organizationId,
-  }) async {
-    final invitations = <InvitationSummary>[];
-    String? cursor;
-    do {
-      final response = await _httpClient.get(
-        Uri.parse('$_v1/organizations/$organizationId/invitations').replace(
-          queryParameters: {'per_page': '100', 'cursor': ?cursor},
-        ),
-      );
-
-      if (!response.isSuccess) {
-        throw _parseErrorResponse(response.statusCode, response.body);
-      }
-
-      final page = GetInvitationsResponse.fromJson(
-        json.decode(response.body) as Map<String, dynamic>,
-      );
-      invitations.addAll(page.invitations);
-      // An empty page ends the list even if it carries a cursor, so a
-      // misbehaving server cannot keep this loop going.
-      cursor = page.invitations.isEmpty ? null : page.nextCursor;
-    } while (cursor != null);
-    return invitations;
-  }
+  }) => _getEveryPage(
+    Uri.parse('$_v1/organizations/$organizationId/invitations'),
+    (json) {
+      final page = GetInvitationsResponse.fromJson(json);
+      return (items: page.invitations, nextCursor: page.nextCursor);
+    },
+  );
 
   /// Invites [email] to organization [organizationId] with [role].
   ///
@@ -2036,12 +1866,8 @@ class CodePushClient {
       ),
     );
 
-    if (!response.isSuccess) {
-      throw _parseErrorResponse(response.statusCode, response.body);
-    }
-
     return CreateOrganizationInvitation201Response.fromJson(
-      json.decode(response.body) as Map<String, dynamic>,
+      _decodeBody(response),
     );
   }
 
@@ -2058,9 +1884,7 @@ class CodePushClient {
       ),
     );
 
-    if (!response.isSuccess) {
-      throw _parseErrorResponse(response.statusCode, response.body);
-    }
+    checkSuccess(response);
   }
 
   /// Sets member [userId]'s role in organization [organizationId] to [role].
@@ -2074,9 +1898,7 @@ class CodePushClient {
       body: json.encode(UpdateOrganizationUserRequest(role: role).toJson()),
     );
 
-    if (!response.isSuccess) {
-      throw _parseErrorResponse(response.statusCode, response.body);
-    }
+    checkSuccess(response);
   }
 
   /// Removes member [userId] from organization [organizationId].
@@ -2088,9 +1910,7 @@ class CodePushClient {
       Uri.parse('$_v1/organizations/$organizationId/users/$userId'),
     );
 
-    if (!response.isSuccess) {
-      throw _parseErrorResponse(response.statusCode, response.body);
-    }
+    checkSuccess(response);
   }
 
   /// Gets one page of organization [organizationId]'s audit log.
@@ -2125,13 +1945,7 @@ class CodePushClient {
       ),
     );
 
-    if (!response.isSuccess) {
-      throw _parseErrorResponse(response.statusCode, response.body);
-    }
-
-    return GetOrganizationAuditLogsResponse.fromJson(
-      json.decode(response.body) as Map<String, dynamic>,
-    );
+    return GetOrganizationAuditLogsResponse.fromJson(_decodeBody(response));
   }
 
   /// Gets patch-install usage this allotment period for the account that
@@ -2143,13 +1957,7 @@ class CodePushClient {
       Uri.parse('$_v1/organizations/$organizationId/usage'),
     );
 
-    if (!response.isSuccess) {
-      throw _parseErrorResponse(response.statusCode, response.body);
-    }
-
-    return GetUsageResponse.fromJson(
-      json.decode(response.body) as Map<String, dynamic>,
-    );
+    return GetUsageResponse.fromJson(_decodeBody(response));
   }
 
   /// Gets every service account organization [organizationId] owns, oldest
@@ -2161,12 +1969,8 @@ class CodePushClient {
       Uri.parse('$_v1/organizations/$organizationId/service-accounts'),
     );
 
-    if (!response.isSuccess) {
-      throw _parseErrorResponse(response.statusCode, response.body);
-    }
-
     return GetServiceAccountsResponse.fromJson(
-      json.decode(response.body) as Map<String, dynamic>,
+      _decodeBody(response),
     ).serviceAccounts;
   }
 
@@ -2184,13 +1988,7 @@ class CodePushClient {
       ),
     );
 
-    if (!response.isSuccess) {
-      throw _parseErrorResponse(response.statusCode, response.body);
-    }
-
-    return ServiceAccount.fromJson(
-      json.decode(response.body) as Map<String, dynamic>,
-    );
+    return ServiceAccount.fromJson(_decodeBody(response));
   }
 
   /// Sets the role of service account [serviceAccountId] in organization
@@ -2208,13 +2006,7 @@ class CodePushClient {
       body: json.encode(UpdateServiceAccountRequest(role: role).toJson()),
     );
 
-    if (!response.isSuccess) {
-      throw _parseErrorResponse(response.statusCode, response.body);
-    }
-
-    return ServiceAccount.fromJson(
-      json.decode(response.body) as Map<String, dynamic>,
-    );
+    return ServiceAccount.fromJson(_decodeBody(response));
   }
 
   /// Deletes service account [serviceAccountId] from organization
@@ -2230,9 +2022,7 @@ class CodePushClient {
       ),
     );
 
-    if (!response.isSuccess) {
-      throw _parseErrorResponse(response.statusCode, response.body);
-    }
+    checkSuccess(response);
   }
 
   /// Gets the unrevoked keys of service account [serviceAccountId] in
@@ -2248,13 +2038,7 @@ class CodePushClient {
       ),
     );
 
-    if (!response.isSuccess) {
-      throw _parseErrorResponse(response.statusCode, response.body);
-    }
-
-    return GetServiceAccountKeysResponse.fromJson(
-      json.decode(response.body) as Map<String, dynamic>,
-    ).keys;
+    return GetServiceAccountKeysResponse.fromJson(_decodeBody(response)).keys;
   }
 
   /// Revokes key [keyId] of service account [serviceAccountId] in
@@ -2271,9 +2055,7 @@ class CodePushClient {
       ),
     );
 
-    if (!response.isSuccess) {
-      throw _parseErrorResponse(response.statusCode, response.body);
-    }
+    checkSuccess(response);
   }
 
   /// Gets the trust rules of service account [serviceAccountId] in
@@ -2289,12 +2071,8 @@ class CodePushClient {
       ),
     );
 
-    if (!response.isSuccess) {
-      throw _parseErrorResponse(response.statusCode, response.body);
-    }
-
     return GetServiceAccountTrustRulesResponse.fromJson(
-      json.decode(response.body) as Map<String, dynamic>,
+      _decodeBody(response),
     ).trustRules;
   }
 
@@ -2313,13 +2091,7 @@ class CodePushClient {
       body: json.encode(rule.toJson()),
     );
 
-    if (!response.isSuccess) {
-      throw _parseErrorResponse(response.statusCode, response.body);
-    }
-
-    return ServiceAccountTrustRule.fromJson(
-      json.decode(response.body) as Map<String, dynamic>,
-    );
+    return ServiceAccountTrustRule.fromJson(_decodeBody(response));
   }
 
   /// Deletes trust rule [ruleId] of service account [serviceAccountId] in
@@ -2336,9 +2108,7 @@ class CodePushClient {
       ),
     );
 
-    if (!response.isSuccess) {
-      throw _parseErrorResponse(response.statusCode, response.body);
-    }
+    checkSuccess(response);
   }
 
   /// Gets the apps in organization [organizationId] that the user can see.
@@ -2349,13 +2119,7 @@ class CodePushClient {
       Uri.parse('$_v1/organizations/$organizationId/apps'),
     );
 
-    if (!response.isSuccess) {
-      throw _parseErrorResponse(response.statusCode, response.body);
-    }
-
-    return GetOrganizationAppsResponse.fromJson(
-      json.decode(response.body) as Map<String, dynamic>,
-    ).apps;
+    return GetOrganizationAppsResponse.fromJson(_decodeBody(response)).apps;
   }
 
   /// Gets the enterprises the current user belongs to, with the user's role
@@ -2374,13 +2138,7 @@ class CodePushClient {
       Uri.parse('$_v1/enterprises/$enterpriseId'),
     );
 
-    if (!response.isSuccess) {
-      throw _parseErrorResponse(response.statusCode, response.body);
-    }
-
-    return Enterprise.fromJson(
-      json.decode(response.body) as Map<String, dynamic>,
-    );
+    return Enterprise.fromJson(_decodeBody(response));
   }
 
   /// Gets every organization in enterprise [enterpriseId], including ones
@@ -2438,9 +2196,7 @@ class CodePushClient {
       body: json.encode(SetEnterpriseMemberRoleRequest(role: role).toJson()),
     );
 
-    if (!response.isSuccess) {
-      throw _parseErrorResponse(response.statusCode, response.body);
-    }
+    checkSuccess(response);
   }
 
   /// Gets the service accounts of every organization in enterprise
@@ -2492,13 +2248,7 @@ class CodePushClient {
       ),
     );
 
-    if (!response.isSuccess) {
-      throw _parseErrorResponse(response.statusCode, response.body);
-    }
-
-    return GetOrganizationAuditLogsResponse.fromJson(
-      json.decode(response.body) as Map<String, dynamic>,
-    );
+    return GetOrganizationAuditLogsResponse.fromJson(_decodeBody(response));
   }
 
   /// Gets enterprise [enterpriseId]'s plan and its installs this period,
@@ -2510,13 +2260,7 @@ class CodePushClient {
       Uri.parse('$_v1/enterprises/$enterpriseId/billing'),
     );
 
-    if (!response.isSuccess) {
-      throw _parseErrorResponse(response.statusCode, response.body);
-    }
-
-    return EnterpriseBilling.fromJson(
-      json.decode(response.body) as Map<String, dynamic>,
-    );
+    return EnterpriseBilling.fromJson(_decodeBody(response));
   }
 
   /// Gets each organization on enterprise [enterpriseId]'s plan with its
@@ -2546,11 +2290,7 @@ class CodePushClient {
         uri.replace(queryParameters: {'per_page': '100', 'cursor': ?cursor}),
       );
 
-      if (!response.isSuccess) {
-        throw _parseErrorResponse(response.statusCode, response.body);
-      }
-
-      final page = readPage(json.decode(response.body) as Map<String, dynamic>);
+      final page = readPage(_decodeBody(response));
       items.addAll(page.items);
       // An empty page ends the list even if it carries a cursor, so a
       // misbehaving server cannot keep this loop going.
@@ -2561,30 +2301,13 @@ class CodePushClient {
 
   /// Gets the pending invitations sent to the current user, most recently
   /// sent first, following every page.
-  Future<List<ReceivedInvitation>> getReceivedInvitations() async {
-    final invitations = <ReceivedInvitation>[];
-    String? cursor;
-    do {
-      final response = await _httpClient.get(
-        Uri.parse('$_v1/invitations').replace(
-          queryParameters: {'per_page': '100', 'cursor': ?cursor},
-        ),
-      );
-
-      if (!response.isSuccess) {
-        throw _parseErrorResponse(response.statusCode, response.body);
-      }
-
-      final page = GetReceivedInvitationsResponse.fromJson(
-        json.decode(response.body) as Map<String, dynamic>,
-      );
-      invitations.addAll(page.invitations);
-      // An empty page ends the list even if it carries a cursor, so a
-      // misbehaving server cannot keep this loop going.
-      cursor = page.invitations.isEmpty ? null : page.nextCursor;
-    } while (cursor != null);
-    return invitations;
-  }
+  Future<List<ReceivedInvitation>> getReceivedInvitations() => _getEveryPage(
+    Uri.parse('$_v1/invitations'),
+    (json) {
+      final page = GetReceivedInvitationsResponse.fromJson(json);
+      return (items: page.invitations, nextCursor: page.nextCursor);
+    },
+  );
 
   /// Accepts the invitation with [invitationId], which must have been sent
   /// to the current user.
@@ -2606,9 +2329,7 @@ class CodePushClient {
       ),
     );
 
-    if (!httpResponse.isSuccess) {
-      throw _parseErrorResponse(httpResponse.statusCode, httpResponse.body);
-    }
+    checkSuccess(httpResponse);
   }
 
   /// Returns a GCP upload link for measuring upload speed.
@@ -2845,15 +2566,27 @@ class CodePushClient {
     }
     final response = await _httpClient.get(uri);
 
-    if (!response.isSuccess) {
-      throw _parseErrorResponse(response.statusCode, response.body);
-    }
-
-    return fromJson(json.decode(response.body) as Map<String, dynamic>);
+    return fromJson(_decodeBody(response));
   }
 
   /// Closes the client.
   void close() => _httpClient.close();
+
+  /// Throws the server's error, as the [CodePushException] for its status,
+  /// unless [response] has a 2xx status code.
+  ///
+  /// For callers of [send], whose responses are unchecked.
+  void checkSuccess(http.Response response) {
+    if (!response.isSuccess) {
+      throw _parseErrorResponse(response.statusCode, response.body);
+    }
+  }
+
+  /// The JSON object in [response]'s body, after [checkSuccess].
+  Map<String, dynamic> _decodeBody(http.Response response) {
+    checkSuccess(response);
+    return json.decode(response.body) as Map<String, dynamic>;
+  }
 
   CodePushException _parseErrorResponse(int statusCode, String? response) {
     // No idea why, but Dart 3.3.0 claims this line is not covered by tests.

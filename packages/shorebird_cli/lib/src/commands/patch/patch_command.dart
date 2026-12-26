@@ -23,6 +23,7 @@ import 'package:shorebird_cli/src/cache.dart';
 import 'package:shorebird_cli/src/code_push_client_wrapper.dart';
 import 'package:shorebird_cli/src/code_signer.dart';
 import 'package:shorebird_cli/src/command_error.dart';
+import 'package:shorebird_cli/src/commands/build_preconditions.dart';
 import 'package:shorebird_cli/src/commands/patch/patch.dart';
 import 'package:shorebird_cli/src/common_arguments.dart';
 import 'package:shorebird_cli/src/config/config.dart';
@@ -149,9 +150,10 @@ class PatchCommand extends ShorebirdCommand {
       )
       ..addOption(
         CommonArguments.releaseVersionArg.name,
-        help: '''
-The version of the associated release (e.g. "1.0.0").
-If you are building an xcframework or aar, this number needs to match the host app's release version.
+        help:
+            '''
+The version of the release to patch (e.g. "$releaseVersionExample").
+For aar and ios-framework, the --release-version the module was released with.
 To target the latest release (e.g. the release that was most recently updated) use --release-version=latest.''',
       )
       ..addOption(
@@ -320,7 +322,7 @@ NOTE: this is ${styleBold.wrap('not')} recommended. Native code changes cannot b
   /// Help text for the full DEX diff flag.
   static const showDexDiffHelpText = '''
 Print every differing instruction when native changes are detected in an Android patch.
-Without this, the first few differing instructions of the first ten changed methods are shown, string constants are replaced by their length, and a payload such as a switch table or an array initializer is cut after its first few units. Output contains your app's bytecode, including class and method names, and is written to the shorebird.log file support asks you to attach.''';
+Without this, the first few differing instructions of the first ten changed methods or native functions are shown, string constants are replaced by their length, and a payload such as a switch table or an array initializer is cut after its first few units. Output contains your app's bytecode and native instructions, including class, method and function names and, with this flag, string constants, and is written to the shorebird.log file support asks you to attach.''';
 
   /// Warning message for when asset diffs are detected.
   static final allowAssetDiffsHelpText = '''
@@ -576,9 +578,10 @@ NOTE: this is ${styleBold.wrap('not')} recommended. A patch built with different
 
     // Check every platform before building any, so a platform this machine
     // can't patch stops the run before another platform's patch is published.
-    for (final releaseType in releaseTypes) {
-      await _assertCanPatch(_resolvePatcher(releaseType));
-    }
+    await checkEveryPlatform(
+      releaseTypes,
+      (releaseType) => _assertCanPatch(_resolvePatcher(releaseType)),
+    );
 
     // Decided once, so every platform built by this run sends the same key.
     // A build added to an existing patch joins that patch, so it has no key.
@@ -1471,6 +1474,8 @@ NOTE: this is ${styleBold.wrap('not')} recommended. A patch built with different
             revision: release.flutterRevision,
             releaseType: patcher.releaseType,
           );
+        } on CommandError {
+          rethrow;
         } on Exception catch (error, stackTrace) {
           logger
             ..err(
@@ -1652,14 +1657,10 @@ NOTE: this is ${styleBold.wrap('not')} recommended. A patch built with different
       _track ??= _resolveTrack();
     }
 
-    try {
-      await shorebirdValidator.validateFlavors(
-        flavorArg: flavor,
-        releasePlatform: patcher.releaseType.releasePlatform,
-      );
-    } on ValidationFailedException catch (e) {
-      throw PreconditionFailedExit(e);
-    }
+    await assertFlavorIsValid(
+      flavor: flavor,
+      releaseType: patcher.releaseType,
+    );
     _checkedReleaseTypes.add(patcher.releaseType);
   }
 
@@ -1980,6 +1981,8 @@ NOTE: this is ${styleBold.wrap('not')} recommended. A patch built with different
           revision: shorebirdEnv.flutterRevision,
           releaseType: patcher.releaseType,
         );
+      } on CommandError {
+        rethrow;
       } on Exception {
         throw ProcessExit(ExitCode.software.code);
       }
@@ -2004,6 +2007,8 @@ NOTE: this is ${styleBold.wrap('not')} recommended. A patch built with different
       release = await codePushClientWrapper.getRelease(
         appId: appId,
         releaseVersion: releaseVersion,
+        // The version came from the build, not from the user's arguments.
+        notFoundExitCode: ExitCode.software,
       );
     }
 
@@ -2485,6 +2490,7 @@ A patch must be built with the --dart-define values and --target of its release,
 
     patcher
       ..releaseSupplementDirectory = supplementDirectory
+      ..releaseArchive = releaseArchive
       ..preflightReleaseArtifact(releaseArchive);
     final reservation = journal == null
         ? null

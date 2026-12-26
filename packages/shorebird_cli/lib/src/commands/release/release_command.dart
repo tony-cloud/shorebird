@@ -14,7 +14,9 @@ import 'package:shorebird_cli/src/build_history.dart';
 import 'package:shorebird_cli/src/cache.dart';
 import 'package:shorebird_cli/src/code_push_client_wrapper.dart';
 import 'package:shorebird_cli/src/command_error.dart';
+import 'package:shorebird_cli/src/commands/build_preconditions.dart';
 import 'package:shorebird_cli/src/commands/release/release.dart';
+import 'package:shorebird_cli/src/commands/release/release_patch_groups.dart';
 import 'package:shorebird_cli/src/common_arguments.dart';
 import 'package:shorebird_cli/src/config/config.dart';
 import 'package:shorebird_cli/src/engine_config.dart';
@@ -53,10 +55,11 @@ typedef ResolveReleaser = Releaser Function(ReleaseType releaseType);
 /// {@template release_command}
 /// Creates a new app release for the specified platform(s).
 /// {@endtemplate}
-class ReleaseCommand extends ShorebirdCommand {
+class ReleaseCommand extends ShorebirdCommand with ReleasePatchGroups {
   /// {@macro release_command}
   ReleaseCommand({ResolveReleaser? resolveReleaser}) {
     _resolveReleaser = resolveReleaser ?? getReleaser;
+    addPatchGroupOption();
     argParser
       ..addMultiOption(
         CommonArguments.dartDefineArg.name,
@@ -300,6 +303,16 @@ Flutter, it must equal the version of the app that embeds the module.''',
       );
     }
 
+    final groups = patchGroups;
+    if (groups.isNotEmpty && !upload) {
+      usageException('--patch-group requires publishing the release.');
+    }
+    if (groups.isNotEmpty && results['stage-only'] == true) {
+      usageException(
+        'A staged release has no patch groups yet. Pass --patch-group to '
+        'shorebird release-finalize when you activate the draft.',
+      );
+    }
     _assertExportDirIsValid();
 
     final releaseTypes = releaseTypesOrUsageError(
@@ -318,18 +331,22 @@ Flutter, it must equal the version of the app that embeds the module.''',
       loadToolchain: loadToolchainSecurityOrExit,
     );
     _requireProtocol3();
-    final releasers = releaseTypes.map(_resolveReleaser).toList();
+    final byType = {
+      for (final type in releaseTypes) type: _resolveReleaser(type),
+    };
+    final releasers = byType.values;
     _selectedReleasePlatforms = {
       for (final type in releaseTypes) type.releasePlatform.name,
     };
     final profiles = <Releaser, BytecodeProfile?>{};
-    for (final releaser in releasers) {
+    await checkEveryPlatform(releaseTypes, (type) async {
+      final releaser = byType[type]!;
       await releaser.assertPreconditions();
       profiles[releaser] = await assertArgsAreValid(releaser);
       _assertProtocol3Runtime(releaser);
       assertReleaseRuntimeConfiguration(releaser);
-      await _validateFlavors(releaser);
-    }
+      await assertFlavorIsValid(flavor: flavor, releaseType: type);
+    });
     if (shorebirdEnv.getShorebirdYaml()?.aotPatchAppBuildId?.trim().isEmpty ??
         true) {
       usageException(
@@ -654,7 +671,7 @@ Flutter, it must equal the version of the app that embeds the module.''',
     if (pin.value.contains('.')) {
       final installed = shorebirdEnv.installedFlutterVersion;
       if (pin.isPrefix
-          ? installed.startsWith('${pin.value}.')
+          ? pin.newestIn([installed]) != null
           : installed == pin.value) {
         return;
       }
@@ -679,19 +696,6 @@ Flutter, it must equal the version of the app that embeds the module.''',
   String? get buildNumber =>
       results[CommonArguments.buildNumberArg.name] as String?;
 
-  /// Exits with [ExitCode.config] if [flavor] doesn't match the project's
-  /// flavors for [releaser]'s platform.
-  Future<void> _validateFlavors(Releaser releaser) async {
-    try {
-      await shorebirdValidator.validateFlavors(
-        flavorArg: flavor,
-        releasePlatform: releaser.releaseType.releasePlatform,
-      );
-    } on ValidationFailedException catch (e) {
-      throw PreconditionFailedExit(e);
-    }
-  }
-
   Future<void> _installTargetFlutter(Releaser releaser) async {
     final targetFlutterRevision = shorebirdEnv.flutterRevision;
     try {
@@ -699,6 +703,8 @@ Flutter, it must equal the version of the app that embeds the module.''',
         revision: targetFlutterRevision,
         releaseType: releaser.releaseType,
       );
+    } on CommandError {
+      rethrow;
     } on Exception catch (error, stackTrace) {
       logger
         ..err('Unable to install Flutter $targetFlutterRevision.\n$error')
@@ -1276,6 +1282,7 @@ Flutter, it must equal the version of the app that embeds the module.''',
           platform: platform,
           arches: arches,
           hosts: hosts,
+          patchGroups: patchGroups,
           nativeLimit: shorebirdEnv.getShorebirdYaml()?.nativePatchMaxBytes,
           workDirectory: workPath == null ? null : Directory(workPath),
           envelopeFile: envelopePath == null ? null : File(envelopePath),
@@ -1286,6 +1293,13 @@ Flutter, it must equal the version of the app that embeds the module.''',
           'and its finished --final-host distribution to activate this draft.',
         );
       }
+    }
+
+    if (!published && patchGroups.isNotEmpty) {
+      logger.warn(
+        'Patch groups have not been attached. Repeat --patch-group on '
+        'shorebird release-finalize when you activate the draft.',
+      );
     }
 
     logger
