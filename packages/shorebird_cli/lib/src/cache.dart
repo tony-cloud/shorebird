@@ -624,7 +624,8 @@ abstract class CachedArtifact {
       final request = http.Request('GET', currentUri)..followRedirects = false;
       // Check each hop independently. The storage redirect may leave the
       // download host, and a mirror must never receive an LTS credential.
-      if (currentUri.toString().startsWith('$downloadTokenAudience/')) {
+      final audience = flutterDownloadAccess.downloadTokenAudience;
+      if (audience != null && currentUri.toString().startsWith('$audience/')) {
         if (flutterDownloadAccess.token case final token?) {
           request.headers[HttpHeaders.authorizationHeader] = 'Bearer $token';
         }

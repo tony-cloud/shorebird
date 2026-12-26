@@ -38,6 +38,8 @@ void main() {
   group(FlutterDownloadAccess, () {
     const revision = 'lts-revision';
     const line = '3.44-lts';
+    const downloadTokenAudience = 'https://download.shorebird.dev';
+    const authOrigin = 'https://auth.shorebird.dev';
 
     late Auth auth;
     late http.Client httpClient;
@@ -104,7 +106,10 @@ void main() {
       logger = MockShorebirdLogger();
       shorebirdEnv = MockShorebirdEnv();
       shorebirdFlutter = MockShorebirdFlutter();
-      access = FlutterDownloadAccess();
+      access = FlutterDownloadAccess(
+        trustedDownloadOrigin: downloadTokenAudience,
+        trustedAuthOrigin: authOrigin,
+      );
 
       when(() => auth.isAuthenticated).thenReturn(true);
       when(() => auth.isUsingApiKey).thenReturn(false);
@@ -121,7 +126,7 @@ void main() {
       ).thenReturn(productionEnvironment);
       when(
         () => shorebirdEnv.authServiceUri,
-      ).thenReturn(Uri.parse('https://auth.shorebird.dev'));
+      ).thenReturn(Uri.parse(authOrigin));
       when(() => shorebirdEnv.flutterRevision).thenReturn(revision);
       when(
         () => shorebirdFlutter.accessLine(revision: any(named: 'revision')),
@@ -223,6 +228,32 @@ void main() {
         expect(access.isGated(revision), isTrue);
         expect(token(), isNull);
         expectNoMint();
+        verifyNever(() => auth.accessToken());
+      }
+
+      test('runtime overrides alone do not enable LTS exchange', () async {
+        access = FlutterDownloadAccess();
+        await expectNoToken();
+      });
+
+      for (final (download, auth) in [
+        ('', authOrigin),
+        (downloadTokenAudience, ''),
+        ('http://download.example.com', authOrigin),
+        (downloadTokenAudience, 'http://auth.example.com'),
+        ('https://user@download.example.com', authOrigin),
+        (downloadTokenAudience, 'https://auth.example.com/path'),
+        ('https://download.example.com?query', authOrigin),
+        (downloadTokenAudience, 'https://auth.example.com#fragment'),
+      ]) {
+        test('rejects invalid trust pair ($download, $auth)', () async {
+          access = FlutterDownloadAccess(
+            trustedDownloadOrigin: download,
+            trustedAuthOrigin: auth,
+          );
+          mirror(download, auth: auth);
+          await expectNoToken();
+        });
       }
 
       test('gets no token', () async {
@@ -413,6 +444,8 @@ void main() {
       test('gives up, once, on an exchange that is never answered', () async {
         whenMinting().thenAnswer((_) => Completer<http.Response>().future);
         access = FlutterDownloadAccess(
+          trustedDownloadOrigin: downloadTokenAudience,
+          trustedAuthOrigin: authOrigin,
           exchangeTimeout: const Duration(milliseconds: 10),
         );
         await authorize(isInstalled: true);
@@ -427,6 +460,8 @@ void main() {
           () => auth.accessToken(),
         ).thenAnswer((_) => Completer<String>().future);
         access = FlutterDownloadAccess(
+          trustedDownloadOrigin: downloadTokenAudience,
+          trustedAuthOrigin: authOrigin,
           refreshTimeout: const Duration(milliseconds: 10),
         );
         await authorize(isInstalled: true);

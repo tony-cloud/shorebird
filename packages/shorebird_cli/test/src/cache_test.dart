@@ -39,6 +39,7 @@ class _MockPreviewLock extends Mock implements RandomAccessFile {}
 void main() {
   useTempWorkingDirectory();
   group(Cache, () {
+    const downloadTokenAudience = 'https://download.shorebird.dev';
     const shorebirdEngineRevision = 'test-revision';
     const bundletoolUrl =
         'https://github.com/google/bundletool/releases/download/${BundleToolArtifact.version}/bundletool-all-${BundleToolArtifact.version}.jar';
@@ -101,6 +102,9 @@ void main() {
       chmodProcess = MockProcess();
       checksumChecker = MockChecksumChecker();
       flutterDownloadAccess = MockFlutterDownloadAccess();
+      when(
+        () => flutterDownloadAccess.downloadTokenAudience,
+      ).thenReturn(downloadTokenAudience);
       httpClient = MockHttpClient();
       logger = MockShorebirdLogger();
       platform = TestNativePlatform(

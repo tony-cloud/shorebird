@@ -23,9 +23,6 @@ import 'package:shorebird_cli/src/third_party/flutter_tools/lib/flutter_tools.da
 /// and sends as a bearer token to `FLUTTER_STORAGE_BASE_URL`.
 const downloadTokenEnvVar = 'SHOREBIRD_DOWNLOAD_TOKEN';
 
-/// The `audience` of the token exchange that mints a download token.
-const downloadTokenAudience = 'https://download.shorebird.dev';
-
 /// The `subject_token_type` naming an OAuth access token (RFC 8693 section 3).
 const accessTokenType = 'urn:ietf:params:oauth:token-type:access_token';
 
@@ -50,7 +47,24 @@ class FlutterDownloadAccess {
   FlutterDownloadAccess({
     this.exchangeTimeout = const Duration(seconds: 10),
     this.refreshTimeout = const Duration(seconds: 30),
-  });
+    String trustedDownloadOrigin = const String.fromEnvironment(
+      'SHOREBIRD_TRUSTED_LTS_DOWNLOAD_ORIGIN',
+    ),
+    String trustedAuthOrigin = const String.fromEnvironment(
+      'SHOREBIRD_TRUSTED_LTS_AUTH_ORIGIN',
+    ),
+  }) : downloadTokenAudience = _httpsOrigin(trustedDownloadOrigin)?.origin,
+       _authOrigin = _httpsOrigin(trustedAuthOrigin);
+
+  /// The only origin that may receive a download token from this CLI build.
+  final String? downloadTokenAudience;
+  final Uri? _authOrigin;
+
+  static Uri? _httpsOrigin(String value) {
+    final uri = Uri.tryParse(value);
+    if (uri == null || uri.scheme != 'https' || uri.host.isEmpty) return null;
+    return uri.origin == value ? uri : null;
+  }
 
   final _gated = <String>{};
   final _tokens = <String, _DownloadToken>{};
@@ -165,11 +179,12 @@ class FlutterDownloadAccess {
     return auth.isUsingGitHubActionsOidc ? null : 'Run: shorebird login';
   }
 
-  // The fork's downloadUrl is its Maven proxy. Only an explicit all-in-one
-  // origin and the matching hosted auth endpoint opt into LTS token exchange.
+  // Runtime overrides select services. Only the CLI build can grant trust.
   bool get _sendsTokens =>
+      downloadTokenAudience != null &&
+      _authOrigin != null &&
       shorebirdEnv.artifactOrigins.mirrorUrl == downloadTokenAudience &&
-      shorebirdEnv.authServiceUri == Uri.parse('https://auth.shorebird.dev');
+      shorebirdEnv.authServiceUri == _authOrigin;
 
   /// Exchanges the credential the CLI signs in with for a download token
   /// (RFC 8693).
@@ -229,10 +244,10 @@ class FlutterDownloadAccess {
     try {
       response = await httpClient
           .post(
-            shorebird_oauth.tokenEndpointFor(shorebirdEnv.authServiceUri),
+            shorebird_oauth.tokenEndpointFor(_authOrigin!),
             body: {
               'grant_type': tokenExchangeGrantType,
-              'audience': downloadTokenAudience,
+              'audience': downloadTokenAudience!,
               'subject_token_type': auth.isUsingApiKey
                   ? apiKeyTokenType
                   : accessTokenType,
