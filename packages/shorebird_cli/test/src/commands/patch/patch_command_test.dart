@@ -1734,7 +1734,8 @@ void main() {
           );
           verifyZeroInteractions(cache);
           verifyZeroInteractions(codePushClientWrapper);
-          verifyZeroInteractions(patcher);
+          verify(patcher.deleteTemporaryDebugInfo).called(1);
+          verifyNoMoreInteractions(patcher);
         });
       }
 

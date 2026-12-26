@@ -5,13 +5,16 @@ import 'package:checked_yaml/checked_yaml.dart';
 import 'package:json_annotation/json_annotation.dart';
 import 'package:shorebird_cli/src/config/config.dart';
 import 'package:test/test.dart';
+
 import '../helpers.dart';
 
 void main() {
-  final certificate = File(
-    'test/src/selection_v3/fixtures/first-party-tls/ca-values/valid-root.txt',
-  ).readAsStringSync();
   useTempWorkingDirectory();
+  final certificate = File(
+    packagePath(
+      'test/src/selection_v3/fixtures/first-party-tls/ca-values/valid-root.txt',
+    ),
+  ).readAsStringSync();
   group('ShorebirdYaml', () {
     test('round-trips an explicit protocol 3 CA policy', () {
       final yaml = ShorebirdYaml.fromJson({

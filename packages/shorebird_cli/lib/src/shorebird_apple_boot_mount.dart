@@ -94,3 +94,162 @@ bool shorebirdAppleMountsValid(String root, Iterable<String> protectedPaths) {
     return false;
   }
 }
+
+/// A claim to the signed, read-only iOS deployment. It conveys no trust.
+const shorebirdSignedIosLayout = 'shorebird-apple-signed-ios-v1';
+
+const _signedIosIdentity = '__SHOREBIRD_SIGNED_IOS_IDENTITY__';
+const _signedIosRequirement =
+    'anchor apple generic and identifier "org.open-shorebird.signed-ios-cli" '
+    'and certificate leaf[subject.OU] = "43FN6K7B4C" '
+    'and certificate 1[field.1.2.840.113635.100.6.2.6] exists '
+    'and certificate leaf[field.1.2.840.113635.100.6.1.13] exists '
+    'and certificate leaf = H"$_signedIosIdentity"';
+
+/// Recognize partial claims so a missing marker cannot select legacy policy.
+bool shorebirdSignedIosClaimed(String root) {
+  if (RegExp(r'^[0-9A-F]{40}$').hasMatch(_signedIosIdentity)) return true;
+  if (FileSystemEntity.typeSync(
+        p.join(root, '.shorebird-install/signed-ios.json'),
+        followLinks: false,
+      ) !=
+      FileSystemEntityType.notFound) {
+    return true;
+  }
+  for (final relative in [
+    '.shorebird-install/cache-authority.json',
+    'flutter/bin/cache/shorebird/layout',
+  ]) {
+    final file = File(p.join(root, relative));
+    if (file.existsSync() &&
+        file.lengthSync() <= 1024 &&
+        file.readAsStringSync().contains(shorebirdSignedIosLayout)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+// Darwin statfs64. Check the current mount even on cache hits. The only
+// permitted external link is the writable state directory, never a tool.
+const _signedIosMountProbe = r'''
+use strict;
+use Cwd qw(abs_path);
+my ($root, $cli, @paths) = @ARGV;
+my ($mount) = $cli =~ m{\A(/.+)/shorebird\z} or die;
+$> && $< == $> && abs_path($root) eq $root && abs_path($cli) eq $cli or die;
+my $buffer = "\0" x 2168;
+CORE::syscall(345, $mount, $buffer) == 0 or die;
+my $flags = unpack("L", substr($buffer, 64, 4));
+substr($buffer, 72, 5) eq "apfs\0" && ($flags & 0x201001) == 0x1001 &&
+    unpack("Z*", substr($buffer, 88, 1024)) eq $mount or die;
+my @volume = lstat($mount);
+@volume && -d _ or die;
+my $state = "$root/flutter/bin/cache/shorebird/state";
+my @identity = (unpack("H*", substr($buffer, 48, 8)), $volume[0], $volume[1]);
+for my $path ($root, $cli, $state, @paths) {
+    my @info = lstat($path);
+    @info && $info[0] == $volume[0] or die;
+    if ($path eq $state) {
+        -l _ or die;
+        next;
+    }
+    ($path eq $cli ? (-f _ && $info[3] == 1) : (-f _ || -d _)) && abs_path($path) eq $path or die;
+    push @identity, $info[1] if $path eq $cli || $path eq $root;
+}
+my $target = readlink($state);
+defined($target) && abs_path($target) eq $target or die;
+my @owner = lstat($target);
+@owner && -d _ && $owner[4] == $> && ($owner[2] & 07777) == 0700 or die;
+print join(":", @identity, $owner[0], $owner[1]);
+''';
+
+(String, String, Set<String>, RandomAccessFile)? _verifiedSignedIos;
+
+/// Authenticate the launcher before asking it to verify the installation.
+bool shorebirdSignedIosValid(String root, Iterable<String> protectedPaths) {
+  if (Abi.current() != Abi.macosArm64 ||
+      !RegExp(r'^[0-9A-F]{40}$').hasMatch(_signedIosIdentity) ||
+      !p.isAbsolute(root) ||
+      root != p.normalize(root) ||
+      p.basename(root) != 'darwin-arm64' ||
+      !RegExp(r'^[0-9a-f]{64}$').hasMatch(p.basename(p.dirname(root)))) {
+    return false;
+  }
+  final cli = p.join(p.dirname(p.dirname(root)), 'shorebird');
+  final paths = protectedPaths.toSet()..remove(root);
+  if (paths.any(
+    (path) => path != p.normalize(path) || !p.isWithin(root, path),
+  )) {
+    return false;
+  }
+  ProcessResult run(String executable, List<String> arguments) =>
+      Process.runSync(
+        executable,
+        arguments,
+        environment: const {'LC_ALL': 'C'},
+        includeParentEnvironment: false,
+      );
+  String? mountIdentity() {
+    final result = run('/usr/bin/perl', [
+      '-T',
+      '-e',
+      _signedIosMountProbe,
+      '--',
+      root,
+      cli,
+      ...paths,
+    ]);
+    return result.exitCode == 0 ? result.stdout as String : null;
+  }
+
+  try {
+    final identity = mountIdentity();
+    if (identity == null || identity.isEmpty) return false;
+    // Keeping C open pins the verified filesystem. A forced unmount revokes
+    // the descriptor even if a later mount reuses its device number.
+    final cached = _verifiedSignedIos;
+    if (cached != null) {
+      final (previous, stamp, admitted, handle) = cached;
+      _verifiedSignedIos = null;
+      try {
+        if (previous == root && stamp == identity) {
+          handle.setPositionSync(0);
+          if (handle.readByteSync() == -1) return false;
+          if (admitted.containsAll(paths)) {
+            _verifiedSignedIos = cached;
+            return true;
+          }
+          paths.addAll(admitted);
+        }
+      } finally {
+        if (_verifiedSignedIos == null) handle.closeSync();
+      }
+    }
+    final handle = File(cli).openSync();
+    try {
+      final signature = run('/usr/bin/codesign', [
+        '--verify',
+        '--strict',
+        '-R',
+        '=$_signedIosRequirement',
+        cli,
+      ]);
+      if (signature.exitCode != 0) return false;
+      final verified = run(cli, ['--verify-install', root, ...paths]);
+      if (verified.exitCode != 0 ||
+          verified.stdout != '' ||
+          mountIdentity() != identity) {
+        return false;
+      }
+      _verifiedSignedIos = (root, identity, paths, handle);
+      return true;
+    } finally {
+      if (_verifiedSignedIos == null) handle.closeSync();
+    }
+  } on IOException {
+    return false;
+  } on FormatException {
+    return false;
+  }
+}

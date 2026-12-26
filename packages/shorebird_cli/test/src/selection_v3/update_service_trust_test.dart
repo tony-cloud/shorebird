@@ -10,13 +10,17 @@ import 'package:shorebird_code_push_protocol/selection_v3.dart';
 import 'package:test/test.dart';
 import 'package:yaml/yaml.dart';
 
+import '../helpers.dart';
+
 const _fixture = 'test/src/selection_v3/fixtures/first-party-tls';
 const _digest =
     '2ba26538b3675cca7fa83b71b8cd0b482e96732b94b3865119f894d5648c89d0';
 
-String read(String path) => File('$_fixture/$path').readAsStringSync();
+String read(String path) =>
+    File(packagePath('$_fixture/$path')).readAsStringSync();
 
 void main() {
+  useTempWorkingDirectory();
   test('refuses an ambiguous host with an empty hexadecimal suffix', () {
     expect(
       () => validateShorebirdPrivateUpdateBase('https://updates.0x'),

@@ -462,16 +462,42 @@ void _profile(SelectionV3Json value) => requireV3(
   'diversification profile',
 );
 
-void _target(SelectionV3Json value) => requireV3(
-  (value['host_abi_hash'] != null) ==
-      (value['runtime_profile'] == 'interpreter-full'),
-  'scope_mismatch',
-  'runtime host ABI',
-);
+/// Profiles that use the native transport key and artifact byte ceiling.
+bool selectionV3UsesTransportEncryption(Object? runtimeProfile) =>
+    runtimeProfile == 'native-aot' || runtimeProfile == 'ios-aot-link';
+
+/// The signed artifact format for an immutable release runtime profile.
+String selectionV3ArtifactFormat(Object? runtimeProfile) =>
+    switch (runtimeProfile) {
+      'native-aot' => 'native-aot-image-v1',
+      'ios-aot-link' => 'ios-aot-link-vmcode-v1',
+      'interpreter-body' ||
+      'interpreter-structural' ||
+      'interpreter-full' => 'open-aot-vmcode-encrypted-v1',
+      _ => throw const SelectionV3Exception('malformed', 'runtime profile'),
+    };
+
+void _target(SelectionV3Json value) {
+  requireV3(
+    (value['host_abi_hash'] != null) ==
+        (value['runtime_profile'] == 'interpreter-full'),
+    'scope_mismatch',
+    'runtime host ABI',
+  );
+  if (value['runtime_profile'] == 'ios-aot-link') {
+    requireV3(
+      value['platform'] == 'ios' &&
+          value['arch'] == 'aarch64' &&
+          (!value.containsKey('supplement') || value['supplement'] != null),
+      'scope_mismatch',
+      'iOS AOT link target or supplement',
+    );
+  }
+}
 
 void _nativeProfile(SelectionV3Json release, SelectionV3Json target) =>
     requireV3(
-      target['runtime_profile'] != 'native-aot' ||
+      !selectionV3UsesTransportEncryption(target['runtime_profile']) ||
           release['security_profile'] == 'hardened',
       'scope_mismatch',
       'native profile',
@@ -555,16 +581,68 @@ void _encryption(SelectionV3Json value, {required bool native}) => requireV3(
   'artifact encryption',
 );
 
+void _mapping(SelectionV3Json value, {bool? native}) {
+  final target = selectionV3Object(value['target']);
+  if (target['kind'] == 'base') {
+    requireV3(
+      target['patch_number'] == null &&
+          target['artifact_hash'] == null &&
+          target['artifact_key_id'] == null &&
+          target['encryption'] == 'none' &&
+          value['license_type'] == 'free',
+      'scope_mismatch',
+      'invalid BASE mapping',
+    );
+  } else {
+    _malformedUnless(
+      target['patch_number'] != null && target['artifact_hash'] != null,
+      'patch mapping number and hash required',
+    );
+    _encryption(target, native: native ?? target['artifact_key_id'] == null);
+  }
+}
+
+void _descriptor(SelectionV3Json value) {
+  final scope = selectionV3Object(value['scope']);
+  _target(scope);
+  if (scope['runtime_profile'] == 'ios-aot-link') {
+    _mapping(value, native: true);
+  }
+}
+
+void _online(SelectionV3Json value, SelectionV3Json descriptor) {
+  final request = selectionV3Object(value['request']);
+  _question(request);
+  final scope = selectionV3Object(descriptor['scope']);
+  if (request['runtime_profile'] != 'ios-aot-link' &&
+      scope['runtime_profile'] != 'ios-aot-link') {
+    return;
+  }
+  requireV3(
+    scope.entries.every((entry) => request[entry.key] == entry.value),
+    'scope_mismatch',
+    'iOS AOT link descriptor scope',
+  );
+  final delivery = value['delivery'] as SelectionV3Json?;
+  final target = selectionV3Object(descriptor['target']);
+  requireV3(
+    target['kind'] == 'base'
+        ? delivery == null
+        : delivery?['encryption'] != null,
+    'scope_mismatch',
+    'iOS AOT link delivery encryption',
+  );
+}
+
 void _artifact(SelectionV3Json value) {
   final release = selectionV3Object(value['release']);
   _profile(release);
   _target(value);
   _nativeProfile(release, value);
-  final native = value['runtime_profile'] == 'native-aot';
+  final native = selectionV3UsesTransportEncryption(value['runtime_profile']);
   _encryption(value, native: native);
   requireV3(
-    value['format'] ==
-        (native ? 'native-aot-image-v1' : 'open-aot-vmcode-encrypted-v1'),
+    value['format'] == selectionV3ArtifactFormat(value['runtime_profile']),
     'scope_mismatch',
     'artifact format',
   );
@@ -621,7 +699,18 @@ SelectionV3Json validateSelectionV3Body(String kind, Object? input) {
     case 'release':
       _profile(value);
     case 'target':
+    case 'descriptor-scope':
       _target(value);
+    case 'descriptor':
+      _descriptor(value);
+    case 'grant':
+      _descriptor(selectionV3Object(value['descriptor']));
+    case 'assignment-response':
+    case 'online-selection':
+      final grant = selectionV3Object(value['grant']);
+      final descriptor = selectionV3Object(grant['descriptor']);
+      _descriptor(descriptor);
+      if (kind == 'online-selection') _online(value, descriptor);
     case 'update-delegation':
       _delegation(value);
     case 'patch-artifact':
@@ -648,24 +737,7 @@ SelectionV3Json validateSelectionV3Body(String kind, Object? input) {
         'activation arch order or completeness',
       );
     case 'mapping-request':
-      final target = selectionV3Object(value['target']);
-      if (target['kind'] == 'base') {
-        requireV3(
-          target['patch_number'] == null &&
-              target['artifact_hash'] == null &&
-              target['artifact_key_id'] == null &&
-              target['encryption'] == 'none' &&
-              value['license_type'] == 'free',
-          'scope_mismatch',
-          'invalid BASE mapping',
-        );
-      } else {
-        _malformedUnless(
-          target['patch_number'] != null && target['artifact_hash'] != null,
-          'patch mapping number and hash required',
-        );
-        _encryption(target, native: target['artifact_key_id'] == null);
-      }
+      _mapping(value);
   }
   return value;
 }

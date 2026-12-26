@@ -15,8 +15,8 @@ import 'helpers.dart';
 
 String digest(String value) => sha256.convert(utf8.encode(value)).toString();
 
-class _AdmittedAppleEnv extends ShorebirdEnv {
-  const _AdmittedAppleEnv();
+class _ClaimedAppleEnv extends ShorebirdEnv {
+  const _ClaimedAppleEnv();
 
   @override
   bool get hasProtectedMacosInterpreter => true;
@@ -52,9 +52,12 @@ void main() {
     );
     final overrides = {platformRef.overrideWith(() => platform)};
     const env = ShorebirdEnv();
+    final flutter = runScoped(() => env.flutterBinaryFile, values: overrides);
+    expect(flutter.existsSync(), isFalse);
+    expect(flutter.path, p.join(root.path, 'flutter', 'bin', 'flutter'));
     expect(
-      runScoped(() => env.flutterBinaryFile, values: overrides).existsSync(),
-      isFalse,
+      runScoped(() => env.dartBinaryFile.path, values: overrides),
+      p.join(root.path, 'flutter', 'bin', 'dart'),
     );
     file(
       '.shorebird-install/cache-authority.json',
@@ -82,12 +85,16 @@ void main() {
       () => runScoped(() => env.dartBinaryFile, values: overrides),
       invalid,
     );
-    // A successful Apple verification selects the protected launcher even
-    // when the descriptor no longer claims a hardened install.
-    const admitted = _AdmittedAppleEnv();
+    // The launcher checks the installed pins even if the public getter
+    // reports a protected interpreter.
+    const claimed = _ClaimedAppleEnv();
     expect(
-      runScoped(() => admitted.dartBinaryFile.path, values: overrides),
-      p.join(root.path, 'flutter', 'bin', 'dart'),
+      () => runScoped(() => claimed.dartBinaryFile, values: overrides),
+      invalid,
+    );
+    expect(
+      () => runScoped(() => claimed.flutterBinaryFile, values: overrides),
+      invalid,
     );
   });
 

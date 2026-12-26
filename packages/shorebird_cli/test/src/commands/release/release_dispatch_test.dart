@@ -1,12 +1,12 @@
 import 'package:args/command_runner.dart';
-import 'package:shorebird_cli/src/commands/patch/patch_command.dart';
-import 'package:shorebird_cli/src/commands/release/release_command.dart';
-import 'package:shorebird_cli/src/commands/release/release_finalize_command.dart';
-import 'package:shorebird_cli/src/extensions/arg_results.dart';
 import 'package:mocktail/mocktail.dart';
 import 'package:scoped_deps/scoped_deps.dart';
 import 'package:shorebird_cli/src/artifact_builder/artifact_builder.dart';
+import 'package:shorebird_cli/src/commands/patch/patch_command.dart';
+import 'package:shorebird_cli/src/commands/release/release_command.dart';
+import 'package:shorebird_cli/src/commands/release/release_finalize_command.dart';
 import 'package:shorebird_cli/src/commands/release/release_package_verify_command.dart';
+import 'package:shorebird_cli/src/extensions/arg_results.dart';
 import 'package:shorebird_cli/src/json_output.dart';
 import 'package:shorebird_cli/src/logging/logging.dart';
 import 'package:shorebird_cli/src/selection_v3/release_publication.dart';
@@ -56,25 +56,38 @@ class _FinalizePreflight extends ReleaseFinalizeCommand {
 
 void main() {
   useTempWorkingDirectory();
-  for (final (api, auth) in [
-    ('http://127.0.0.1:1234', 'https://auth.example'),
-    ('https://127.0.0.1:1234', 'http://127.0.0.1:1234'),
+  for (final (endpoint, api, auth) in [
+    ('API', 'http://127.0.0.1:1234', 'https://auth.example'),
+    ('authentication service', 'https://api.example', 'http://127.0.0.1:1234'),
   ]) {
-    test('finalization checks HTTPS before resolving the app', () async {
+    test('finalize rejects a plaintext $endpoint before app lookup', () async {
       final env = MockShorebirdEnv();
       final logger = MockShorebirdLogger();
       when(() => env.hostedUri).thenReturn(Uri.parse(api));
       when(() => env.authServiceUri).thenReturn(Uri.parse(auth));
-      final command = _FinalizePreflight();
+      final runner = CommandRunner<int>('shorebird', 'test')
+        ..addCommand(_FinalizePreflight());
       await expectLater(
         runScoped(
-          command.run,
+          () => runner.run([
+            'release-finalize',
+            '--platform=linux',
+            '--release-version=1.0.0+1',
+            '--arch=x86_64',
+            '--patch-group=stable',
+          ]),
           values: {
             shorebirdEnvRef.overrideWith(() => env),
             loggerRef.overrideWith(() => logger),
           },
         ),
-        throwsA(isA<PreconditionFailedExit>()),
+        throwsA(
+          isA<PreconditionFailedExit>().having(
+            (e) => e.failure.message,
+            'message',
+            contains('The publication $endpoint needs an HTTPS URL'),
+          ),
+        ),
       );
     });
   }

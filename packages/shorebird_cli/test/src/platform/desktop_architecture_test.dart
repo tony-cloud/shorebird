@@ -16,6 +16,7 @@ import 'package:shorebird_cli/src/commands/release/windows_releaser.dart';
 import 'package:shorebird_cli/src/logging/logging.dart';
 import 'package:shorebird_cli/src/platform/desktop_architecture.dart';
 import 'package:shorebird_cli/src/platform/platform.dart';
+import 'package:shorebird_cli/src/security_profile.dart';
 import 'package:shorebird_cli/src/shorebird_env.dart';
 import 'package:test/test.dart';
 
@@ -105,6 +106,12 @@ void main() {
             cache: cache,
             platform: TestNativePlatform(operatingSystem: os),
           );
+          final overrides = {
+            loggerRef.overrideWith(MockShorebirdLogger.new),
+            toolchainSecurityRef.overrideWith(
+              () => ToolchainSecurity.legacyToolchain,
+            ),
+          };
           await withAbi(
             arm64,
             () => runScoped(() async {
@@ -128,7 +135,7 @@ void main() {
                     : desktopElfHeader(arm64: true),
               );
               expect(await tool.isValid(), isTrue);
-            }, values: {loggerRef.overrideWith(MockShorebirdLogger.new)}),
+            }, values: overrides),
           );
           withAbi(
             x64,

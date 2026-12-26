@@ -91,6 +91,7 @@ const _shapes = <String, _Shape>{
     'arch': _Enum({"aarch64", "arm", "x86", "x86_64"}),
     'runtime_profile': _Enum({
       "native-aot",
+      'ios-aot-link',
       "interpreter-body",
       "interpreter-structural",
       "interpreter-full",
@@ -151,6 +152,7 @@ const _shapes = <String, _Shape>{
     'arch': _Enum({"aarch64", "arm", "x86", "x86_64"}),
     'runtime_profile': _Enum({
       "native-aot",
+      'ios-aot-link',
       "interpreter-body",
       "interpreter-structural",
       "interpreter-full",
@@ -160,7 +162,11 @@ const _shapes = <String, _Shape>{
     'patch_number': _text12,
     'variant_id': _text13,
     'license_type': _text13,
-    'format': _Enum({"native-aot-image-v1", "open-aot-vmcode-encrypted-v1"}),
+    'format': _Enum({
+      'native-aot-image-v1',
+      'ios-aot-link-vmcode-v1',
+      'open-aot-vmcode-encrypted-v1',
+    }),
     'encryption': _Enum({"transport-aes-256-gcm", "artifact-aes-256-gcm"}),
     'artifact_key_id': _Nullable(_text14),
     'offline_expires_at': _Nullable(_text10),
@@ -176,6 +182,7 @@ const _shapes = <String, _Shape>{
     'arch': _Enum({"aarch64", "arm", "x86", "x86_64"}),
     'runtime_profile': _Enum({
       "native-aot",
+      'ios-aot-link',
       "interpreter-body",
       "interpreter-structural",
       "interpreter-full",
@@ -198,6 +205,7 @@ const _shapes = <String, _Shape>{
     'arch': _Enum({"aarch64", "arm", "x86", "x86_64"}),
     'runtime_profile': _Enum({
       "native-aot",
+      'ios-aot-link',
       "interpreter-body",
       "interpreter-structural",
       "interpreter-full",

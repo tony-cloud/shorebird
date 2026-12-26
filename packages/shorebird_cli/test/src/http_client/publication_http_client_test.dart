@@ -3,7 +3,10 @@ import 'package:http/testing.dart';
 import 'package:shorebird_cli/src/http_client/publication_http_client.dart';
 import 'package:test/test.dart';
 
+import '../helpers.dart';
+
 void main() {
+  useTempWorkingDirectory();
   test(
     'private CA transport is confined to exact first-party HTTPS origins',
     () async {

@@ -15,6 +15,7 @@ import 'package:shorebird_cli/src/artifact_builder/shorebird_tracer.dart';
 import 'package:shorebird_cli/src/cache.dart';
 import 'package:shorebird_cli/src/engine_config.dart';
 import 'package:shorebird_cli/src/executables/executables.dart';
+import 'package:shorebird_cli/src/flutter_download_access.dart';
 import 'package:shorebird_cli/src/logging/logging.dart';
 import 'package:shorebird_cli/src/platform.dart';
 import 'package:shorebird_cli/src/security_profile.dart';
@@ -212,6 +213,63 @@ void main() {
       verifyNoMoreInteractions(child);
     });
 
+    test('rejects an iOS linker outside the protected installation', () async {
+      when(() => canonical.env.hasProtectedIosAotLink).thenReturn(true);
+      final tool = canonical.file('ios_linker', executable: true);
+      canonical.stubResolver('ios-linker', report: canonical.report(tool));
+      await expectLater(
+        canonical.run(resolveManagedIosLinker),
+        throwsA(_failureContaining('protected iOS ARM64 installation')),
+      );
+      canonical.verifyResolver('ios-linker');
+      verifyNoMoreInteractions(child);
+    });
+
+    test('a signed iOS claim requires offline linker verification', () async {
+      when(() => canonical.env.hasProtectedIosAotLink).thenReturn(true);
+      when(() => canonical.env.appleBuildState).thenReturn(
+        Directory(
+          p.join(canonical.flutterRoot.path, 'bin/cache/shorebird/state'),
+        ),
+      );
+      File(p.join(canonical.root.path, '.shorebird-install/signed-ios.json'))
+        ..createSync(recursive: true)
+        ..writeAsStringSync('{}');
+      final tool =
+          File(
+              p.join(
+                canonical.flutterRoot.path,
+                'bin/cache/artifacts/engine/ios-release/ios_linker',
+              ),
+            )
+            ..createSync(recursive: true)
+            ..writeAsStringSync('fake linker');
+      canonical.stubResolver(
+        'ios-linker',
+        report: canonical.report(tool),
+        offline: true,
+      );
+      await expectLater(
+        canonical.run(resolveManagedIosLinker),
+        throwsA(
+          _failureContaining(
+            'signed iOS tool failed installation verification',
+          ),
+        ),
+      );
+      canonical.verifyResolver('ios-linker', offline: true);
+      verifyNoMoreInteractions(child);
+    });
+
+    test('does not resolve an iOS linker for another producer scope', () async {
+      when(() => canonical.env.hasProtectedIosAotLink).thenReturn(false);
+      await expectLater(
+        canonical.run(resolveManagedIosLinker),
+        throwsA(_failureContaining('protected iOS ARM64 toolchain')),
+      );
+      verifyZeroInteractions(child);
+    });
+
     test('rejects a changed compiler snapshot before any host probe', () async {
       final files = {
         'ios-engine': canonical.file('Flutter'),
@@ -309,6 +367,7 @@ class _Distribution {
       ),
       cacheRef.overrideWith(Cache.new),
       engineConfigRef,
+      flutterDownloadAccessRef,
       loggerRef.overrideWith(() => logger),
       platformRef.overrideWith(
         () => TestNativePlatform(

@@ -8,7 +8,10 @@ import 'package:shorebird_cli/src/selection_v3/apple_package.dart';
 import 'package:shorebird_code_push_protocol/selection_v3.dart';
 import 'package:test/test.dart';
 
+import '../helpers.dart';
+
 void main() {
+  useTempWorkingDirectory();
   late Directory temporary;
 
   setUp(() => temporary = Directory.systemTemp.createTempSync());

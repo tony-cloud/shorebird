@@ -55,7 +55,7 @@ void main() {
     });
 
     test(
-      'does not classify flutter_assets binaries as native on Android or Apple',
+      'keeps native checks for Android and Apple binaries in flutter_assets',
       () async {
         final tempDir = createSystemTemp();
 
@@ -73,10 +73,25 @@ void main() {
           patchAab.path,
         );
 
-        expect(androidDiffer.isNativeFilePath(bundledSo), isFalse);
+        expect(androidDiffer.isNativeFilePath(bundledSo), isTrue);
+        expect(
+          androidDiffer.containsPotentiallyBreakingAssetDiffs(
+            androidDiff,
+            excludeFlutterAssets: true,
+          ),
+          isFalse,
+        );
+        expect(
+          androidDiffer.nativeFileSetDiff(androidDiff).changedPaths,
+          {bundledSo},
+        );
         expect(
           androidDiffer.containsPotentiallyBreakingNativeDiffs(androidDiff),
-          isFalse,
+          isTrue,
+        );
+        expect(
+          androidDiffer.assetsFileSetDiff(androidDiff).changedPaths,
+          {bundledSo},
         );
         expect(
           androidDiffer.containsPotentiallyBreakingAssetDiffs(androidDiff),
@@ -99,10 +114,25 @@ void main() {
           patchIpa.path,
         );
 
-        expect(appleDiffer.isNativeFilePath(bundledFramework), isFalse);
+        expect(appleDiffer.isNativeFilePath(bundledFramework), isTrue);
+        expect(
+          appleDiffer.containsPotentiallyBreakingAssetDiffs(
+            appleDiff,
+            excludeFlutterAssets: true,
+          ),
+          isFalse,
+        );
+        expect(
+          appleDiffer.nativeFileSetDiff(appleDiff).changedPaths,
+          {bundledFramework},
+        );
         expect(
           appleDiffer.containsPotentiallyBreakingNativeDiffs(appleDiff),
-          isFalse,
+          isTrue,
+        );
+        expect(
+          appleDiffer.assetsFileSetDiff(appleDiff).changedPaths,
+          {bundledFramework},
         );
         expect(
           appleDiffer.containsPotentiallyBreakingAssetDiffs(appleDiff),

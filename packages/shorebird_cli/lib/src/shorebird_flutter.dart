@@ -552,14 +552,25 @@ class ShorebirdFlutter {
     // Run precache from bin so Flutter does not load that pubspec as an app.
     final sdkBin = p.join(targetDirectory.path, 'bin');
     if (managed && shorebirdEnv.appleBuildState != null) {
-      if (artifacts != null && artifacts.isNotEmpty) {
-        throw const ToolchainSecurityException(
-          'The protected Apple SDK supports only macOS ARM64 builds.',
+      final ios = shorebirdEnv.hasProtectedIosAotLink;
+      if (artifacts != null &&
+          (ios
+              ? artifacts.length != 1 ||
+                    !artifacts.contains(FlutterArtifacts.ios)
+              : artifacts.isNotEmpty)) {
+        throw ToolchainSecurityException(
+          'The protected Apple SDK supports only '
+          '${ios ? 'iOS' : 'macOS'} ARM64 builds.',
         );
       }
       final result = await process.run(
         executable,
-        ['--no-version-check', 'precache', '--macos', '--offline'],
+        [
+          '--no-version-check',
+          'precache',
+          if (ios) '--ios' else '--macos',
+          '--offline',
+        ],
         workingDirectory: sdkBin,
       );
       if (result.exitCode != ExitCode.success.code) {

@@ -418,11 +418,14 @@ void main() {
 
   group(AccountBillingPortalCommand, () {
     final portalUrl = Uri.parse('https://billing.stripe.com/p/session/x');
-    final returnUrl = Uri.parse('https://console.shorebird.dev/account/plan');
+    final returnUrl = Uri.parse('https://operator.example/base/account/plan');
     late AccountBillingPortalCommand command;
 
     setUp(() {
       command = AccountBillingPortalCommand()..testArgResults = argResults;
+      when(
+        () => shorebirdEnv.hostedUri,
+      ).thenReturn(Uri.parse('https://operator.example/base'));
       when(() => argResults['payment-method']).thenReturn(false);
       when(
         () => codePushClientWrapper.createBillingPortalSession(

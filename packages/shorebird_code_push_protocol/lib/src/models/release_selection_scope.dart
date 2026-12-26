@@ -2,7 +2,7 @@ import 'dart:convert';
 
 import 'package:meta/meta.dart';
 
-/// Exact immutable runtime identity bundled in a protocol-2 release.
+/// Immutable runtime identity bundled in a selection protocol 2 or 3 release.
 @immutable
 class ReleaseSelectionScope {
   /// Creates and validates an immutable installed runtime scope.
@@ -14,6 +14,7 @@ class ReleaseSelectionScope {
     required this.baseArtifactHash,
     required this.hostAbiHash,
     required this.runtimeProfile,
+    int selectionProtocol = 2,
   }) {
     if (!RegExp(
           r'^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$',
@@ -28,7 +29,13 @@ class ReleaseSelectionScope {
         }.contains(platform) ||
         !const {'arm', 'aarch64', 'x86', 'x86_64'}.contains(arch) ||
         !RegExp(r'^[0-9a-f]{64}$').hasMatch(baseArtifactHash) ||
+        (selectionProtocol != 2 && selectionProtocol != 3) ||
+        (runtimeProfile == 'ios-aot-link' &&
+            (selectionProtocol != 3 ||
+                platform != 'ios' ||
+                arch != 'aarch64')) ||
         !const {
+          'ios-aot-link',
           'native-aot',
           'interpreter-body',
           'interpreter-structural',
@@ -43,7 +50,10 @@ class ReleaseSelectionScope {
   }
 
   /// Decodes the flat public object without silently merging duplicate keys.
-  factory ReleaseSelectionScope.decode(String source) {
+  factory ReleaseSelectionScope.decode(
+    String source, {
+    int selectionProtocol = 2,
+  }) {
     var offset = 0;
     void whitespace() {
       while (offset < source.length &&
@@ -102,11 +112,17 @@ class ReleaseSelectionScope {
     if (offset != source.length) {
       throw const FormatException('Trailing release scope JSON');
     }
-    return ReleaseSelectionScope.fromJson(fields);
+    return ReleaseSelectionScope.fromJson(
+      fields,
+      selectionProtocol: selectionProtocol,
+    );
   }
 
   /// Rejects missing, extra and incorrectly typed runtime identity fields.
-  factory ReleaseSelectionScope.fromJson(Map<String, dynamic> json) {
+  factory ReleaseSelectionScope.fromJson(
+    Map<String, dynamic> json, {
+    int selectionProtocol = 2,
+  }) {
     const keys = {
       'app_id',
       'release_version',
@@ -122,6 +138,7 @@ class ReleaseSelectionScope {
       );
     }
     return ReleaseSelectionScope(
+      selectionProtocol: selectionProtocol,
       appId: json['app_id'] as String,
       releaseVersion: json['release_version'] as String,
       platform: json['platform'] as String,
@@ -167,15 +184,20 @@ class ReleaseSelectionScope {
     'runtime_profile': runtimeProfile,
   };
 
-  /// Registration body referencing separately uploaded package and supplement.
+  /// Protocol 2 registration body for the uploaded package and supplement.
   Map<String, dynamic> registrationJson({
     required int releaseArtifactId,
     required int? supplementArtifactId,
-  }) => {
-    'base_artifact_hash': baseArtifactHash,
-    'host_abi_hash': hostAbiHash,
-    'runtime_profile': runtimeProfile,
-    'release_artifact_id': releaseArtifactId,
-    'supplement_artifact_id': supplementArtifactId,
-  };
+  }) {
+    if (runtimeProfile == 'ios-aot-link') {
+      throw const FormatException('ios-aot-link requires selection protocol 3');
+    }
+    return {
+      'base_artifact_hash': baseArtifactHash,
+      'host_abi_hash': hostAbiHash,
+      'runtime_profile': runtimeProfile,
+      'release_artifact_id': releaseArtifactId,
+      'supplement_artifact_id': supplementArtifactId,
+    };
+  }
 }
