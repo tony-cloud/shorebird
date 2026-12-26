@@ -323,7 +323,7 @@ class ShorebirdEnv {
     }
 
     final hasClaim =
-        shorebirdSignedIosClaimed(root.path) ||
+        shorebirdSignedAppleClaimed(root.path) ||
         _appleScopes.any(
           (scope) =>
               claims(
@@ -382,9 +382,8 @@ class ShorebirdEnv {
     final digest = fields['catalog_sha256'];
     final local = fields['contract_version'] == '3';
     if (!security.profile.isHardened ||
-        (appleRequired && !_appleScopes.contains(fields['local_scope'])) ||
-        (shorebirdSignedIosClaimed(root.path) &&
-            (!local || fields['local_scope'] != _iosAotLinkScope)) ||
+        (appleRequired &&
+            (!local || !_appleScopes.contains(fields['local_scope']))) ||
         fields['schema'] != 'open-shorebird.dart-sdk-lock' ||
         (!local && fields['contract_version'] != '2') ||
         fields['security_profile'] != security.profile.value ||
@@ -617,26 +616,30 @@ class ShorebirdEnv {
           ])
             p.join(root.path, name),
         ]);
-        if (shorebirdSignedIosClaimed(root.path)) {
+        if (shorebirdSignedAppleClaimed(root.path)) {
+          final image = switch (scopeKind) {
+            _iosAotLinkScope => ShorebirdSignedApple.ios,
+            _appleP4Scope => ShorebirdSignedApple.macos,
+            _ => invalid(),
+          };
           final layout = pinned(
             'flutter/bin/cache/shorebird/layout',
             1024,
             null,
           );
-          pinned('$directory/signed-ios.json', 1024 * 1024, null);
-          if (scopeKind != _iosAotLinkScope ||
-              layout != '$shorebirdSignedIosLayout\n' ||
+          pinned(image.record, 256 * 1024, null);
+          if (layout != '${image.layout}\n' ||
               !RegExp(
                 r'^\{"build_uid":[1-9][0-9]*,'
-                '"layout":"$shorebirdSignedIosLayout",'
+                '"layout":"${image.layout}",'
                 r'"schema_version":1\}$',
               ).hasMatch(authority) ||
-              !shorebirdSignedIosValid(root.path, [
+              !shorebirdSignedAppleValid(root.path, [
                 ...protectedPaths,
                 p.join(root.path, _appleBuildStatePath),
-              ])) {
+              ], image)) {
             throw const ToolchainSecurityException(
-              'The signed iOS installation failed verification. '
+              'The signed Apple installation failed verification. '
               'Select the authenticated read-only image.',
             );
           }

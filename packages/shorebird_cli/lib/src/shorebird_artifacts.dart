@@ -187,8 +187,8 @@ Future<String> _resolveSignedTool(
     _ => fail('the current Dart host is unsupported.'),
   };
   final apple = shorebirdEnv.appleBuildState != null;
-  final signedIos =
-      apple && shorebirdSignedIosClaimed(shorebirdEnv.shorebirdRoot.path);
+  final signedApple =
+      apple && shorebirdSignedAppleClaimed(shorebirdEnv.shorebirdRoot.path);
   final offline = switch (platform.environment['SHOREBIRD_ARTIFACT_OFFLINE']) {
     '1' || 'true' => true,
     _ => false,
@@ -206,7 +206,7 @@ Future<String> _resolveSignedTool(
         '--host',
         host,
         if (target != null) ...['--target', target],
-        if (signedIos || offline) '--offline',
+        if (signedApple || offline) '--offline',
       ],
       runInShell: false,
     );
@@ -269,11 +269,16 @@ Future<String> _resolveSignedTool(
       'ios-analyze-snapshot' when shorebirdEnv.hasProtectedIosAotLink =>
         '$ios/analyze_snapshot_arm64',
       'patch' => 'bin/internal/tools/patch/patch',
-      'macos-full-engine' =>
+      'macos-full-engine'
+          when target == 'arm64' && shorebirdEnv.hasProtectedMacosInterpreter =>
         '$release/FlutterMacOS.xcframework/macos-arm64/'
             'FlutterMacOS.framework/Versions/A/FlutterMacOS',
-      'macos-full-gen-snapshot' => '$release/gen_snapshot_arm64',
-      'analyze-snapshot-macos' => '$release/analyze_snapshot_arm64',
+      'macos-full-gen-snapshot'
+          when target == 'arm64' && shorebirdEnv.hasProtectedMacosInterpreter =>
+        '$release/gen_snapshot_arm64',
+      'analyze-snapshot-macos'
+          when target == 'arm64' && shorebirdEnv.hasProtectedMacosInterpreter =>
+        '$release/analyze_snapshot_arm64',
       'dart-aot-runtime' => 'bin/cache/dart-sdk/bin/dartaotruntime',
       'dart2bytecode' =>
         'bin/cache/dart-sdk/bin/snapshots/dart2bytecode.dart.snapshot',
@@ -285,10 +290,16 @@ Future<String> _resolveSignedTool(
     if (!p.equals(path, p.join(root.path, member))) {
       fail('the resolver path differs from the protected Apple tool path.');
     }
-    if (signedIos) {
-      if (!shorebirdEnv.hasProtectedIosAotLink ||
-          !shorebirdSignedIosValid(shorebirdEnv.shorebirdRoot.path, [path])) {
-        fail('the signed iOS tool failed installation verification.');
+    if (signedApple) {
+      final image = shorebirdEnv.hasProtectedIosAotLink
+          ? ShorebirdSignedApple.ios
+          : shorebirdEnv.hasProtectedMacosInterpreter
+          ? ShorebirdSignedApple.macos
+          : fail('the tool requires a protected Apple scope.');
+      if (!shorebirdSignedAppleValid(shorebirdEnv.shorebirdRoot.path, [
+        path,
+      ], image)) {
+        fail('the signed Apple tool failed installation verification.');
       }
     } else if (!shorebirdAppleMountsValid(shorebirdEnv.shorebirdRoot.path, [
       path,

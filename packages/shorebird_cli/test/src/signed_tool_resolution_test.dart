@@ -61,7 +61,6 @@ void main() {
               _processPath(patch.path),
               ['release', 'patch', 'diff'],
               environment: any(named: 'environment'),
-              runInShell: false,
             ),
           ).thenAnswer((_) async => _success);
         }
@@ -75,7 +74,6 @@ void main() {
               _processPath(p.join(distribution.flutterRoot.path, 'patch')),
               ['release', 'patch', 'diff'],
               environment: any(named: 'environment'),
-              runInShell: false,
             ),
           ).called(1);
         }
@@ -253,11 +251,92 @@ void main() {
         canonical.run(resolveManagedIosLinker),
         throwsA(
           _failureContaining(
-            'signed iOS tool failed installation verification',
+            'signed Apple tool failed installation verification',
           ),
         ),
       );
       canonical.verifyResolver('ios-linker', offline: true);
+      verifyNoMoreInteractions(child);
+    });
+
+    test('a signed macOS claim requires offline engine verification', () async {
+      when(() => canonical.env.hasProtectedIosAotLink).thenReturn(false);
+      when(() => canonical.env.hasProtectedMacosInterpreter).thenReturn(true);
+      when(() => canonical.env.appleBuildState).thenReturn(
+        Directory(
+          p.join(canonical.flutterRoot.path, 'bin/cache/shorebird/state'),
+        ),
+      );
+      File(p.join(canonical.root.path, '.shorebird-install/signed-macos.json'))
+        ..createSync(recursive: true)
+        ..writeAsStringSync('{}');
+      final engine =
+          File(
+              p.join(
+                canonical.flutterRoot.path,
+                'bin/cache/artifacts/engine/darwin-x64-release/'
+                'FlutterMacOS.xcframework/macos-arm64/'
+                'FlutterMacOS.framework/Versions/A/FlutterMacOS',
+              ),
+            )
+            ..createSync(recursive: true)
+            ..writeAsStringSync('fake engine');
+      canonical.stubResolver(
+        'macos-full-engine',
+        target: 'arm64',
+        report: canonical.report(engine),
+        offline: true,
+      );
+      await expectLater(
+        canonical.run(
+          () => resolveShorebirdArtifactPath(
+            ShorebirdArtifact.macosEngineBinary,
+          ),
+        ),
+        throwsA(
+          _failureContaining(
+            'signed Apple tool failed installation verification',
+          ),
+        ),
+      );
+      canonical.verifyResolver(
+        'macos-full-engine',
+        target: 'arm64',
+        offline: true,
+      );
+      verifyNoMoreInteractions(child);
+    });
+
+    test('a macOS interpreter cannot use an x64 analyzer report', () async {
+      when(() => canonical.env.hasProtectedMacosInterpreter).thenReturn(true);
+      when(() => canonical.env.appleBuildState).thenReturn(
+        Directory(
+          p.join(canonical.flutterRoot.path, 'bin/cache/shorebird/state'),
+        ),
+      );
+      final analyzer =
+          File(
+              p.join(
+                canonical.flutterRoot.path,
+                'bin/cache/artifacts/engine/darwin-x64-release/analyze_snapshot_arm64',
+              ),
+            )
+            ..createSync(recursive: true)
+            ..writeAsStringSync('fake analyzer');
+      canonical.stubResolver(
+        'analyze-snapshot-macos',
+        target: 'x64',
+        report: canonical.report(analyzer),
+      );
+      await expectLater(
+        canonical.run(
+          () => resolveShorebirdArtifactPath(
+            ShorebirdArtifact.analyzeSnapshotMacosX64,
+          ),
+        ),
+        throwsA(_failureContaining('tool is unavailable')),
+      );
+      canonical.verifyResolver('analyze-snapshot-macos', target: 'x64');
       verifyNoMoreInteractions(child);
     });
 
@@ -459,7 +538,6 @@ class _Distribution {
         _processPath(flutter.path),
         _resolverArgs(name, offline: offline, target: target),
         environment: any(named: 'environment'),
-        runInShell: false,
       ),
     ).thenAnswer(
       (_) async => ShorebirdProcessResult(
@@ -476,7 +554,6 @@ class _Distribution {
         _processPath(flutter.path),
         _resolverArgs(name, offline: offline, target: target),
         environment: any(named: 'environment'),
-        runInShell: false,
       ),
     ).called(1);
   }
