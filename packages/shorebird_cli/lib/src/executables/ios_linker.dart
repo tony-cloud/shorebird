@@ -5,6 +5,7 @@ import 'package:open_aot_patch_tools/open_aot_patch_tools.dart';
 import 'package:path/path.dart' as p;
 import 'package:scoped_deps/scoped_deps.dart';
 import 'package:shorebird_cli/src/platform.dart';
+import 'package:shorebird_cli/src/shorebird_artifacts.dart';
 import 'package:shorebird_cli/src/shorebird_env.dart';
 import 'package:shorebird_cli/src/shorebird_process.dart';
 
@@ -111,8 +112,16 @@ class IosSnapshotInfo {
 
 /// A wrapper around the `ios_linker` tool (tools/ios_linker).
 class IosLinker {
+  String? _managedPath;
+
+  /// Selects the authenticated executable before a production build or check.
+  Future<void> prepareManaged() async {
+    _managedPath = await resolveManagedIosLinker();
+  }
+
   /// The path the tool is configured with, or null.
   String? get toolPath {
+    if (_managedPath case final path?) return path;
     final value = platform.environment[iosLinkerEnvVar]?.trim();
     return value == null || value.isEmpty ? null : value;
   }

@@ -1,10 +1,14 @@
 import 'dart:io';
 
 import 'package:mason_logger/mason_logger.dart';
+import 'package:pub_semver/pub_semver.dart';
 import 'package:scoped_deps/scoped_deps.dart';
 import 'package:shorebird_cli/src/cache_pruning.dart';
+import 'package:shorebird_cli/src/command_error.dart';
+import 'package:shorebird_cli/src/flutter_download_access.dart';
 import 'package:shorebird_cli/src/flutter_pin.dart';
 import 'package:shorebird_cli/src/flutter_pin_cache.dart';
+import 'package:shorebird_cli/src/flutter_version_constraints.dart';
 import 'package:shorebird_cli/src/json_output.dart';
 import 'package:shorebird_cli/src/logging/logging.dart';
 import 'package:shorebird_cli/src/shorebird_command.dart';
@@ -63,6 +67,14 @@ shorebird.yaml, then the version this Shorebird uses when building with
         hide: true,
         negatable: false,
         help: 'Resolve and install the Flutter before printing its directory.',
+      )
+      ..addFlag(
+        'download-token',
+        hide: true,
+        negatable: false,
+        help:
+            'With --install, print the token a gated Flutter downloads with '
+            'on a second line, if there is one.',
       )
       // For `flutter upgrade` through the flutter shim in a pinned project.
       ..addFlag(
@@ -237,12 +249,20 @@ shorebird.yaml, then the version this Shorebird uses when building with
           revision: revision,
           runPubGet: false,
         );
+      } on CommandError catch (error) {
+        // Reported here, not by the runner: only the path may go to stdout.
+        return reportError(
+          message: error.message,
+          hint: error.hint,
+          code: error.code,
+          exitCode: error.exitCode,
+        );
       } on Exception {
         // installRevision has already said what failed.
         return ExitCode.software.code;
       }
       // So the shims run this Flutter for the pin without starting the CLI.
-      if (!managed && pin != null) {
+      if (!managed && pin != null && !flutterDownloadAccess.isGated(revision)) {
         writeFlutterPinCacheEntry(pin: pin, revision: revision);
       }
     } else if (!shorebirdFlutter.isInstalled(revision: revision)) {
@@ -261,6 +281,21 @@ shorebird.yaml, then the version this Shorebird uses when building with
       emitJsonSuccess({'path': path, 'revision': revision});
     } else {
       output.writeln(path);
+      if (!managed && install && results['download-token'] == true) {
+        // Read outside the override: inside it, shorebirdEnv is the override.
+        final targetEnv = shorebirdEnv.copyWith(
+          flutterRevisionOverride: revision,
+        );
+        final token = runScoped(
+          () => flutterDownloadAccess.token,
+          values: {shorebirdEnvRef.overrideWith(() => targetEnv)},
+        );
+        // Straight to stdout: LoggingStdout copies what it writes to the
+        // CLI's log file.
+        if (token != null) {
+          (output is LoggingStdout ? output.baseStdOut : output).writeln(token);
+        }
+      }
     }
     return ExitCode.success.code;
   }
@@ -288,7 +323,12 @@ shorebird.yaml, then the version this Shorebird uses when building with
         exitCode: ExitCode.software.code,
       );
     }
-    if (resolved == null || versions.isEmpty) {
+    // The newest stock version: an LTS build isn't an upgrade from one.
+    // getVersions lists oldest first.
+    final newest = versions
+        .where((version) => Version.parse(version).ltsLine == null)
+        .lastOrNull;
+    if (resolved == null || newest == null) {
       final fromYaml = pin.source == FlutterPinSource.flag
           ? ''
           : ' (${pin.sourceDescription})';
@@ -299,8 +339,6 @@ shorebird.yaml, then the version this Shorebird uses when building with
         exitCode: ExitCode.software.code,
       );
     }
-    // getVersions lists oldest first.
-    final newest = versions.last;
     if (isJsonMode) {
       emitJsonSuccess({'version': resolved.version, 'newest_version': newest});
     } else {
@@ -341,12 +379,9 @@ shorebird.yaml, then the version this Shorebird uses when building with
       final versions = fetched
           ? await shorebirdFlutter.getVersions()
           : await shorebirdFlutter.getInstalledVersions();
-      // Both list oldest first.
-      final matching = (versions ?? const <String>[]).where(
-        (v) => v.startsWith('$version.'),
-      );
-      if (matching.isEmpty) return null;
-      version = matching.last;
+      final newest = pin.newestIn(versions ?? const []);
+      if (newest == null) return null;
+      version = newest;
     }
     final revision = fetched
         ? await shorebirdFlutter.resolveFlutterRevision(version)

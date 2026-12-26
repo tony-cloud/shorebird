@@ -77,6 +77,21 @@ Future<String> resolvePatchExecutable() async {
   return _resolveSignedTool('patch');
 }
 
+/// Resolves the linker only from the protected iOS production catalog.
+Future<String> resolveManagedIosLinker() async {
+  if (toolchainSecurity.profile != SecurityProfile.hardened ||
+      toolchainSecurity.developmentExceptions ||
+      !shorebirdEnv.hasProtectedIosAotLink ||
+      platform.environment.containsKey('SHOREBIRD_IOS_LINKER')) {
+    throw const CacheUpdateFailure(
+      'ios-aot-link requires the protected iOS ARM64 toolchain. '
+      'Unset SHOREBIRD_IOS_LINKER.',
+      retryable: false,
+    );
+  }
+  return _resolveSignedTool('ios-linker');
+}
+
 /// Resolves [artifact] before the CLI executes it or passes it to a tool.
 Future<String> resolveShorebirdArtifactPath(ShorebirdArtifact artifact) async {
   if (!toolchainSecurity.profile.isHardened) {
@@ -171,6 +186,9 @@ Future<String> _resolveSignedTool(
     Abi.windowsX64 => 'windows-x64',
     _ => fail('the current Dart host is unsupported.'),
   };
+  final apple = shorebirdEnv.appleBuildState != null;
+  final signedApple =
+      apple && shorebirdSignedAppleClaimed(shorebirdEnv.shorebirdRoot.path);
   final offline = switch (platform.environment['SHOREBIRD_ARTIFACT_OFFLINE']) {
     '1' || 'true' => true,
     _ => false,
@@ -188,7 +206,7 @@ Future<String> _resolveSignedTool(
         '--host',
         host,
         if (target != null) ...['--target', target],
-        if (offline) '--offline',
+        if (signedApple || offline) '--offline',
       ],
       runInShell: false,
     );
@@ -232,19 +250,35 @@ Future<String> _resolveSignedTool(
 
   final flutterRoot = shorebirdEnv.flutterDirectory;
   final file = File(path);
-  final apple = shorebirdEnv.appleBuildState != null;
+  if (name == 'ios-linker' && (!apple || host != 'darwin-arm64')) {
+    fail('the linker must come from the protected iOS ARM64 installation.');
+  }
   final root = apple && name == 'patch'
       ? shorebirdEnv.shorebirdRoot
       : flutterRoot;
   if (apple) {
     const release = 'bin/cache/artifacts/engine/darwin-x64-release';
+    const ios = 'bin/cache/artifacts/engine/ios-release';
     final member = switch (name) {
+      'ios-linker' when shorebirdEnv.hasProtectedIosAotLink =>
+        '$ios/ios_linker',
+      'ios-engine' when shorebirdEnv.hasProtectedIosAotLink =>
+        '$ios/Flutter.xcframework/ios-arm64/Flutter.framework/Flutter',
+      'ios-gen-snapshot' when shorebirdEnv.hasProtectedIosAotLink =>
+        '$ios/gen_snapshot_arm64',
+      'ios-analyze-snapshot' when shorebirdEnv.hasProtectedIosAotLink =>
+        '$ios/analyze_snapshot_arm64',
       'patch' => 'bin/internal/tools/patch/patch',
-      'macos-full-engine' =>
+      'macos-full-engine'
+          when target == 'arm64' && shorebirdEnv.hasProtectedMacosInterpreter =>
         '$release/FlutterMacOS.xcframework/macos-arm64/'
             'FlutterMacOS.framework/Versions/A/FlutterMacOS',
-      'macos-full-gen-snapshot' => '$release/gen_snapshot_arm64',
-      'analyze-snapshot-macos' => '$release/analyze_snapshot_arm64',
+      'macos-full-gen-snapshot'
+          when target == 'arm64' && shorebirdEnv.hasProtectedMacosInterpreter =>
+        '$release/gen_snapshot_arm64',
+      'analyze-snapshot-macos'
+          when target == 'arm64' && shorebirdEnv.hasProtectedMacosInterpreter =>
+        '$release/analyze_snapshot_arm64',
       'dart-aot-runtime' => 'bin/cache/dart-sdk/bin/dartaotruntime',
       'dart2bytecode' =>
         'bin/cache/dart-sdk/bin/snapshots/dart2bytecode.dart.snapshot',
@@ -256,7 +290,20 @@ Future<String> _resolveSignedTool(
     if (!p.equals(path, p.join(root.path, member))) {
       fail('the resolver path differs from the protected Apple tool path.');
     }
-    if (!shorebirdAppleMountsValid(shorebirdEnv.shorebirdRoot.path, [path])) {
+    if (signedApple) {
+      final image = shorebirdEnv.hasProtectedIosAotLink
+          ? ShorebirdSignedApple.ios
+          : shorebirdEnv.hasProtectedMacosInterpreter
+          ? ShorebirdSignedApple.macos
+          : fail('the tool requires a protected Apple scope.');
+      if (!shorebirdSignedAppleValid(shorebirdEnv.shorebirdRoot.path, [
+        path,
+      ], image)) {
+        fail('the signed Apple tool failed installation verification.');
+      }
+    } else if (!shorebirdAppleMountsValid(shorebirdEnv.shorebirdRoot.path, [
+      path,
+    ])) {
       fail('the protected Apple tool must be on the boot Data volume.');
     }
   }

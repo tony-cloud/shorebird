@@ -156,7 +156,6 @@ class MacosPatcher extends Patcher
     final buildArgs = [
       ...argResults.forwardedArgs,
       ...extraBuildArgs,
-      ...buildNameAndNumberArgsFromReleaseVersion(releaseVersion),
     ];
 
     final macosBuildResult = await withInterpreterBaselineBuild(
@@ -243,9 +242,12 @@ class MacosPatcher extends Patcher
     // are written elsewhere, so it is deleted afterwards.
     final releaseAppDirectory = Directory.systemTemp.createTempSync();
     try {
-      await ditto.extract(
-        source: releaseArtifact.path,
-        destination: releaseAppDirectory.path,
+      await extractReleaseArtifact(
+        zipFile: releaseArtifact,
+        outputDirectory: releaseAppDirectory,
+        releaseType: releaseType,
+        progress: unzipProgress,
+        useDitto: true,
       );
       unzipProgress.complete();
 

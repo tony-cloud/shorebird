@@ -7,6 +7,8 @@ import 'package:collection/collection.dart';
 import 'package:crypto/crypto.dart';
 import 'package:mason_logger/mason_logger.dart';
 import 'package:meta/meta.dart';
+import 'package:open_aot_patch_tools/open_aot_patch_tools.dart'
+    show runtimeModeIosAotLink;
 import 'package:path/path.dart' as p;
 import 'package:scoped_deps/scoped_deps.dart';
 import 'package:shorebird_cli/src/api_error_exit.dart';
@@ -23,6 +25,7 @@ import 'package:shorebird_cli/src/cache.dart';
 import 'package:shorebird_cli/src/code_push_client_wrapper.dart';
 import 'package:shorebird_cli/src/code_signer.dart';
 import 'package:shorebird_cli/src/command_error.dart';
+import 'package:shorebird_cli/src/commands/build_preconditions.dart';
 import 'package:shorebird_cli/src/commands/patch/patch.dart';
 import 'package:shorebird_cli/src/common_arguments.dart';
 import 'package:shorebird_cli/src/config/config.dart';
@@ -35,6 +38,7 @@ import 'package:shorebird_cli/src/extensions/version.dart';
 import 'package:shorebird_cli/src/flutter_build_options.dart';
 import 'package:shorebird_cli/src/formatters/formatters.dart';
 import 'package:shorebird_cli/src/interactive_mode.dart';
+import 'package:shorebird_cli/src/ios_aot_link.dart';
 import 'package:shorebird_cli/src/json_output.dart';
 import 'package:shorebird_cli/src/logging/logging.dart';
 import 'package:shorebird_cli/src/metadata/metadata.dart';
@@ -149,9 +153,10 @@ class PatchCommand extends ShorebirdCommand {
       )
       ..addOption(
         CommonArguments.releaseVersionArg.name,
-        help: '''
-The version of the associated release (e.g. "1.0.0").
-If you are building an xcframework or aar, this number needs to match the host app's release version.
+        help:
+            '''
+The version of the release to patch (e.g. "$releaseVersionExample").
+For aar and ios-framework, the --release-version the module was released with.
 To target the latest release (e.g. the release that was most recently updated) use --release-version=latest.''',
       )
       ..addOption(
@@ -320,7 +325,7 @@ NOTE: this is ${styleBold.wrap('not')} recommended. Native code changes cannot b
   /// Help text for the full DEX diff flag.
   static const showDexDiffHelpText = '''
 Print every differing instruction when native changes are detected in an Android patch.
-Without this, the first few differing instructions of the first ten changed methods are shown, string constants are replaced by their length, and a payload such as a switch table or an array initializer is cut after its first few units. Output contains your app's bytecode, including class and method names, and is written to the shorebird.log file support asks you to attach.''';
+Without this, the first few differing instructions of the first ten changed methods or native functions are shown, string constants are replaced by their length, and a payload such as a switch table or an array initializer is cut after its first few units. Output contains your app's bytecode and native instructions, including class, method and function names and, with this flag, string constants, and is written to the shorebird.log file support asks you to attach.''';
 
   /// Warning message for when asset diffs are detected.
   static final allowAssetDiffsHelpText = '''
@@ -576,9 +581,10 @@ NOTE: this is ${styleBold.wrap('not')} recommended. A patch built with different
 
     // Check every platform before building any, so a platform this machine
     // can't patch stops the run before another platform's patch is published.
-    for (final releaseType in releaseTypes) {
-      await _assertCanPatch(_resolvePatcher(releaseType));
-    }
+    await checkEveryPlatform(
+      releaseTypes,
+      (releaseType) => _assertCanPatch(_resolvePatcher(releaseType)),
+    );
 
     // Decided once, so every platform built by this run sends the same key.
     // A build added to an existing patch joins that patch, so it has no key.
@@ -1205,7 +1211,6 @@ NOTE: this is ${styleBold.wrap('not')} recommended. A patch built with different
   /// Returns what was published, or `null` on `--dry-run`.
   @visibleForTesting
   Future<PublishedPatch?> createPatch(Patcher patcher) async {
-    await _assertCanPatch(patcher);
     try {
       final staged = await _stagePatch(patcher);
       if (staged == null) return null;
@@ -1320,14 +1325,18 @@ NOTE: this is ${styleBold.wrap('not')} recommended. A patch built with different
         );
         final runtimeOverride =
             platform.environment['SHOREBIRD_IOS_PATCH_RUNTIME_MODE'];
+        final mode = shorebirdEnv.getShorebirdYaml()?.aotPatchRuntimeMode;
+        final aotLink =
+            release.selectionProtocol == 3 &&
+            patcher.releaseType == ReleaseType.ios &&
+            mode == runtimeModeIosAotLink;
         if (!native &&
             (!const {
                   ReleaseType.ios,
                   ReleaseType.iosFramework,
                   ReleaseType.macos,
                 }.contains(patcher.releaseType) ||
-                shorebirdEnv.getShorebirdYaml()?.aotPatchRuntimeMode !=
-                    'dart-bytecode-interpreter' ||
+                (!aotLink && mode != 'dart-bytecode-interpreter') ||
                 const {
                   '1',
                   'true',
@@ -1337,24 +1346,25 @@ NOTE: this is ${styleBold.wrap('not')} recommended. A patch built with different
                 ) ||
                 (runtimeOverride != null &&
                     runtimeOverride.trim().isNotEmpty &&
-                    runtimeOverride.trim() != 'dart-bytecode-interpreter'))) {
+                    runtimeOverride.trim() != mode))) {
           usageException(
             'Patch publication requires the released '
-            'Apple interpreter profile.',
+            'Apple runtime profile.',
           );
         }
-        if (native) {
+        if (native || aotLink) {
           final yaml = shorebirdEnv.getShorebirdYaml()!;
-          if (!const <String?>{
-                null,
-                'native-aot',
-              }.contains(yaml.aotPatchRuntimeMode) ||
+          if ((native &&
+                  !const <String?>{
+                    null,
+                    'native-aot',
+                  }.contains(yaml.aotPatchRuntimeMode)) ||
               yaml.aotPatchLicenseType == null ||
               !RegExp(
                 r'^[a-z][a-z0-9_-]{0,63}$',
               ).hasMatch(yaml.aotPatchLicenseType!)) {
             usageException(
-              'Native patches require native-aot policy '
+              'Native and linked iOS patches require a matching runtime '
               'and a canonical aot_patch_license_type.',
             );
           }
@@ -1471,6 +1481,8 @@ NOTE: this is ${styleBold.wrap('not')} recommended. A patch built with different
             revision: release.flutterRevision,
             releaseType: patcher.releaseType,
           );
+        } on CommandError {
+          rethrow;
         } on Exception catch (error, stackTrace) {
           logger
             ..err(
@@ -1652,14 +1664,10 @@ NOTE: this is ${styleBold.wrap('not')} recommended. A patch built with different
       _track ??= _resolveTrack();
     }
 
-    try {
-      await shorebirdValidator.validateFlavors(
-        flavorArg: flavor,
-        releasePlatform: patcher.releaseType.releasePlatform,
-      );
-    } on ValidationFailedException catch (e) {
-      throw PreconditionFailedExit(e);
-    }
+    await assertFlavorIsValid(
+      flavor: flavor,
+      releaseType: patcher.releaseType,
+    );
     _checkedReleaseTypes.add(patcher.releaseType);
   }
 
@@ -1798,7 +1806,19 @@ NOTE: this is ${styleBold.wrap('not')} recommended. A patch built with different
     final releasePlatform = patcher.releaseType.releasePlatform.name;
     final toolchain = loadToolchainSecurityOrExit();
     if (!toolchain.profile.isHardened) return;
-    final selectedProtocol = shorebirdEnv.getShorebirdYaml()?.selectionProtocol;
+    final yaml = shorebirdEnv.getShorebirdYaml();
+    if (yaml?.aotPatchRuntimeMode == runtimeModeIosAotLink) {
+      final problem = productionAotLinkProblem(yaml!, results.rest);
+      if (problem != null) usageException(problem);
+      if (patcher.releaseType != ReleaseType.ios ||
+          toolchain.profile != SecurityProfile.hardened ||
+          results.flagPresent('obfuscate')) {
+        usageException(
+          'ios-aot-link requires a hardened iOS app without obfuscation.',
+        );
+      }
+    }
+    final selectedProtocol = yaml?.selectionProtocol;
     if (selectedProtocol != null && selectedProtocol != 3) {
       usageException('Hardened patches require selection_protocol: 3.');
     }
@@ -1980,6 +2000,8 @@ NOTE: this is ${styleBold.wrap('not')} recommended. A patch built with different
           revision: shorebirdEnv.flutterRevision,
           releaseType: patcher.releaseType,
         );
+      } on CommandError {
+        rethrow;
       } on Exception {
         throw ProcessExit(ExitCode.software.code);
       }
@@ -2004,6 +2026,8 @@ NOTE: this is ${styleBold.wrap('not')} recommended. A patch built with different
       release = await codePushClientWrapper.getRelease(
         appId: appId,
         releaseVersion: releaseVersion,
+        // The version came from the build, not from the user's arguments.
+        notFoundExitCode: ExitCode.software,
       );
     }
 
@@ -2485,6 +2509,7 @@ A patch must be built with the --dart-define values and --target of its release,
 
     patcher
       ..releaseSupplementDirectory = supplementDirectory
+      ..releaseArchive = releaseArchive
       ..preflightReleaseArtifact(releaseArchive);
     final reservation = journal == null
         ? null

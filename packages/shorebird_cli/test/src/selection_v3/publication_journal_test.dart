@@ -6,7 +6,10 @@ import 'package:shorebird_code_push_client/shorebird_code_push_client.dart';
 import 'package:shorebird_code_push_protocol/selection_v3.dart';
 import 'package:test/test.dart';
 
+import '../helpers.dart';
+
 void main() {
+  useTempWorkingDirectory();
   late Directory temporary;
   late Directory directory;
   const binding = <String, Object?>{

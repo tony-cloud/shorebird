@@ -5,7 +5,10 @@ enum ReleaseStatus {
   draft._('draft'),
 
   /// All platform artifacts have been uploaded for this release.
-  active._('active');
+  active._('active'),
+
+  /// The platform was published and later deactivated.
+  inactive._('inactive');
 
   const ReleaseStatus._(this.value);
 

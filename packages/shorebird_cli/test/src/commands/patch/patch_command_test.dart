@@ -248,8 +248,10 @@ void main() {
     }
 
     setUpAll(() {
+      registerFallbackValue(ExitCode.success);
       registerFallbackValue(FakeCreateBuildRunRequest());
       registerFallbackValue(CreatePatchMetadata.forTest());
+      registerFallbackValue(const CreatePatchResponse(id: 1, number: 1));
       registerFallbackValue(DeploymentTrack.stable);
       registerFallbackValue(ReleaseType.android);
       registerFallbackValue(FakeDiffStatus());
@@ -287,6 +289,7 @@ void main() {
         () => codePushClientWrapper.getRelease(
           appId: any(named: 'appId'),
           releaseVersion: any(named: 'releaseVersion'),
+          notFoundExitCode: any(named: 'notFoundExitCode'),
         ),
       ).thenAnswer((_) async => versionedRelease);
       when(
@@ -393,6 +396,7 @@ void main() {
         () => codePushClientWrapper.getRelease(
           appId: any(named: 'appId'),
           releaseVersion: any(named: 'releaseVersion'),
+          notFoundExitCode: any(named: 'notFoundExitCode'),
         ),
       ).thenAnswer((_) async => release);
       when(
@@ -673,6 +677,11 @@ void main() {
             );
 
             verify(() => patcher.assertPreconditions()).called(1);
+            verify(
+              () => logger.info(
+                'Stopped while checking ios. Nothing was built or published.',
+              ),
+            ).called(1);
             verifyNever(
               () => patcher.buildPatchArtifact(
                 releaseVersion: any(named: 'releaseVersion'),
@@ -846,6 +855,7 @@ void main() {
           () => codePushClientWrapper.getRelease(
             appId: any(named: 'appId'),
             releaseVersion: any(named: 'releaseVersion'),
+            notFoundExitCode: any(named: 'notFoundExitCode'),
           ),
         ).thenAnswer((_) async => twoPlatformRelease);
         when(
@@ -1230,6 +1240,7 @@ void main() {
             () => codePushClientWrapper.getRelease(
               appId: any(named: 'appId'),
               releaseVersion: any(named: 'releaseVersion'),
+              notFoundExitCode: any(named: 'notFoundExitCode'),
             ),
           ).thenAnswer(
             (_) async => calls++ == 0 ? twoPlatformRelease : olderRelease,
@@ -1723,7 +1734,8 @@ void main() {
           );
           verifyZeroInteractions(cache);
           verifyZeroInteractions(codePushClientWrapper);
-          verifyZeroInteractions(patcher);
+          verify(patcher.deleteTemporaryDebugInfo).called(1);
+          verifyNoMoreInteractions(patcher);
         });
       }
 
@@ -1841,6 +1853,7 @@ void main() {
               () => codePushClientWrapper.getRelease(
                 appId: any(named: 'appId'),
                 releaseVersion: any(named: 'releaseVersion'),
+                notFoundExitCode: any(named: 'notFoundExitCode'),
               ),
             ).thenAnswer(
               (_) async => Release(
@@ -2036,6 +2049,7 @@ To have signatures checked, remove `patch_verification` from shorebird.yaml (or 
             () => codePushClientWrapper.getRelease(
               appId: any(named: 'appId'),
               releaseVersion: any(named: 'releaseVersion'),
+              notFoundExitCode: any(named: 'notFoundExitCode'),
             ),
           ).thenAnswer(
             (_) async => Release(
@@ -2108,6 +2122,7 @@ To have signatures checked, remove `patch_verification` from shorebird.yaml (or 
             () => codePushClientWrapper.getRelease(
               appId: any(named: 'appId'),
               releaseVersion: any(named: 'releaseVersion'),
+              notFoundExitCode: any(named: 'notFoundExitCode'),
             ),
           ).thenAnswer(
             (_) async => Release(
@@ -2294,6 +2309,7 @@ A patch cannot change the Flutter version a release was built with. To fix this,
             () => codePushClientWrapper.getRelease(
               appId: any(named: 'appId'),
               releaseVersion: any(named: 'releaseVersion'),
+              notFoundExitCode: any(named: 'notFoundExitCode'),
             ),
           ).thenAnswer((_) async => release);
         }
@@ -2377,6 +2393,7 @@ A patch cannot change the Flutter version a release was built with. To fix this,
             () => codePushClientWrapper.getRelease(
               appId: any(named: 'appId'),
               releaseVersion: any(named: 'releaseVersion'),
+              notFoundExitCode: any(named: 'notFoundExitCode'),
             ),
           ).thenAnswer((_) async => signedRelease);
         });
@@ -3268,6 +3285,28 @@ A patch cannot change the Flutter version a release was built with. To fix this,
             expect(supplementDirectory.existsSync(), isFalse);
           });
 
+          test('gives the patch build the release artifact', () async {
+            await runWithOverrides(() => command.createPatch(patcher));
+
+            final releaseArtifact =
+                verify(
+                      () => patcher.createPatchArtifacts(
+                        appId: appId,
+                        releaseId: release.id,
+                        releaseArtifact: captureAny(named: 'releaseArtifact'),
+                        supplementDirectory: any(named: 'supplementDirectory'),
+                        releaseVersion: release.version,
+                      ),
+                    ).captured.single
+                    as File;
+            verifyInOrder([
+              () => patcher.releaseArchive = releaseArtifact,
+              () => patcher.buildPatchArtifact(
+                releaseVersion: any(named: 'releaseVersion'),
+              ),
+            ]);
+          });
+
           test('gives the patch build the extracted supplement', () async {
             await runWithOverrides(() => command.createPatch(patcher));
 
@@ -4020,6 +4059,7 @@ A patch cannot change the Flutter version a release was built with. To fix this,
           () => codePushClientWrapper.getRelease(
             appId: any(named: 'appId'),
             releaseVersion: any(named: 'releaseVersion'),
+            notFoundExitCode: any(named: 'notFoundExitCode'),
           ),
         ).thenAnswer(
           (_) async => Release(
@@ -4142,6 +4182,7 @@ A patch cannot change the Flutter version a release was built with. To fix this,
           () => codePushClientWrapper.getRelease(
             appId: any(named: 'appId'),
             releaseVersion: any(named: 'releaseVersion'),
+            notFoundExitCode: any(named: 'notFoundExitCode'),
           ),
         ).thenThrow(ProcessExit(ExitCode.software.code));
 
@@ -4582,6 +4623,23 @@ A patch cannot change the Flutter version a release was built with. To fix this,
             ),
           ),
         ).called(1);
+      });
+
+      test('reports why an install was refused, as it was', () async {
+        final refusal = CommandError(
+          message: 'No access.',
+          exitCode: ExitCode.noPerm,
+        );
+        when(
+          () => shorebirdFlutter.installRevisionForBuild(
+            revision: any(named: 'revision'),
+            releaseType: any(named: 'releaseType'),
+          ),
+        ).thenThrow(refusal);
+        await expectLater(
+          () => runWithOverrides(command.run),
+          throwsA(same(refusal)),
+        );
       });
     });
 
@@ -5180,6 +5238,21 @@ A patch cannot change the Flutter version a release was built with. To fix this,
           when(() => shorebirdEnv.canAcceptUserInput).thenReturn(false);
         });
 
+        test(
+          'looks up the guessed version as one the user did not type',
+          () async {
+            await runWithOverrides(() => command.createPatch(patcher));
+
+            verify(
+              () => codePushClientWrapper.getRelease(
+                appId: appId,
+                releaseVersion: releaseVersion,
+                notFoundExitCode: ExitCode.software,
+              ),
+            ).called(1);
+          },
+        );
+
         test('warns, then builds the patch again with the release settings '
             'even on the same Flutter', () async {
           await runWithOverrides(() => command.createPatch(patcher));
@@ -5248,6 +5321,7 @@ A patch cannot change the Flutter version a release was built with. To fix this,
               () => codePushClientWrapper.getRelease(
                 appId: any(named: 'appId'),
                 releaseVersion: any(named: 'releaseVersion'),
+                notFoundExitCode: any(named: 'notFoundExitCode'),
               ),
             ).thenAnswer(
               (_) async => Release(
@@ -5352,6 +5426,7 @@ A patch cannot change the Flutter version a release was built with. To fix this,
               () => codePushClientWrapper.getRelease(
                 appId: any(named: 'appId'),
                 releaseVersion: any(named: 'releaseVersion'),
+                notFoundExitCode: any(named: 'notFoundExitCode'),
               ),
             ).thenAnswer(
               (_) async => Release(
@@ -5631,7 +5706,6 @@ A patch cannot change the Flutter version a release was built with. To fix this,
       }
 
       setUpAll(() {
-        registerFallbackValue(patchToAddTo);
         registerFallbackValue(ReleasePlatform.windows);
       });
 
@@ -5667,6 +5741,7 @@ A patch cannot change the Flutter version a release was built with. To fix this,
           () => codePushClientWrapper.getRelease(
             appId: any(named: 'appId'),
             releaseVersion: any(named: 'releaseVersion'),
+            notFoundExitCode: any(named: 'notFoundExitCode'),
           ),
         ).thenAnswer((_) async => windowsRelease);
         stubPatches([existingPatch()]);
@@ -6044,6 +6119,7 @@ A patch cannot change the Flutter version a release was built with. To fix this,
           () => codePushClientWrapper.getRelease(
             appId: any(named: 'appId'),
             releaseVersion: any(named: 'releaseVersion'),
+            notFoundExitCode: any(named: 'notFoundExitCode'),
           ),
         ).thenAnswer(
           (_) async => Release(
@@ -6086,6 +6162,7 @@ A patch cannot change the Flutter version a release was built with. To fix this,
           () => codePushClientWrapper.getRelease(
             appId: any(named: 'appId'),
             releaseVersion: any(named: 'releaseVersion'),
+            notFoundExitCode: any(named: 'notFoundExitCode'),
           ),
         ).thenAnswer(
           (_) async => Release(
@@ -6848,6 +6925,7 @@ Valid platforms: aar, android, ios, ios-framework, linux, macos, windows''',
           () => codePushClientWrapper.getRelease(
             appId: any(named: 'appId'),
             releaseVersion: any(named: 'releaseVersion'),
+            notFoundExitCode: any(named: 'notFoundExitCode'),
           ),
         ).thenAnswer((_) async => r);
         when(

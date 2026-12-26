@@ -18,6 +18,79 @@ void main() {
     'action': action,
   };
 
+  group('release activation', () {
+    const common = {
+      'version': 3,
+      'request_id': requestId,
+      'platform': 'android',
+      'arches': ['aarch64'],
+      'status': 'active',
+    };
+    const groups = ['stable', 'beta'];
+    Future<SelectionV3Json> activate({
+      List<String>? requested,
+      List<String>? echoed,
+    }) async {
+      final input = {
+        ...common,
+        'expected_generation': '12',
+        'expected_delegation_sha256': digest,
+        'patch_groups': ?requested,
+      };
+      final client = CodePushClient(
+        hostedUri: Uri.parse('https://patches.example.test/team'),
+        httpClient: MockClient((request) async {
+          expect(request.method, 'PATCH');
+          expect(request.url.path, '/team/api/v1/apps/app-id/releases/7');
+          expect(request.body, encodeSelectionV3Json(input));
+          return http.Response(
+            jsonEncode({
+              ...common,
+              'generation': '12',
+              'delegation_sha256': digest,
+              'patch_groups': ?echoed,
+            }),
+            200,
+          );
+        }),
+      );
+      addTearDown(client.close);
+      return client.activateV3Release(
+        appId: 'app-id',
+        releaseId: 7,
+        body: input,
+      );
+    }
+
+    test('omits patch groups for existing publishers', () async {
+      expect(await activate(), isNot(contains('patch_groups')));
+    });
+
+    test('attaches groups with the authority and architecture set', () async {
+      final result = await activate(requested: groups, echoed: groups);
+      expect(result['patch_groups'], groups);
+    });
+
+    test('refuses missing, reordered and unsolicited memberships', () async {
+      for (final result in [
+        () => activate(requested: groups),
+        () => activate(requested: groups, echoed: ['beta', 'stable']),
+        () => activate(echoed: groups),
+      ]) {
+        await expectLater(
+          result(),
+          throwsA(
+            isA<SelectionV3Exception>().having(
+              (error) => error.code,
+              'code',
+              'scope_mismatch',
+            ),
+          ),
+        );
+      }
+    });
+  });
+
   for (final action in SelectionV3PatchAction.values) {
     test('posts the authority-qualified ${action.name} request', () async {
       final input = body(action.name);

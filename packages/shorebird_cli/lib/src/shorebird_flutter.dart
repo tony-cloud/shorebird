@@ -10,8 +10,10 @@ import 'package:scoped_deps/scoped_deps.dart';
 import 'package:shorebird_cli/src/artifact_builder/legacy_flutter_jar.dart';
 import 'package:shorebird_cli/src/artifact_builder/shorebird_tracer.dart';
 import 'package:shorebird_cli/src/cache_pruning.dart';
+import 'package:shorebird_cli/src/command_error.dart';
 import 'package:shorebird_cli/src/executables/executables.dart';
 import 'package:shorebird_cli/src/extensions/version.dart';
+import 'package:shorebird_cli/src/flutter_download_access.dart';
 import 'package:shorebird_cli/src/flutter_pin_cache.dart';
 import 'package:shorebird_cli/src/flutter_version_constraints.dart';
 import 'package:shorebird_cli/src/logging/logging.dart';
@@ -550,14 +552,25 @@ class ShorebirdFlutter {
     // Run precache from bin so Flutter does not load that pubspec as an app.
     final sdkBin = p.join(targetDirectory.path, 'bin');
     if (managed && shorebirdEnv.appleBuildState != null) {
-      if (artifacts != null && artifacts.isNotEmpty) {
-        throw const ToolchainSecurityException(
-          'The protected Apple SDK supports only macOS ARM64 builds.',
+      final ios = shorebirdEnv.hasProtectedIosAotLink;
+      if (artifacts != null &&
+          (ios
+              ? artifacts.length != 1 ||
+                    !artifacts.contains(FlutterArtifacts.ios)
+              : artifacts.isNotEmpty)) {
+        throw ToolchainSecurityException(
+          'The protected Apple SDK supports only '
+          '${ios ? 'iOS' : 'macOS'} ARM64 builds.',
         );
       }
       final result = await process.run(
         executable,
-        ['--no-version-check', 'precache', '--macos', '--offline'],
+        [
+          '--no-version-check',
+          'precache',
+          if (ios) '--ios' else '--macos',
+          '--offline',
+        ],
         workingDirectory: sdkBin,
       );
       if (result.exitCode != ExitCode.success.code) {
@@ -611,6 +624,12 @@ class ShorebirdFlutter {
         (!protectedAndroid || precached.length == wantedEntries.length) &&
         precached.containsAll(wantedEntries)) {
       if (!managed) {
+        // Its builds download more (Gradle fetches the engine's jars), so a
+        // gated Flutter needs its token here too.
+        await flutterDownloadAccess.authorize(
+          revision: revision,
+          isInstalled: true,
+        );
         await _ensureStableBranch(targetDirectory, revision: revision);
         markUsed(targetDirectory);
       }
@@ -639,6 +658,15 @@ class ShorebirdFlutter {
       );
     } else if (!managed) {
       await _ensureStableBranch(targetDirectory, revision: revision);
+    }
+
+    // The checkout says whether it is gated. Its source is public, so only
+    // what is downloaded from here on needs access.
+    if (!managed) {
+      await flutterDownloadAccess.authorize(
+        revision: revision,
+        isInstalled: false,
+      );
     }
 
     final precacheProgress = logger.progress(
@@ -1252,18 +1280,70 @@ class ShorebirdFlutter {
           ? shorebirdEnv.installedFlutterVersion
           : null;
     }
-    final result = await git.forEachRef(
-      contains: flutterRevision,
+    final directory = await _gitDirectory();
+    Future<String> refs({String? contains, String? pointsAt}) => git.forEachRef(
+      contains: contains,
+      pointsAt: pointsAt,
       format: '%(refname:short)',
       pattern: 'refs/remotes/origin/flutter_release/*',
-      directory: await _gitDirectory(),
+      directory: directory,
     );
+    // The branch whose head it is first: an LTS build cut on top of an
+    // earlier one contains that one's commit too.
+    var result = await refs(pointsAt: flutterRevision);
+    if (result.isEmpty) result = await refs(contains: flutterRevision);
 
-    return LineSplitter.split(result)
-        .map((e) => e.replaceFirst('origin/flutter_release/', ''))
-        .toList()
-        .firstOrNull;
+    final versions = LineSplitter.split(
+      result,
+    ).map((e) => e.replaceFirst('origin/flutter_release/', '')).toList();
+    // An LTS branch also contains the stock commits it is cut from.
+    return versions
+            .where((version) => tryParseVersion(version)?.ltsLine == null)
+            .firstOrNull ??
+        versions.firstOrNull;
   }
+
+  /// The gated line installed Flutter [revision] is a build of, such as
+  /// `3.44-lts`, or null for one anyone may download.
+  ///
+  /// Read from the `access_line` in its checkout, which is also what has its
+  /// engine published where only accounts with access can download it. Not
+  /// from its version: branches move, and may name a build only later.
+  ///
+  /// Throws a [CommandError] for an `access_line` it can't read: taken for a
+  /// stock Flutter, its downloads would be refused with no reason given.
+  String? accessLine({required String revision}) {
+    final template = File(
+      p.join(
+        installDirectory(revision: revision).path,
+        'shorebird',
+        'ci',
+        'artifacts_manifest.template.yaml',
+      ),
+    );
+    if (!template.existsSync()) return null;
+    final text = template.readAsStringSync();
+    final line = _accessLinePattern.firstMatch(text)?[1];
+    if (line == null && _accessLineKeyPattern.hasMatch(text)) {
+      throw CommandError(
+        message: "Couldn't read access_line in ${template.path}.",
+        exitCode: ExitCode.software,
+      );
+    }
+    return line;
+  }
+
+  /// A top-level `access_line`, matched as text: the template has
+  /// placeholders, so it isn't YAML yet.
+  static final _accessLinePattern = RegExp(
+    r'''^access_line:[ \t]*["']?(\d+\.\d+-[a-z]+)["']?[ \t]*(?:#.*)?\r?$''',
+    multiLine: true,
+  );
+
+  static final _accessLineKeyPattern = RegExp(
+    r'''^["']?access_line["']?[ \t]*:''',
+    multiLine: true,
+  );
 
   /// Pattern for a valid git hash (4-40 hex characters).
   /// Git allows short hashes as long as they're unambiguous.
@@ -1444,9 +1524,10 @@ class ShorebirdFlutter {
   /// Get the list of Flutter versions for the given [revision], oldest
   /// first.
   ///
-  /// Only full releases (`X.Y.Z`) are listed. Branches with a suffix, such as
-  /// side versions (`3.47.9-sb.1`), release candidates (`3.38.10-rc`) or
-  /// upstream pre-releases, stay usable by name with `--flutter-version` but
+  /// Only full releases (`X.Y.Z`) and Flutter LTS builds (`X.Y.Z-lts.N`) are
+  /// listed. Branches with another suffix, such as side versions
+  /// (`3.47.9-sb.1`), release candidates (`3.38.10-rc`) or upstream
+  /// pre-releases, stay usable by name with `--flutter-version` but
   /// aren't offered here. Versions are sorted by version number, not by name,
   /// so `3.47.10` comes after `3.47.9`.
   Future<List<String>> getVersions({String? revision}) async {
@@ -1467,12 +1548,12 @@ class ShorebirdFlutter {
     final versions = <Version>[];
     for (final line in LineSplitter.split(result)) {
       final name = line.replaceFirst('origin/flutter_release/', '');
-      if (!_fullReleasePattern.hasMatch(name)) continue;
+      if (!_listedVersionPattern.hasMatch(name)) continue;
       versions.add(Version.parse(name));
     }
     versions.sort();
     return versions.map((v) => v.toString()).toList();
   }
 
-  static final _fullReleasePattern = RegExp(r'^\d+\.\d+\.\d+$');
+  static final _listedVersionPattern = RegExp(r'^\d+\.\d+\.\d+(-lts\.\d+)?$');
 }

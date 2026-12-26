@@ -49,10 +49,12 @@ import '../../mocks.dart';
 class _FakeReleaseManifest extends Fake implements ReleaseManifest {}
 
 void main() {
-  const caFixtures = 'test/src/selection_v3/fixtures/first-party-tls/ca-values';
+  useTempWorkingDirectory();
+  final caFixtures = packagePath(
+    'test/src/selection_v3/fixtures/first-party-tls/ca-values',
+  );
   final validCa = File('$caFixtures/valid-root.txt').readAsStringSync();
   final invalidCa = File('$caFixtures/self-issued-leaf.txt').readAsStringSync();
-  useTempWorkingDirectory();
   group(ReleaseCommand, () {
     const appId = 'test-app-id';
     const appDisplayName = 'Test App';
@@ -312,6 +314,7 @@ void main() {
           platform: any(named: 'platform'),
           status: any(named: 'status'),
           metadata: any(named: 'metadata'),
+          patchGroups: any(named: 'patchGroups'),
         ),
       ).thenAnswer((_) async {});
 
@@ -1187,11 +1190,49 @@ void main() {
                   ..testRunner = usageRunner();
 
             await expectUsageError(
-              'Protocol 3 requires a supported native or Apple interpreter host',
+              'Protocol 3 requires a supported native, Apple interpreter '
+              'or iOS AOT link host',
             );
             verify(releaser.assertArgsAreValid).called(1);
             verifyZeroInteractions(shorebirdProcess);
             verifyNever(android.buildReleaseArtifacts);
+          },
+        );
+
+        test(
+          'admits the linked iOS app through the stock trust check',
+          () async {
+            platformEnvironment!.remove(androidSigningCertEnvironmentVariable);
+            when(() => argResults['platforms']).thenReturn(['ios']);
+            when(() => argResults['codesign']).thenReturn(true);
+            when(() => releaser.releaseType).thenReturn(ReleaseType.ios);
+            when(() => shorebirdEnv.getShorebirdYaml()).thenReturn(
+              const ShorebirdYaml(
+                appId: appId,
+                baseUrl: 'https://updates.example.com',
+                selectionProtocol: 3,
+                aotPatchAppBuildId: releaseVersion,
+                aotPatchRuntimeMode: 'ios-aot-link',
+              ),
+            );
+            when(
+              () => shorebirdProcess.run(
+                'flutter',
+                trustOnlyArguments,
+                environment: any(named: 'environment'),
+                runInShell: false,
+              ),
+            ).thenAnswer(
+              (_) async => const ShorebirdProcessResult(
+                exitCode: 1,
+                stdout: '',
+                stderr: 'linked application reached trust verification',
+              ),
+            );
+            await expectRefused(
+              'linked application reached trust verification',
+            );
+            verifyNever(releaser.buildReleaseArtifacts);
           },
         );
 
@@ -1597,6 +1638,34 @@ $extra
             });
           }
 
+          test(
+            'accepts an installed build of the requested LTS line',
+            () async {
+              pin('3.44-lts');
+              when(
+                () => shorebirdEnv.installedFlutterVersion,
+              ).thenReturn('3.44.9-lts.2');
+              await runWithOverrides(command.run);
+              verify(() => releaser.buildReleaseArtifacts()).called(1);
+              verifyNever(shorebirdFlutter.fetchRemoteRefs);
+            },
+          );
+
+          for (final (line, installed) in [
+            ('3.44', '3.44.9-lts.2'),
+            ('3.44-lts', '3.44.9'),
+          ]) {
+            test('rejects $line with installed Flutter $installed', () async {
+              pin(line);
+              when(
+                () => shorebirdEnv.installedFlutterVersion,
+              ).thenReturn(installed);
+              await expectUsageError('does not match the installed toolchain');
+              verifyNever(releaser.buildReleaseArtifacts);
+              verifyNever(shorebirdFlutter.fetchRemoteRefs);
+            });
+          }
+
           for (final value in ['3.23', '3.22.1', 'abcdef123456']) {
             test(
               'rejects a different Flutter $value before building',
@@ -1839,6 +1908,7 @@ $extra
       expect(exitCode, equals(ExitCode.success.code));
 
       verifyInOrder([
+        () => releaser.publicationSelectionProtocol = 3,
         releaser.assertPreconditions,
         releaser.assertArgsAreValid,
         () => shorebirdValidator.validateFlavors(
@@ -1846,7 +1916,6 @@ $extra
           releasePlatform: ReleasePlatform.android,
         ),
         () => codePushClientWrapper.getApp(appId: appId),
-        () => releaser.publicationSelectionProtocol = 3,
         () => releaser.crashReportingEnabled = false,
         () => logger.info(
           'Building $artifactDisplayName with Flutter $flutterRevision',
@@ -1936,6 +2005,143 @@ $extra
         ).existsSync(),
         isFalse,
       );
+    });
+
+    test(
+      'requires patch groups at finalization for a staged release',
+      () async {
+        when(() => argResults['patch-group']).thenReturn(['stable']);
+        await expectLater(
+          runWithOverrides(command.run),
+          throwsA(
+            isA<UsageException>().having(
+              (error) => error.message,
+              'message',
+              contains('shorebird release-finalize'),
+            ),
+          ),
+        );
+        verifyNever(releaser.buildReleaseArtifacts);
+      },
+    );
+
+    group('when releasing more than one platform', () {
+      late Releaser linuxReleaser;
+
+      setUp(() {
+        linuxReleaser = MockReleaser();
+        when(() => linuxReleaser.releaseType).thenReturn(ReleaseType.linux);
+        when(
+          () => linuxReleaser.minimumFlutterVersion,
+        ).thenReturn(Version(0, 0, 0));
+        when(() => linuxReleaser.useObfuscation).thenReturn(false);
+        when(linuxReleaser.assertPreconditions).thenAnswer((_) async {});
+        when(linuxReleaser.assertArgsAreValid).thenAnswer((_) async {});
+        when(() => argResults['platforms']).thenReturn(['android', 'linux']);
+        command =
+            ReleaseCommand(
+                resolveReleaser: (type) =>
+                    type == ReleaseType.linux ? linuxReleaser : releaser,
+              )
+              ..testArgResults = argResults
+              ..testRunner = usageRunner();
+      });
+
+      void verifyNothingBuiltOrPublished() {
+        verify(releaser.assertPreconditions).called(1);
+        verifyNever(releaser.buildReleaseArtifacts);
+        verifyNever(linuxReleaser.buildReleaseArtifacts);
+        verifyNever(
+          () => codePushClientWrapper.createRelease(
+            appId: any(named: 'appId'),
+            version: any(named: 'version'),
+            flutterRevision: any(named: 'flutterRevision'),
+            flutterVersion: any(named: 'flutterVersion'),
+            platform: any(named: 'platform'),
+            selectionProtocol: 3,
+          ),
+        );
+      }
+
+      test('builds none when a later one fails its preconditions', () async {
+        when(
+          linuxReleaser.assertPreconditions,
+        ).thenThrow(ProcessExit(ExitCode.unavailable.code));
+
+        await expectLater(
+          () => runWithOverrides(command.run),
+          exitsWithCode(ExitCode.unavailable),
+        );
+
+        verifyNothingBuiltOrPublished();
+        verify(
+          () => logger.info(
+            'Stopped while checking linux. Nothing was built or published.',
+          ),
+        ).called(1);
+      });
+
+      test('builds none when a later one rejects its arguments', () async {
+        when(
+          linuxReleaser.assertArgsAreValid,
+        ).thenThrow(ProcessExit(ExitCode.usage.code));
+
+        await expectLater(
+          () => runWithOverrides(command.run),
+          exitsWithCode(ExitCode.usage),
+        );
+
+        verifyNothingBuiltOrPublished();
+      });
+
+      test('builds none when a later one fails flavor validation', () async {
+        when(
+          () => shorebirdValidator.validateFlavors(
+            flavorArg: any(named: 'flavorArg'),
+            releasePlatform: ReleasePlatform.linux,
+          ),
+        ).thenThrow(ValidationFailedException());
+
+        await expectLater(
+          () => runWithOverrides(command.run),
+          exitsWithCode(ExitCode.config),
+        );
+
+        verifyNothingBuiltOrPublished();
+      });
+
+      test('checks each once, before building the first', () async {
+        when(
+          releaser.buildReleaseArtifacts,
+        ).thenThrow(ProcessExit(ExitCode.software.code));
+
+        await expectLater(
+          () => runWithOverrides(command.run),
+          exitsWithCode(ExitCode.software),
+        );
+
+        Future<void> validateFlavors(ReleasePlatform platform) =>
+            shorebirdValidator.validateFlavors(
+              flavorArg: any(named: 'flavorArg'),
+              releasePlatform: platform,
+            );
+        verifyInOrder([
+          releaser.assertPreconditions,
+          releaser.assertArgsAreValid,
+          () => validateFlavors(ReleasePlatform.android),
+          linuxReleaser.assertPreconditions,
+          linuxReleaser.assertArgsAreValid,
+          () => validateFlavors(ReleasePlatform.linux),
+          releaser.buildReleaseArtifacts,
+        ]);
+        // verifyInOrder consumed the one call each got.
+        verifyNever(releaser.assertPreconditions);
+        verifyNever(releaser.assertArgsAreValid);
+        verifyNever(() => validateFlavors(ReleasePlatform.android));
+        verifyNever(linuxReleaser.assertPreconditions);
+        verifyNever(linuxReleaser.assertArgsAreValid);
+        verifyNever(() => validateFlavors(ReleasePlatform.linux));
+      });
     });
 
     group('when crash reporting is enabled on the app', () {
@@ -2552,6 +2758,48 @@ $extra
 
       setUp(() {
         when(() => argResults['upload']).thenReturn(false);
+      });
+
+      test('rejects patch groups without publishing', () async {
+        when(() => argResults['patch-group']).thenReturn(['stable']);
+        await expectLater(
+          runWithOverrides(command.run),
+          throwsA(
+            isA<UsageException>().having(
+              (error) => error.message,
+              'message',
+              contains('--patch-group requires publishing'),
+            ),
+          ),
+        );
+      });
+
+      test('rejects blank and excess patch groups', () async {
+        when(() => argResults['patch-group']).thenReturn(['  ']);
+        await expectLater(
+          runWithOverrides(command.run),
+          throwsA(
+            isA<UsageException>().having(
+              (error) => error.message,
+              'message',
+              contains('--patch-group cannot be empty'),
+            ),
+          ),
+        );
+
+        when(
+          () => argResults['patch-group'],
+        ).thenReturn(List.generate(11, (index) => 'group-$index'));
+        await expectLater(
+          runWithOverrides(command.run),
+          throwsA(
+            isA<UsageException>().having(
+              (error) => error.message,
+              'message',
+              contains('at most 10 groups'),
+            ),
+          ),
+        );
       });
 
       test('writes the manifest instead of publishing', () async {

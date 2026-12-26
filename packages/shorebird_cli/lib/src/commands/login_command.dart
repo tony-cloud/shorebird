@@ -107,7 +107,7 @@ class LoginCommand extends ShorebirdCommand {
         await auth.login(prompt: prompt);
       }
     } on UserNotFoundException {
-      final consoleUri = ShorebirdWebConsole.uri('');
+      final consoleUri = ShorebirdWebConsole.baseUri;
       logger
         ..err('We could not find a Shorebird account for this login.')
         ..info(

@@ -16,11 +16,17 @@ import 'package:shorebird_code_push_protocol/shorebird_code_push_protocol.dart';
 import 'package:test/test.dart';
 import 'package:yaml/yaml.dart';
 
-const _protocolFixtures =
-    '../shorebird_code_push_protocol/test/fixtures/selection-v3';
-const _tlsFixtures = 'test/src/selection_v3/fixtures/first-party-tls';
-const _operatorAuthorityFixture =
-    'test/src/selection_v3/fixtures/operator-authority.json';
+import '../helpers.dart';
+
+final _protocolFixtures = packagePath(
+  '../shorebird_code_push_protocol/test/fixtures/selection-v3',
+);
+final _tlsFixtures = packagePath(
+  'test/src/selection_v3/fixtures/first-party-tls',
+);
+final _operatorAuthorityFixture = packagePath(
+  'test/src/selection_v3/fixtures/operator-authority.json',
+);
 
 List<int> _readProtocolBytes(String relativePath) =>
     File('$_protocolFixtures/$relativePath').readAsBytesSync();
@@ -156,6 +162,7 @@ void _expectClosedOrAccept(void Function() action, {required String reason}) {
 }
 
 void main() {
+  useTempWorkingDirectory();
   group('selection_v3 audit bug regressions', () {
     test('selectionV3Object and selectionV3Objects throw SelectionV3Exception '
         'instead of TypeError on non-object or non-list inputs', () {

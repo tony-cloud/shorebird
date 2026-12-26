@@ -50,7 +50,7 @@ Plan _plan({
   billingInterval: billingInterval,
   billingIntervalCount: billingIntervalCount,
   subscriberSince: null,
-  appOverageCentsPerApp: 2000,
+  appOverageCentsPerApp: 400,
   patchOverageEnabled: true,
   appOverageEnabled: false,
   overageSpendCapCents: overageSpendCapCents,
@@ -92,11 +92,7 @@ void main() {
     when(() => shorebirdEnv.canAcceptUserInput).thenReturn(true);
     when(() => browser.canOpen).thenReturn(true);
     when(() => browser.open(any())).thenAnswer((_) async => true);
-    when(
-      () => shorebirdValidator.validatePreconditions(
-        checkUserIsAuthenticated: any(named: 'checkUserIsAuthenticated'),
-      ),
-    ).thenAnswer((_) async {});
+    stubValidatePreconditions(shorebirdValidator, signInOnly: true);
     when(
       () => codePushClientWrapper.getPlan(),
     ).thenAnswer((_) async => _plan());
@@ -107,11 +103,11 @@ void main() {
   });
 
   void stubFailedSignIn(UserNotAuthorizedException exception) {
-    when(
-      () => shorebirdValidator.validatePreconditions(
-        checkUserIsAuthenticated: any(named: 'checkUserIsAuthenticated'),
-      ),
-    ).thenThrow(exception);
+    stubValidatePreconditions(
+      shorebirdValidator,
+      signInOnly: true,
+      throws: exception,
+    );
   }
 
   group(AccountBillingCommand, () {
@@ -154,7 +150,7 @@ void main() {
         () => logger.info('Period:             2026-12-01 to 2027-01-01'),
         () => logger.info('Patch overage:      on'),
         () => logger.info(
-          r'App overage:        off ($20.00 per extra app each month)',
+          r'App overage:        off ($4.00 per extra app each month)',
         ),
         () => logger.info(r'Overage spend cap:  $500.00 each month'),
       ]);
@@ -173,7 +169,7 @@ void main() {
       verify(() => logger.info('Plan:               Pro, billed daily'));
       verify(
         () => logger.info(
-          'App overage:        off (20.00 EUR per extra app each month)',
+          'App overage:        off (4.00 EUR per extra app each month)',
         ),
       );
       verify(() => logger.info('Overage spend cap:  none'));
@@ -422,11 +418,14 @@ void main() {
 
   group(AccountBillingPortalCommand, () {
     final portalUrl = Uri.parse('https://billing.stripe.com/p/session/x');
-    final returnUrl = Uri.parse('https://console.shorebird.dev/account/plan');
+    final returnUrl = Uri.parse('https://operator.example/base/account/plan');
     late AccountBillingPortalCommand command;
 
     setUp(() {
       command = AccountBillingPortalCommand()..testArgResults = argResults;
+      when(
+        () => shorebirdEnv.hostedUri,
+      ).thenReturn(Uri.parse('https://operator.example/base'));
       when(() => argResults['payment-method']).thenReturn(false);
       when(
         () => codePushClientWrapper.createBillingPortalSession(

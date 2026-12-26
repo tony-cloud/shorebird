@@ -67,6 +67,16 @@ downloading CI artifacts manually, run the root
 missing checksum sidecars before publishing the directory behind
 `SHOREBIRD_ARTIFACT_BASE_URL`.
 
+### Flutter LTS downloads
+
+The CLI skips LTS token exchange by default. To enable it, pass both
+`-DSHOREBIRD_TRUSTED_LTS_DOWNLOAD_ORIGIN=<download-origin>` and
+`-DSHOREBIRD_TRUSTED_LTS_AUTH_ORIGIN=<auth-origin>` to the Dart compiler when
+building the CLI. Use canonical HTTPS origins without a trailing slash, path,
+query, fragment, or credentials. At runtime, set `SHOREBIRD_DOWNLOAD_URL` and
+`AUTH_SERVICE_URL` to those same origins. Changing a mirror alone cannot
+authorize token exchange.
+
 ## Platform Patch Routes
 
 | Platform | Patch route |

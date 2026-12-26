@@ -16,6 +16,32 @@ void main() {
     hostAbiHash: '22' * 32,
     runtimeProfile: 'interpreter-full',
   );
+  test('never posts iOS AOT link to the protocol 2 scope route', () async {
+    final mixed = ReleaseSelectionScope(
+      selectionProtocol: 3,
+      appId: scope.appId,
+      releaseVersion: scope.releaseVersion,
+      platform: 'ios',
+      arch: 'aarch64',
+      baseArtifactHash: scope.baseArtifactHash,
+      hostAbiHash: null,
+      runtimeProfile: 'ios-aot-link',
+    );
+    final client = CodePushClient(
+      httpClient: MockClient((_) async => fail('Protocol 2 request sent')),
+    );
+    await expectLater(
+      client.registerReleaseSelectionScope(
+        appId: mixed.appId,
+        releaseId: 7,
+        scope: mixed,
+        releaseArtifactId: 101,
+        supplementArtifactId: 102,
+      ),
+      throwsFormatException,
+    );
+  });
+
   test(
     'scope registration uses exact wire body and surfaces immutable conflict',
     () async {

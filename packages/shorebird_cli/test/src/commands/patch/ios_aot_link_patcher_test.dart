@@ -21,6 +21,9 @@ import 'package:shorebird_cli/src/platform.dart' as cli_platform;
 import 'package:shorebird_cli/src/platform/platform.dart';
 import 'package:shorebird_cli/src/shorebird_env.dart';
 import 'package:shorebird_cli/src/third_party/flutter_tools/lib/flutter_tools.dart';
+import 'package:shorebird_code_push_protocol/selection_v3.dart';
+import 'package:shorebird_code_push_protocol/shorebird_code_push_protocol.dart'
+    show ReleaseSelectionScope;
 import 'package:test/test.dart';
 
 import '../../fakes.dart';
@@ -250,6 +253,33 @@ void main() {
       );
     });
 
+    void admitLinkedRelease({String base = 'diffbase'}) {
+      final scope = ReleaseSelectionScope(
+        selectionProtocol: 3,
+        appId: '11111111-1111-4111-8111-111111111111',
+        releaseVersion: '1.0.0+1',
+        platform: 'ios',
+        arch: 'aarch64',
+        runtimeProfile: runtimeModeIosAotLink,
+        baseArtifactHash: sha256.convert(utf8.encode(base)).toString(),
+        hostAbiHash: null,
+      );
+      patcher
+        ..selectionProtocol = 3
+        ..nativeSelectionScopes = {'aarch64': scope}
+        ..nativeArtifactLimit = 1 << 20;
+      parsed['variant'] = 'trial';
+      when(() => shorebirdEnv.getShorebirdYaml()).thenReturn(
+        ShorebirdYaml(
+          appId: scope.appId,
+          selectionProtocol: 3,
+          aotPatchRuntimeMode: runtimeModeIosAotLink,
+          aotPatchLicenseType: 'free',
+        ),
+      );
+      when(() => iosLinker.prepareManaged()).thenAnswer((_) async {});
+    }
+
     group('policy', () {
       test('defaults to warn below 90 and fail below 20', () {
         final policy = runWithOverrides(() => patcher.aotLinkPolicy);
@@ -313,6 +343,29 @@ void main() {
           );
           expect(seen![AotLinkEnvironment.tool], '/tools/ios_linker.dart');
           expect(seen!.containsKey(AotLinkEnvironment.ddTargets), isFalse);
+          expect(artifactBuilder.iosInterpreterBuildEnvironment, isEmpty);
+        },
+      );
+
+      test(
+        'seals a protocol 3 comparison build with the original scope',
+        () async {
+          admitLinkedRelease();
+          await runWithOverrides(
+            () => patcher.withAotLinkBuild(() async {
+              final env = artifactBuilder.iosInterpreterBuildEnvironment;
+              expect(
+                jsonDecode(env['SHOREBIRD_RELEASE_SCOPE']!),
+                patcher.nativeSelectionScopes['aarch64']!.toJson(),
+              );
+              expect(env['SHOREBIRD_AOT_PATCH_APP_BUILD_ID'], '1.0.0+1');
+              expect(
+                env.containsKey('SHOREBIRD_AOT_BASE_SNAPSHOT_HASH'),
+                isFalse,
+              );
+            }),
+          );
+          verify(() => iosLinker.prepareManaged()).called(1);
           expect(artifactBuilder.iosInterpreterBuildEnvironment, isEmpty);
         },
       );
@@ -392,6 +445,70 @@ void main() {
     });
 
     group('createAotLinkPatchArtifacts', () {
+      test(
+        'protocol 3 measures checked vmcode separately from its plaintext diff',
+        () async {
+          admitLinkedRelease();
+          stubLinkSuccess();
+          final bundles = await runWithOverrides(
+            patcher.createAotLinkPatchArtifacts,
+          );
+          final bundle = bundles[Arch.arm64]!;
+          final vmcode = _vmcode(releaseTextSha256: textSha);
+          expect(bundle.hash, sha256.convert(vmcode).toString());
+          expect(bundle.installedSize, vmcode.length);
+          expect(bundle.size, 4);
+          expect(File(bundle.path).readAsStringSync(), 'diff');
+          expect(bundle.artifactKeyId, isNull);
+          expect(bundle.hashSignature, isNull);
+          expect(bundle.variantId, 'trial');
+          expect(bundle.licenseType, 'free');
+          verifyNever(() => logger.warn(any()));
+        },
+      );
+
+      test(
+        'protocol 3 fails before diff when the original base changes',
+        () async {
+          admitLinkedRelease(base: 'other data with the same text');
+          stubLinkSuccess();
+          await expectLater(
+            runWithOverrides(patcher.createAotLinkPatchArtifacts),
+            throwsA(isA<SelectionV3Exception>()),
+          );
+          verifyNever(
+            () => artifactManager.createDiff(
+              releaseArtifactPath: any(named: 'releaseArtifactPath'),
+              patchArtifactPath: any(named: 'patchArtifactPath'),
+            ),
+          );
+        },
+      );
+
+      test(
+        'protocol 3 rejects changes between independent check and diff',
+        () async {
+          admitLinkedRelease();
+          stubLinkSuccess();
+          when(
+            () => iosLinker.diffBase(
+              base: any(named: 'base'),
+              baseLink: any(named: 'baseLink'),
+              out: any(named: 'out'),
+            ),
+          ).thenAnswer((i) async {
+            File(
+              i.namedArguments[#out] as String,
+            ).writeAsStringSync('diffbase');
+            File(patcher.aotLinkVmcodePath).writeAsStringSync('changed');
+          });
+          await expectLater(
+            runWithOverrides(patcher.createAotLinkPatchArtifacts),
+            throwsA(isA<SelectionV3Exception>()),
+          );
+        },
+      );
+
       test(
         'links, checks, diffs against the release and hashes the vmcode for signing',
         () async {

@@ -4,6 +4,7 @@ import 'package:mason_logger/mason_logger.dart';
 import 'package:shorebird_cli/src/code_push_client_wrapper.dart';
 import 'package:shorebird_cli/src/commands/app_scoped_command.dart';
 import 'package:shorebird_cli/src/commands/release/native_selection_publication.dart';
+import 'package:shorebird_cli/src/commands/release/release_patch_groups.dart';
 import 'package:shorebird_cli/src/json_output.dart';
 import 'package:shorebird_cli/src/logging/logging.dart';
 import 'package:shorebird_cli/src/security_profile.dart';
@@ -13,10 +14,12 @@ import 'package:shorebird_cli/src/shorebird_env.dart';
 import 'package:shorebird_code_push_protocol/shorebird_code_push_protocol.dart';
 
 /// Activates an explicitly complete set of staged native architecture packages.
-class ReleaseFinalizeCommand extends ShorebirdCommand with AppScopedCommand {
+class ReleaseFinalizeCommand extends ShorebirdCommand
+    with AppScopedCommand, ReleasePatchGroups {
   /// Creates the explicit architecture-set finalization command.
   ReleaseFinalizeCommand() {
     addAppScopeOptions();
+    addPatchGroupOption();
     argParser
       ..addOption(
         'platform',
@@ -48,6 +51,7 @@ class ReleaseFinalizeCommand extends ShorebirdCommand with AppScopedCommand {
   String get description => 'Verify and activate staged release packages.';
   @override
   Future<int> run() async {
+    final groups = patchGroups;
     assertHttpsPublicationEndpoints();
     final (:appId, :errorCode) = await resolveAppId();
     if (errorCode != null) return errorCode;
@@ -73,11 +77,18 @@ class ReleaseFinalizeCommand extends ShorebirdCommand with AppScopedCommand {
         release: release,
         platform: platform,
         arches: arches,
+        patchGroups: groups,
         hosts: parseV3Hosts(results['final-host'] as List<String>),
         nativeLimit: shorebirdEnv.getShorebirdYaml()?.nativePatchMaxBytes,
         workDirectory: workPath == null ? null : Directory(workPath),
         envelopeFile: envelopePath == null ? null : File(envelopePath),
       ).registerAndActivate();
+      if (!published && groups.isNotEmpty) {
+        logger.warn(
+          'Repeat --patch-group on shorebird release-finalize with the '
+          'approved authority envelope to attach these groups.',
+        );
+      }
       if (isJsonMode) {
         emitJsonSuccess({
           'release_version': release.version,
@@ -111,6 +122,7 @@ class ReleaseFinalizeCommand extends ShorebirdCommand with AppScopedCommand {
       platform: platform,
       status: ReleaseStatus.active,
       selectionArches: arches,
+      patchGroups: groups.isEmpty ? null : groups,
     );
     if (isJsonMode) {
       emitJsonSuccess({

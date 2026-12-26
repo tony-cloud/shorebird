@@ -173,11 +173,7 @@ environment:
       when(() => shorebirdEnv.hostedUri).thenReturn(null);
       when(() => shorebirdEnv.pubspecContainsShorebirdYaml).thenReturn(false);
       when(() => shorebirdEnv.canAcceptUserInput).thenReturn(true);
-      when(
-        () => shorebirdValidator.validatePreconditions(
-          checkUserIsAuthenticated: any(named: 'checkUserIsAuthenticated'),
-        ),
-      ).thenAnswer((_) async {});
+      stubValidatePreconditions(shorebirdValidator, signInOnly: true);
       when(
         () => apple.flavors(platform: any(named: 'platform')),
       ).thenReturn(null);
@@ -189,11 +185,11 @@ environment:
 
     test('exits when validation fails', () async {
       final exception = ValidationFailedException();
-      when(
-        () => shorebirdValidator.validatePreconditions(
-          checkUserIsAuthenticated: any(named: 'checkUserIsAuthenticated'),
-        ),
-      ).thenThrow(exception);
+      stubValidatePreconditions(
+        shorebirdValidator,
+        signInOnly: true,
+        throws: exception,
+      );
       await expectLater(
         runWithOverrides(command.run),
         completion(equals(exception.exitCode.code)),

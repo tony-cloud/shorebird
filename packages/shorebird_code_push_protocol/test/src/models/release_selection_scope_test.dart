@@ -14,6 +14,28 @@ void main() {
     'runtime_profile': 'interpreter-body',
   };
 
+  test('only protocol 3 accepts an iOS AOT link release scope', () {
+    final fields = scope()..['runtime_profile'] = 'ios-aot-link';
+    final source = jsonEncode(fields);
+    expect(() => ReleaseSelectionScope.decode(source), throwsFormatException);
+    final decoded = ReleaseSelectionScope.decode(source, selectionProtocol: 3);
+    expect(decoded.toJson(), fields);
+    expect(decoded.assetName, 'shorebird_release_scope_ios_aarch64.json');
+    for (final change in [
+      {'platform': 'macos'},
+      {'arch': 'x86_64'},
+      {'host_abi_hash': 'bb' * 32},
+    ]) {
+      expect(
+        () => ReleaseSelectionScope.fromJson(
+          {...fields, ...change},
+          selectionProtocol: 3,
+        ),
+        throwsFormatException,
+      );
+    }
+  });
+
   test('decodes whitespace, null and escaped string content', () {
     final fields = scope()..['release_version'] = '1.0.0+1\\"\n';
     final source = '\n ${const JsonEncoder.withIndent('  ').convert(fields)}\t';

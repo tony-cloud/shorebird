@@ -37,6 +37,7 @@ import 'package:shorebird_cli/src/shorebird_env.dart';
 import 'package:shorebird_cli/src/shorebird_process.dart';
 import 'package:test/test.dart';
 
+import '../src/helpers.dart';
 import '../src/mocks.dart';
 
 /// Real zip extraction; the diff is made by the real `patch` binary.
@@ -64,6 +65,7 @@ class _E2eArtifactManager extends ArtifactManager {
 }
 
 void main() {
+  useTempWorkingDirectory();
   setUpAll(() {
     registerFallbackValue(Directory(''));
   });
@@ -72,7 +74,7 @@ void main() {
     'ios-aot-link host end-to-end',
     () async {
       final config =
-          jsonDecode(File(configPath!).readAsStringSync())
+          jsonDecode(File(packagePath(configPath!)).readAsStringSync())
               as Map<String, dynamic>;
       final stage = config['stage'] as String;
       final work = config['work'] as String;

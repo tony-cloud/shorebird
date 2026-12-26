@@ -1,4 +1,4 @@
-// cspell:ignore asdfasdf
+// cspell:ignore asdfasdf FFFD
 import 'dart:convert';
 import 'dart:io' hide Platform;
 
@@ -8,6 +8,7 @@ import 'package:path/path.dart' as p;
 import 'package:platform/testing.dart';
 import 'package:scoped_deps/scoped_deps.dart';
 import 'package:shorebird_cli/src/engine_config.dart';
+import 'package:shorebird_cli/src/flutter_download_access.dart';
 import 'package:shorebird_cli/src/json_output.dart';
 import 'package:shorebird_cli/src/logging/logging.dart';
 import 'package:shorebird_cli/src/platform.dart';
@@ -26,6 +27,7 @@ void main() {
     const flutterOriginEnv = {'SHOREBIRD_ORIGIN_MODE': 'split'};
 
     late EngineConfig engineConfig;
+    late FlutterDownloadAccess flutterDownloadAccess;
     late ShorebirdLogger logger;
     late TestNativePlatform platform;
     late ProcessWrapper processWrapper;
@@ -39,6 +41,7 @@ void main() {
         () => body(),
         values: {
           engineConfigRef.overrideWith(() => engineConfig),
+          flutterDownloadAccessRef.overrideWith(() => flutterDownloadAccess),
           loggerRef.overrideWith(() => logger),
           platformRef.overrideWith(() => platform),
           shorebirdEnvRef.overrideWith(() => shorebirdEnv),
@@ -48,8 +51,12 @@ void main() {
 
     setUp(() {
       engineConfig = const EngineConfig.empty();
+      flutterDownloadAccess = MockFlutterDownloadAccess();
       logger = MockShorebirdLogger();
-      platform = TestNativePlatform(operatingSystem: NativePlatform.linux);
+      platform = TestNativePlatform(
+        environment: {},
+        operatingSystem: NativePlatform.linux,
+      );
       processWrapper = MockProcessWrapper();
       runProcessResult = MockProcessResult();
       startProcess = MockProcess();
@@ -245,6 +252,74 @@ void main() {
         ).called(1);
       });
 
+      group('with a download token', () {
+        setUp(() {
+          when(() => flutterDownloadAccess.token).thenReturn('the-token');
+        });
+
+        test('gives it to flutter in the environment', () async {
+          await runWithOverrides(
+            () => shorebirdProcess.run('flutter', ['--version']),
+          );
+          verify(
+            () => processWrapper.run(
+              any(),
+              ['--version'],
+              environment: {
+                ...flutterOriginEnv,
+                'SHOREBIRD_DOWNLOAD_TOKEN': 'the-token',
+              },
+              workingDirectory: any(named: 'workingDirectory'),
+            ),
+          ).called(1);
+          final logged = verify(() => logger.detail(captureAny())).captured;
+          expect(logged.join(), isNot(contains('the-token')));
+        });
+
+        test('replaces one inherited from an outer run', () async {
+          platform = platform.copyWith(
+            environment: {'SHOREBIRD_DOWNLOAD_TOKEN': 'outer-token'},
+          );
+          Future<Map<String, String>> environment() async {
+            await runWithOverrides(
+              () => shorebirdProcess.run('flutter', ['--version']),
+            );
+            return verify(
+                  () => processWrapper.run(
+                    any(),
+                    ['--version'],
+                    environment: captureAny(named: 'environment'),
+                    workingDirectory: any(named: 'workingDirectory'),
+                  ),
+                ).captured.single
+                as Map<String, String>;
+          }
+
+          expect(
+            await environment(),
+            containsPair('SHOREBIRD_DOWNLOAD_TOKEN', 'the-token'),
+          );
+          // Empty is unset to Flutter.
+          when(() => flutterDownloadAccess.token).thenReturn(null);
+          expect(
+            await environment(),
+            containsPair('SHOREBIRD_DOWNLOAD_TOKEN', ''),
+          );
+        });
+
+        test('gives it to nothing else', () async {
+          await runWithOverrides(() => shorebirdProcess.run('git', ['pull']));
+          verify(
+            () => processWrapper.run(
+              'git',
+              ['pull'],
+              environment: {},
+              workingDirectory: any(named: 'workingDirectory'),
+            ),
+          ).called(1);
+        });
+      });
+
       test('does not replace flutter with our local flutter if'
           ' useVendedFlutter is false', () async {
         await runWithOverrides(
@@ -272,17 +347,20 @@ void main() {
             'flutter',
             ['--version'],
             workingDirectory: '~',
-            useVendedFlutter: false,
             environment: {'ENV_VAR': 'asdfasdf'},
           ),
         );
 
         verify(
           () => processWrapper.run(
-            'flutter',
+            any(
+              that: contains(
+                p.join('bin', 'cache', 'flutter', 'bin', 'flutter'),
+              ),
+            ),
             ['--version'],
             workingDirectory: '~',
-            environment: {'ENV_VAR': 'asdfasdf'},
+            environment: {'ENV_VAR': 'asdfasdf', ...flutterOriginEnv},
           ),
         ).called(1);
       });
@@ -476,17 +554,20 @@ void main() {
             'flutter',
             ['--version'],
             workingDirectory: '~',
-            useVendedFlutter: false,
             environment: {'ENV_VAR': 'asdfasdf'},
           ),
         );
 
         verify(
           () => processWrapper.runSync(
-            'flutter',
+            any(
+              that: contains(
+                p.join('bin', 'cache', 'flutter', 'bin', 'flutter'),
+              ),
+            ),
             ['--version'],
             workingDirectory: '~',
-            environment: {'ENV_VAR': 'asdfasdf'},
+            environment: {'ENV_VAR': 'asdfasdf', ...flutterOriginEnv},
           ),
         ).called(1);
       });
@@ -579,6 +660,45 @@ void main() {
             mode: ProcessStartMode.inheritStdio,
           ),
         ).called(1);
+      });
+
+      group('with an API key in the environment', () {
+        setUp(() {
+          platform = platform.copyWith(
+            environment: {'SHOREBIRD_TOKEN': 'the-key'},
+          );
+        });
+
+        Future<Map<String, String>> environment(String executable) async {
+          await runWithOverrides(
+            () => shorebirdProcess.stream(executable, ['build']),
+          );
+          return verify(
+                () => processWrapper.start(
+                  any(),
+                  ['build'],
+                  environment: captureAny(named: 'environment'),
+                  mode: ProcessStartMode.inheritStdio,
+                ),
+              ).captured.single
+              as Map<String, String>;
+        }
+
+        test('keeps it from flutter and nothing else', () async {
+          expect(
+            await environment('flutter'),
+            containsPair('SHOREBIRD_TOKEN', ''),
+          );
+          expect(await environment('git'), isEmpty);
+        });
+
+        test('leaves it to a flutter that needs a download token', () async {
+          when(() => flutterDownloadAccess.token).thenReturn('the-token');
+          expect(
+            await environment('flutter'),
+            isNot(contains('SHOREBIRD_TOKEN')),
+          );
+        });
       });
 
       test('invokes onStart with the spawned process', () async {
@@ -858,6 +978,25 @@ void main() {
         );
         expect('${runSyncResult.stdout}'.trim(), equals('arg=hello world'));
       },
+    );
+
+    test(
+      'run and runSync keep the exit code when output is malformed UTF-8',
+      () async {
+        final realProcess = ShorebirdProcess();
+        const args = ['-c', r"printf 'é \377'; printf 'bad \377' >&2; exit 4"];
+
+        final results = [
+          await runWithOverrides(() => realProcess.run('sh', args)),
+          runWithOverrides(() => realProcess.runSync('sh', args)),
+        ];
+        for (final result in results) {
+          expect(result.exitCode, equals(4));
+          expect(result.stdout, equals('é \u{FFFD}'));
+          expect(result.stderr, equals('bad \u{FFFD}'));
+        }
+      },
+      testOn: '!windows',
     );
   });
 }

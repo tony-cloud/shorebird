@@ -26,6 +26,7 @@ import 'package:shorebird_cli/src/doctor.dart';
 import 'package:shorebird_cli/src/engine_config.dart';
 import 'package:shorebird_cli/src/executables/devicectl/apple_device.dart';
 import 'package:shorebird_cli/src/executables/executables.dart';
+import 'package:shorebird_cli/src/flutter_download_access.dart';
 import 'package:shorebird_cli/src/logging/logging.dart';
 import 'package:shorebird_cli/src/network_checker.dart';
 import 'package:shorebird_cli/src/os/os.dart';
@@ -121,6 +122,8 @@ class MockFileSetDiff extends Mock implements FileSetDiff {}
 
 class MockFlavorValidator extends Mock implements FlavorValidator {}
 
+class MockFlutterDownloadAccess extends Mock implements FlutterDownloadAccess {}
+
 class MockGit extends Mock implements Git {}
 
 class MockGradlew extends Mock implements Gradlew {}
@@ -196,6 +199,32 @@ class MockShorebirdProcessResult extends Mock
     implements ShorebirdProcessResult {}
 
 class MockShorebirdValidator extends Mock implements ShorebirdValidator {}
+
+/// Stubs [validator] to pass every precondition check, or to throw [throws].
+///
+/// Matches whichever checks the command asks for, so use `verify` where the
+/// exact ones matter. With [signInOnly], matches only a call that checks the
+/// user is signed in and nothing else, for commands that run outside an app
+/// directory.
+void stubValidatePreconditions(
+  ShorebirdValidator validator, {
+  bool signInOnly = false,
+  PreconditionFailedException? throws,
+}) {
+  final call = signInOnly
+      ? () => validator.validatePreconditions(checkUserIsAuthenticated: true)
+      : () => validator.validatePreconditions(
+          checkUserIsAuthenticated: any(named: 'checkUserIsAuthenticated'),
+          checkShorebirdInitialized: any(named: 'checkShorebirdInitialized'),
+          validators: any(named: 'validators'),
+          supportedOperatingSystems: any(named: 'supportedOperatingSystems'),
+        );
+  // Fails through the future, as the real validator does, so a caller that
+  // doesn't await it fails its test.
+  when(call).thenAnswer((_) async {
+    if (throws != null) throw throws;
+  });
+}
 
 class MockShorebirdVersion extends Mock implements ShorebirdVersion {}
 

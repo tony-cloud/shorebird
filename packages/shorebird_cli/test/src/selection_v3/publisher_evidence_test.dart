@@ -6,14 +6,18 @@ import 'package:shorebird_code_push_protocol/selection_v3.dart';
 import 'package:shorebird_code_push_protocol/shorebird_code_push_protocol.dart';
 import 'package:test/test.dart';
 
+import '../helpers.dart';
+
 const _directory = '../shorebird_code_push_protocol/test/fixtures/selection-v3';
 
-List<int> _read(String path) => File('$_directory/$path').readAsBytesSync();
+List<int> _read(String path) =>
+    File(packagePath('$_directory/$path')).readAsBytesSync();
 
 SelectionV3Json _json(String path) =>
     selectionV3Object(decodeSelectionV3Json(_read(path)));
 
 void main() {
+  useTempWorkingDirectory();
   for (final item in selectionV3Objects(_json('manifest.json')['cases'])) {
     if (item['operation'] != 'package') continue;
     test(item['id']! as String, () {
@@ -24,7 +28,7 @@ void main() {
         'app_id': release['app_id'],
         'release_version': release['release_version'],
         for (final key in selectionV3TargetScopeFields) key: target[key],
-      });
+      }, selectionProtocol: 3);
       V3PackagedManifest verify() => verifyV3PackagedManifest(
         yamlBytes: _read(input['yaml']! as String),
         pin: _read(input['pin']! as String),

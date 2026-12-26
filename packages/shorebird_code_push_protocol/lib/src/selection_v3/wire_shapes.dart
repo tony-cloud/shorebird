@@ -44,6 +44,10 @@ const _text20 = _Text(r'^[^\u0000-\u001F\u007F]*$', 1, 8192);
 const _text21 = _Text(r'^[A-Za-z0-9+/]+={0,2}$', 0, 109228);
 const _text22 = _Text(r'^[A-Za-z0-9+/]{86}[A-Za-z0-9+/]=$', 0, 262144);
 
+const _activationOptions = {
+  'patch_groups': _Array(_Text(r'^[^\u0000-\u001F\u007F]*$', 1, 65536), 1, 10),
+};
+
 const _shapes = <String, _Shape>{
   'signature': _Object({
     'key_id': _text1,
@@ -87,6 +91,7 @@ const _shapes = <String, _Shape>{
     'arch': _Enum({"aarch64", "arm", "x86", "x86_64"}),
     'runtime_profile': _Enum({
       "native-aot",
+      'ios-aot-link',
       "interpreter-body",
       "interpreter-structural",
       "interpreter-full",
@@ -147,6 +152,7 @@ const _shapes = <String, _Shape>{
     'arch': _Enum({"aarch64", "arm", "x86", "x86_64"}),
     'runtime_profile': _Enum({
       "native-aot",
+      'ios-aot-link',
       "interpreter-body",
       "interpreter-structural",
       "interpreter-full",
@@ -156,7 +162,11 @@ const _shapes = <String, _Shape>{
     'patch_number': _text12,
     'variant_id': _text13,
     'license_type': _text13,
-    'format': _Enum({"native-aot-image-v1", "open-aot-vmcode-encrypted-v1"}),
+    'format': _Enum({
+      'native-aot-image-v1',
+      'ios-aot-link-vmcode-v1',
+      'open-aot-vmcode-encrypted-v1',
+    }),
     'encryption': _Enum({"transport-aes-256-gcm", "artifact-aes-256-gcm"}),
     'artifact_key_id': _Nullable(_text14),
     'offline_expires_at': _Nullable(_text10),
@@ -172,6 +182,7 @@ const _shapes = <String, _Shape>{
     'arch': _Enum({"aarch64", "arm", "x86", "x86_64"}),
     'runtime_profile': _Enum({
       "native-aot",
+      'ios-aot-link',
       "interpreter-body",
       "interpreter-structural",
       "interpreter-full",
@@ -194,6 +205,7 @@ const _shapes = <String, _Shape>{
     'arch': _Enum({"aarch64", "arm", "x86", "x86_64"}),
     'runtime_profile': _Enum({
       "native-aot",
+      'ios-aot-link',
       "interpreter-body",
       "interpreter-structural",
       "interpreter-full",
@@ -355,7 +367,7 @@ const _shapes = <String, _Shape>{
     'platform': _Enum({"android", "ios", "linux", "macos", "windows"}),
     'status': _Enum({"active", "inactive"}),
     'arches': _Array(_Enum({"aarch64", "arm", "x86", "x86_64"}), 0, 4),
-  }),
+  }, optional: _activationOptions),
   'activation-response': _Object({
     'version': _Literal(3),
     'generation': _text8,
@@ -364,7 +376,7 @@ const _shapes = <String, _Shape>{
     'platform': _Enum({"android", "ios", "linux", "macos", "windows"}),
     'status': _Enum({"active", "inactive"}),
     'arches': _Array(_Enum({"aarch64", "arm", "x86", "x86_64"}), 0, 4),
-  }),
+  }, optional: _activationOptions),
   'patch-eligibility-request': _Object({
     'version': _Literal(3),
     'expected_generation': _text8,

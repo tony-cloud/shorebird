@@ -103,7 +103,6 @@ See more info in the open issue tracker: ${link(uri: Uri.parse(openShorebirdIssu
       args: [
         ...argResults.forwardedArgs,
         ...extraBuildArgs,
-        ...buildNameAndNumberArgsFromReleaseVersion(releaseVersion),
       ],
       base64PublicKey: await getEncodedPublicKey(),
       releaseSupplementDir: stageReleaseSupplement(),

@@ -117,7 +117,7 @@ class ReleasePackageVerifyCommand extends ShorebirdCommand {
       );
       final measured = [
         for (final item in related)
-          measureV3Package(
+          await measureV3Package(
             producer: producer,
             release: release,
             platform: platform,
@@ -166,6 +166,7 @@ class ReleasePackageVerifyCommand extends ShorebirdCommand {
         manifestDigest: current.manifest.digest,
         yaml: current.yaml,
         component: inspection.stage == 'component',
+        aotLinkBase: current.aotLinkBase,
       );
       stdout.add(current.yaml);
       await stdout.flush();
