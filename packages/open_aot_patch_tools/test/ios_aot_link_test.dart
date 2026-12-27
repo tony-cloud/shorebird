@@ -56,6 +56,47 @@ void main() {
     expect(again.textImageSize, 4096);
   });
 
+  test('CRLF sidecars retain their file hash and compiler identity', () {
+    final crlf = _head.replaceAll('\n', '\r\n');
+    File(p.join(dir.path, 'App.link')).writeAsStringSync(crlf);
+    final s = write(dir);
+    expect(s.snapshotHash, 'aaaa');
+    expect(s.features, 'product arm64 ios');
+    expect(
+      s.files['App.link']!.sha256,
+      sha256.convert(utf8.encode(crlf)).toString(),
+    );
+    expect(AotLinkSupplement.verify(dir).textImageSize, 4096);
+  });
+
+  test('mixed endings preserve spaces and unterminated tail metadata', () {
+    // Keep the identity and image size in separate 64 KiB read windows.
+    final code = 'code\tisolate\t8\t16\tfn:package:x/x.dart::f#0/0\n' * 4000;
+    File(p.join(dir.path, 'App.link')).writeAsStringSync(
+      '#osb-link-info 2\r\n'
+      'id\tsnapshot_hash\taaaa\n'
+      'id\tfeatures\t product arm64 ios \r\n'
+      '$code'
+      'meta\ttext_image_size\t4096',
+    );
+    final s = write(dir);
+    expect(s.snapshotHash, 'aaaa');
+    expect(s.features, ' product arm64 ios ');
+    expect(AotLinkSupplement.verify(dir).textImageSize, 4096);
+  });
+
+  test('write rejects missing identity or malformed size with CRLF', () {
+    for (final invalid in [
+      _head.replaceFirst('id\tfeatures\tproduct arm64 ios\n', ''),
+      _head.replaceFirst('4096', 'invalid'),
+    ]) {
+      File(p.join(dir.path, 'App.link')).writeAsStringSync(
+        invalid.replaceAll('\n', '\r\n'),
+      );
+      expect(() => write(dir), throwsA(isA<AotLinkSupplementException>()));
+    }
+  });
+
   test('a DD release lists App.dd and the packages', () {
     dir.deleteSync(recursive: true);
     dir = fixture(dd: true);

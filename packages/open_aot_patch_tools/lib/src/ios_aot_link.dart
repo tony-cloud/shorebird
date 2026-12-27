@@ -311,7 +311,7 @@ typedef SidecarIdentity = ({
 });
 
 /// Reads the compiler identity (`id` lines) and `meta text_image_size` from
-/// the head of [sidecar] without parsing the (multi-megabyte) rest.
+/// the head and tail of [sidecar] without parsing the full code table.
 SidecarIdentity readSidecarIdentity(File sidecar) {
   // The `id` lines open the file; `meta text_image_size` is written last,
   // after the code table.
@@ -332,7 +332,7 @@ SidecarIdentity readSidecarIdentity(File sidecar) {
   }
   String? snapshotHash;
   String? features;
-  for (final line in head.split('\n')) {
+  for (final line in LineSplitter.split(head)) {
     final cells = line.split('\t');
     if (cells[0] == 'id' && cells.length >= 3) {
       if (cells[1] == 'snapshot_hash') snapshotHash = cells[2];
@@ -340,7 +340,7 @@ SidecarIdentity readSidecarIdentity(File sidecar) {
     }
   }
   int? textImageSize;
-  for (final line in tail.split('\n')) {
+  for (final line in LineSplitter.split(tail)) {
     final cells = line.split('\t');
     if (cells[0] == 'meta' &&
         cells.length >= 3 &&
