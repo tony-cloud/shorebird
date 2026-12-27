@@ -15,10 +15,9 @@ import 'package:shorebird_cli/src/validators/validators.dart';
 
 /// Checks that the macOS app has the entitlements Shorebird needs.
 ///
-/// Without the network client entitlement, the app can't make network
-/// requests, so Shorebird can't check for patches. Without the allow unsigned
-/// executable memory entitlement, an engine that loads a patch's machine code
-/// can't run it: every x86_64 engine, and the arm64 engine before
+/// Sandboxed apps need the network client entitlement to check for patches.
+/// Engines that run a patch's machine code need the Allow Unsigned Executable
+/// Memory entitlement. This covers all x86_64 engines and arm64 engines before
 /// [macosArm64InterpreterConstraint]. An Apple Silicon-only build (Flutter's
 /// `enable-macos-arm64-only` setting) on a Flutter that meets that constraint
 /// runs patches through the interpreter, so it may leave that entitlement out.
@@ -34,6 +33,9 @@ class MacosEntitlementsValidator extends Validator {
 
   /// Whether to check the allow unsigned executable memory entitlement.
   final bool checkExecutableMemory;
+
+  /// Whether the app runs in App Sandbox.
+  static const appSandboxKey = 'com.apple.security.app-sandbox';
 
   /// The entitlements plist key for the Outgoing Connections (Client)
   /// entitlement, which allows macOS apps to make network requests.
@@ -124,8 +126,11 @@ The command you are running must be run within a Flutter app project that suppor
     final plistFile = _releaseEntitlementsPlist!;
     final properties = Plist(file: plistFile).properties;
     final interpreter = _requiresInterpreterEntitlements;
-    ValidationIssue missing(String key, String name) => ValidationIssue(
-      severity: ValidationIssueSeverity.error,
+    final sandbox = properties[appSandboxKey];
+    ValidationIssue missing(String key, String name) => _MissingEntitlement(
+      hint: key == networkClientEntitlementKey
+          ? 'Enable Outgoing Connections (Client) in App Sandbox.'
+          : _executableMemoryHint,
       message: '${plistFile.path} is missing the $name ($key) entitlement.',
       fix: () {
         // Doctor can apply a fix after the user changes shorebird.yaml.
@@ -139,7 +144,13 @@ The command you are running must be run within a Flutter app project that suppor
       },
     );
     return [
-      if (properties[networkClientEntitlementKey] != true)
+      if (sandbox != null && sandbox is! bool)
+        ValidationIssue.error(
+          message:
+              '${plistFile.path} has an invalid value for $appSandboxKey. '
+              'Set it to Boolean true or false.',
+        ),
+      if (sandbox == true && properties[networkClientEntitlementKey] != true)
         missing(networkClientEntitlementKey, 'Outgoing Connections'),
       if (!interpreter &&
           checkExecutableMemory &&
@@ -187,9 +198,7 @@ The command you are running must be run within a Flutter app project that suppor
     if (issue == null) return;
     throw CommandError(
       message: issue.message,
-      hint: validator._requiresInterpreterEntitlements
-          ? 'Enable outgoing connections and remove forbidden entitlements.'
-          : _executableMemoryHint,
+      hint: issue is _MissingEntitlement ? issue.hint : null,
       exitCode: ExitCode.config,
     );
   }
@@ -312,4 +321,14 @@ The command you are running must be run within a Flutter app project that suppor
     plist.properties[key] = true;
     entitlementsPlist.writeAsStringSync(plist.toString());
   }
+}
+
+class _MissingEntitlement extends ValidationIssue {
+  const _MissingEntitlement({
+    required super.message,
+    required super.fix,
+    required this.hint,
+  }) : super(severity: ValidationIssueSeverity.error);
+
+  final String hint;
 }

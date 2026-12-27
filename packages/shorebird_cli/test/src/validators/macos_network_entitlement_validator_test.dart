@@ -7,6 +7,7 @@ import 'package:platform/testing.dart';
 import 'package:pub_semver/pub_semver.dart';
 import 'package:pubspec_parse/pubspec_parse.dart';
 import 'package:scoped_deps/scoped_deps.dart';
+import 'package:shorebird_cli/src/command_error.dart';
 import 'package:shorebird_cli/src/commands/patch/macos_patcher.dart';
 import 'package:shorebird_cli/src/commands/release/macos_releaser.dart';
 import 'package:shorebird_cli/src/config/config.dart';
@@ -113,9 +114,19 @@ void main() {
       }
     }
 
-    void writeEntitlements(Map<String, Object> values) {
+    const sandboxKey = MacosEntitlementsValidator.appSandboxKey;
+    const networkKey = MacosEntitlementsValidator.networkClientEntitlementKey;
+    void writeEntitlements(
+      Map<String, Object> values, {
+      Object? sandbox = true,
+    }) {
       setUpProjectRoot(entitlements: entitlementsPlistWithoutEntitlements);
       final plist = Plist(file: releaseEntitlementsFile());
+      if (sandbox == null) {
+        plist.properties.remove(sandboxKey);
+      } else {
+        plist.properties[sandboxKey] = sandbox;
+      }
       plist.properties.addAll(values);
       releaseEntitlementsFile().writeAsStringSync(plist.toString());
     }
@@ -140,6 +151,54 @@ void main() {
       when(() => shorebirdFlutter.getConfig()).thenReturn({});
 
       validator = MacosEntitlementsValidator();
+    });
+
+    group('App Sandbox', () {
+      for (final sandbox in [null, false]) {
+        test('sandbox=$sandbox needs only the native memory fix', () async {
+          writeEntitlements({}, sandbox: sandbox);
+          final issues = await runWithOverrides(validator.validate);
+          expect(
+            issues.single.message,
+            contains('Allow Unsigned Executable Memory'),
+          );
+          await runWithOverrides(issues.single.fix!);
+          final properties = Plist(file: releaseEntitlementsFile()).properties;
+          expect(properties[sandboxKey], sandbox);
+          expect(properties, isNot(contains(networkKey)));
+          await runWithOverrides(MacosEntitlementsValidator.assertBeforeBuild);
+        });
+      }
+
+      test('rejects non-Boolean sandbox values without a fix', () async {
+        validator = MacosEntitlementsValidator(checkExecutableMemory: false);
+        for (final value in ['true', 'false', 0, 1]) {
+          writeEntitlements({networkKey: true}, sandbox: value);
+          final issues = await runWithOverrides(validator.validate);
+          expect(issues.single.severity, ValidationIssueSeverity.error);
+          expect(issues.single.message, contains(sandboxKey));
+          expect(issues.single.fix, isNull);
+        }
+      });
+
+      test(
+        'requires Boolean true for sandboxed outgoing connections',
+        () async {
+          for (final value in [false, 'true', 1]) {
+            writeEntitlements({networkKey: value});
+            await expectLater(
+              runWithOverrides(MacosEntitlementsValidator.assertBeforeBuild),
+              throwsA(
+                isA<CommandError>().having(
+                  (error) => error.hint,
+                  'hint',
+                  contains('Outgoing Connections'),
+                ),
+              ),
+            );
+          }
+        },
+      );
     });
 
     group('data-only interpreter policy', () {
@@ -295,6 +354,20 @@ aot_patch_full_replacement: true
             ];
             const preflight = ShorebirdValidator();
             for (final selected in selections) {
+              for (final sandbox in [null, false]) {
+                writeEntitlements({}, sandbox: sandbox);
+                await preflight.validatePreconditions(validators: selected);
+                await actualDoctor.runValidators(selected, applyFixes: true);
+                final properties = Plist(
+                  file: releaseEntitlementsFile(),
+                ).properties;
+                expect(properties, {sandboxKey: ?sandbox});
+                writeEntitlements({forbidden.first: true}, sandbox: sandbox);
+                await expectLater(
+                  preflight.validatePreconditions(validators: selected),
+                  throwsA(isA<ValidationFailedException>()),
+                );
+              }
               writeEntitlements({
                 MacosEntitlementsValidator.networkClientEntitlementKey: true,
               });
