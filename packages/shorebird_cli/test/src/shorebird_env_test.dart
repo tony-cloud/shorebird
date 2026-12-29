@@ -585,6 +585,23 @@ catalog_sha256 $catalog
         );
       });
 
+      test('ignores source release metadata in a managed installation', () {
+        final internal = lock.parent.path;
+        final engine = 'd' * 40;
+        File(p.join(internal, 'engine.version')).writeAsStringSync(engine);
+        File(p.join(internal, 'flutter.release.json')).writeAsStringSync(
+          jsonEncode({
+            'flutter_version': '3.50.4',
+            'flutter_revision': revision,
+            'engine_revision': engine,
+          }),
+        );
+        expect(
+          runWithOverrides(() => shorebirdEnv.pinnedFlutterRelease),
+          isNull,
+        );
+      });
+
       for (final image in ShorebirdSignedApple.values) {
         for (final claim in {
           image.record: '{}',
@@ -1003,6 +1020,97 @@ test-revision
             ).flutterRevision,
           ),
           equals(override),
+        );
+      });
+    });
+
+    group('pinnedFlutterRelease', () {
+      final revision = 'a' * 40;
+      final engine = 'b' * 40;
+      final release = {
+        'flutter_version': '3.50.4',
+        'flutter_revision': revision,
+        'engine_revision': engine,
+      };
+      late File metadata;
+      late File flutterPin;
+      late File enginePin;
+
+      setUp(() {
+        final internal = p.join(shorebirdRoot.path, 'bin', 'internal');
+        flutterPin = File(p.join(internal, 'flutter.version'))
+          ..writeAsStringSync(revision);
+        enginePin = File(p.join(internal, 'engine.version'))
+          ..writeAsStringSync(engine);
+        metadata = File(p.join(internal, 'flutter.release.json'))
+          ..writeAsStringSync(jsonEncode(release));
+      });
+
+      test('rejects malformed or noncanonical release data', () {
+        for (final invalid in [
+          '[]',
+          '{"flutter_version":"3.50.4"}',
+          '{"flutter_version":"3.50.3",${jsonEncode(release).substring(1)}',
+          jsonEncode({...release, 'extra': 1}),
+          for (final value in [
+            null,
+            3504,
+            '3.50',
+            '03.50.4',
+            '3.50.4-lts.1',
+            '3.50.4+1',
+          ])
+            jsonEncode({...release, 'flutter_version': value}),
+        ]) {
+          metadata.writeAsStringSync(invalid);
+          expect(
+            runWithOverrides(() => shorebirdEnv.pinnedFlutterRelease),
+            isNull,
+            reason: invalid,
+          );
+        }
+      });
+
+      test('requires two full lowercase hashes even when the files agree', () {
+        for (final invalid in ['A' * 40, 'z' * 40, 'a' * 39, 'a' * 41]) {
+          flutterPin.writeAsStringSync(invalid);
+          metadata.writeAsStringSync(
+            jsonEncode({...release, 'flutter_revision': invalid}),
+          );
+          expect(
+            runWithOverrides(() => shorebirdEnv.pinnedFlutterRelease),
+            isNull,
+          );
+          flutterPin.writeAsStringSync(revision);
+          enginePin.writeAsStringSync(invalid);
+          metadata.writeAsStringSync(
+            jsonEncode({...release, 'engine_revision': invalid}),
+          );
+          expect(
+            runWithOverrides(() => shorebirdEnv.pinnedFlutterRelease),
+            isNull,
+          );
+          enginePin.writeAsStringSync(engine);
+        }
+      });
+
+      test('an override cannot make a stale Flutter pin match', () {
+        flutterPin.writeAsStringSync('c' * 40);
+        final overridden = shorebirdEnv.copyWith(
+          flutterRevisionOverride: revision,
+        );
+        expect(runWithOverrides(() => overridden.pinnedFlutterRelease), isNull);
+      });
+
+      test('a cached engine cannot replace the distribution engine pin', () {
+        enginePin.deleteSync();
+        final checkout = runWithOverrides(() => shorebirdEnv.flutterDirectory);
+        File(p.join(checkout.path, 'bin', 'internal', 'engine.version'))
+          ..createSync(recursive: true)
+          ..writeAsStringSync(engine);
+        expect(
+          runWithOverrides(() => shorebirdEnv.pinnedFlutterRelease),
+          isNull,
         );
       });
     });

@@ -688,6 +688,35 @@ To pass --fast to flutter build, put it after --:
     });
 
     group('--version', () {
+      test('prints the mapped pin without checking for updates', () async {
+        when(() => shorebirdEnv.pinnedFlutterRelease).thenReturn(
+          (revision: flutterRevision, version: '3.50.4'),
+        );
+        final result = await runWithOverrides(
+          () => commandRunner.run(['--version']),
+        );
+
+        expect(result, ExitCode.success.code);
+        verify(
+          () => logger.info('''
+Shorebird $packageVersion • https://github.com/tony-cloud/shorebird.git
+Flutter 3.50.4 • revision $flutterRevision
+Engine • revision $shorebirdEngineRevision'''),
+        ).called(1);
+        verifyNever(shorebirdFlutter.getVersionString);
+        verifyZeroInteractions(shorebirdVersion);
+      });
+
+      test('looks up an overridden revision as usual', () async {
+        when(() => shorebirdEnv.pinnedFlutterRelease).thenReturn(
+          (revision: 'other', version: '3.50.4'),
+        );
+        await runWithOverrides(() => commandRunner.run(['--version']));
+
+        verify(shorebirdFlutter.getVersionString).called(1);
+        verify(shorebirdVersion.isLatest).called(1);
+      });
+
       test('outputs current version info', () async {
         final result = await runWithOverrides(
           () => commandRunner.run(['--version']),

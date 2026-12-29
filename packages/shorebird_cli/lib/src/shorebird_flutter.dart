@@ -1280,6 +1280,8 @@ class ShorebirdFlutter {
           ? shorebirdEnv.installedFlutterVersion
           : null;
     }
+    final release = shorebirdEnv.pinnedFlutterRelease;
+    if (release?.revision == flutterRevision) return release?.version;
     final directory = await _gitDirectory();
     Future<String> refs({String? contains, String? pointsAt}) => git.forEachRef(
       contains: contains,
@@ -1349,36 +1351,70 @@ class ShorebirdFlutter {
   /// Git allows short hashes as long as they're unambiguous.
   static final _gitHashPattern = RegExp(r'^[0-9a-fA-F]{4,40}$');
 
-  /// Translates [versionOrHash] into a Flutter revision. If this is a semver
-  /// version, it will look up the git revision for that version. If not, it
-  /// will check if it's a valid git hash that exists in the local Flutter repo.
-  ///
-  /// Returns the full hash if valid, or null if it's neither a valid semver
-  /// version nor a valid git hash that exists locally.
-  Future<String?> resolveFlutterRevision(String versionOrHash) =>
-      _resolveFlutterRevision(versionOrHash, _gitDirectory);
+  /// Resolves the exact pinned release locally. Other versions and hashes
+  /// are looked up in Git, which also expands abbreviated hashes.
+  Future<String?> resolveFlutterRevision(String versionOrHash) async {
+    if (_managed) {
+      final revision = shorebirdEnv.flutterRevision;
+      final isSelected =
+          revision == versionOrHash ||
+          shorebirdEnv.installedFlutterVersion == versionOrHash;
+      return isSelected ? revision : null;
+    }
+    final release = shorebirdEnv.pinnedFlutterRelease;
+    if (release != null &&
+        (release.version == versionOrHash ||
+            release.revision == versionOrHash)) {
+      return release.revision;
+    }
+    return _resolveFlutterRevision(versionOrHash, _gitDirectory);
+  }
 
-  /// Like [resolveFlutterRevision], but reads only a git directory already on
-  /// disk (the pinned checkout, else the refs repository) and never clones or
-  /// fetches one, for a command that reports what is installed without
-  /// downloading. Returns null when neither is on disk.
+  /// Resolves the pinned release only if its checkout is installed. Other
+  /// versions use existing refs, without cloning or fetching a repository.
   ///
   /// `shorebird flutter precache` leaves the refs it resolved in one of them,
   /// so a version it installed resolves here.
   Future<String?> resolveInstalledFlutterRevision(String versionOrHash) async {
     if (_managed) return resolveFlutterRevision(versionOrHash);
+    final release = shorebirdEnv.pinnedFlutterRelease;
+    if (release != null &&
+        (release.version == versionOrHash ||
+            release.revision == versionOrHash)) {
+      return isInstalled(revision: release.revision) ? release.revision : null;
+    }
     final directory = _gitDirectoryOnDisk();
     if (directory == null) return null;
     return _resolveFlutterRevision(versionOrHash, () async => directory);
   }
 
-  /// Like [getVersions], but reads only a git directory already on disk, as
-  /// [resolveInstalledFlutterRevision] does. Returns null when there is none.
+  /// Lists local refs and the pinned release if its checkout is installed.
+  /// Returns null when neither is available.
   Future<List<String>?> getInstalledVersions() async {
     if (_managed) return getVersions();
+    final release = shorebirdEnv.pinnedFlutterRelease;
+    final installedVersion =
+        release != null && isInstalled(revision: release.revision)
+        ? release.version
+        : null;
     final directory = _gitDirectoryOnDisk();
-    if (directory == null) return null;
-    return _getVersions(directory);
+    if (directory == null) {
+      return installedVersion == null ? null : [installedVersion];
+    }
+    try {
+      final versions = await _getVersions(
+        directory,
+        pinnedVersion: installedVersion,
+      );
+      if (release != null && installedVersion == null) {
+        versions.remove(release.version);
+      }
+      return versions;
+    } on ProcessException {
+      // A checkout can have a working launcher but no Git metadata.
+      if (installedVersion == null) rethrow;
+      return [installedVersion];
+    }
   }
 
   /// The pinned checkout, else the refs repository, whichever is on disk
@@ -1398,13 +1434,6 @@ class ShorebirdFlutter {
     String versionOrHash,
     Future<String> Function() gitDirectory,
   ) async {
-    if (_managed) {
-      final revision = shorebirdEnv.flutterRevision;
-      final isSelected =
-          revision == versionOrHash ||
-          shorebirdEnv.installedFlutterVersion == versionOrHash;
-      return isSelected ? revision : null;
-    }
     final parsedVersion = tryParseVersion(versionOrHash);
     if (parsedVersion != null) {
       return _getRevisionForVersion(versionOrHash, gitDirectory);
@@ -1498,18 +1527,21 @@ class ShorebirdFlutter {
 
   /// Returns the git revision for the provided [version].
   /// e.g. 3.16.3 -> b9b23902966504a9778f4c07e3a3487fa84dcb2a
-  Future<String?> getRevisionForVersion(String version) =>
-      _getRevisionForVersion(version, _gitDirectory);
-
-  Future<String?> _getRevisionForVersion(
-    String version,
-    Future<String> Function() gitDirectory,
-  ) async {
+  Future<String?> getRevisionForVersion(String version) async {
     if (_managed) {
       return version == shorebirdEnv.installedFlutterVersion
           ? shorebirdEnv.flutterRevision
           : null;
     }
+    final release = shorebirdEnv.pinnedFlutterRelease;
+    if (release?.version == version) return release?.revision;
+    return _getRevisionForVersion(version, _gitDirectory);
+  }
+
+  Future<String?> _getRevisionForVersion(
+    String version,
+    Future<String> Function() gitDirectory,
+  ) async {
     try {
       final result = await git.revParse(
         revision: 'refs/remotes/origin/flutter_release/$version',
@@ -1536,23 +1568,31 @@ class ShorebirdFlutter {
           ? [shorebirdEnv.installedFlutterVersion]
           : [];
     }
-    return _getVersions(await _gitDirectory(revision: revision));
+    return _getVersions(
+      await _gitDirectory(revision: revision),
+      pinnedVersion: shorebirdEnv.pinnedFlutterRelease?.version,
+    );
   }
 
-  Future<List<String>> _getVersions(String directory) async {
+  Future<List<String>> _getVersions(
+    String directory, {
+    String? pinnedVersion,
+  }) async {
     final result = await git.forEachRef(
       format: '%(refname:short)',
       pattern: 'refs/remotes/origin/flutter_release/*',
       directory: directory,
     );
-    final versions = <Version>[];
+    final versions = <Version>{
+      if (pinnedVersion != null) Version.parse(pinnedVersion),
+    };
     for (final line in LineSplitter.split(result)) {
       final name = line.replaceFirst('origin/flutter_release/', '');
       if (!_listedVersionPattern.hasMatch(name)) continue;
       versions.add(Version.parse(name));
     }
-    versions.sort();
-    return versions.map((v) => v.toString()).toList();
+    final sorted = versions.toList()..sort();
+    return sorted.map((v) => v.toString()).toList();
   }
 
   static final _listedVersionPattern = RegExp(r'^\d+\.\d+\.\d+(-lts\.\d+)?$');

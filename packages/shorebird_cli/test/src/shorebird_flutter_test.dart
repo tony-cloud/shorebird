@@ -14,6 +14,7 @@ import 'package:shorebird_cli/src/cache_pruning.dart';
 import 'package:shorebird_cli/src/command_error.dart';
 import 'package:shorebird_cli/src/executables/executables.dart';
 import 'package:shorebird_cli/src/flutter_download_access.dart';
+import 'package:shorebird_cli/src/flutter_pin.dart';
 import 'package:shorebird_cli/src/logging/logging.dart';
 import 'package:shorebird_cli/src/platform.dart';
 import 'package:shorebird_cli/src/release_type.dart';
@@ -1234,6 +1235,211 @@ Tools • Dart 3.0.6 • DevTools 2.23.1''';
           });
         });
       });
+    });
+
+    group('source release pin', () {
+      const version = '3.50.4';
+      final revision = 'a' * 40;
+      final engine = 'b' * 40;
+      final other = 'c' * 40;
+      late File metadata;
+      late File enginePin;
+
+      setUp(() {
+        final internal = p.join(shorebirdRoot.path, 'bin', 'internal');
+        File(p.join(internal, 'flutter.version'))
+          ..createSync(recursive: true)
+          ..writeAsStringSync('$revision\n');
+        enginePin = File(p.join(internal, 'engine.version'))
+          ..writeAsStringSync('$engine\n');
+        metadata = File(p.join(internal, 'flutter.release.json'))
+          ..writeAsStringSync(
+            jsonEncode({
+              'flutter_version': version,
+              'flutter_revision': revision,
+              'engine_revision': engine,
+            }),
+          );
+        platform = TestNativePlatform(
+          operatingSystem: NativePlatform.linux,
+          script: Uri.file(p.join(shorebirdRoot.path, 'bin', 'shorebird')),
+        );
+        shorebirdEnv = const ShorebirdEnv();
+      });
+
+      test(
+        'resolves the exact version and full SHA without a checkout',
+        () async {
+          await runWithOverrides(() async {
+            expect(await shorebirdFlutter.getVersionString(), version);
+            expect(
+              await shorebirdFlutter.resolveFlutterVersion(revision),
+              Version.parse(version),
+            );
+            expect(
+              await shorebirdFlutter.getRevisionForVersion(version),
+              revision,
+            );
+            expect(
+              await shorebirdFlutter.resolveFlutterRevision(version),
+              revision,
+            );
+            expect(
+              await shorebirdFlutter.resolveFlutterRevision(revision),
+              revision,
+            );
+            expect(shorebirdFlutter.isInstalled(revision: revision), isFalse);
+            expect(await shorebirdFlutter.getInstalledVersions(), isNull);
+            expect(
+              await shorebirdFlutter.resolveInstalledFlutterRevision(version),
+              isNull,
+            );
+            expect(shorebirdEnv.flutterRefsDirectory.existsSync(), isFalse);
+          });
+          verifyZeroInteractions(git);
+          verifyZeroInteractions(process);
+        },
+      );
+
+      void installPin() {
+        File(
+          p.join(shorebirdEnv.flutterDirectory.path, 'bin', 'flutter'),
+        ).createSync(recursive: true);
+      }
+
+      test('resolves an installed pin even without Git metadata', () async {
+        when(
+          () => git.forEachRef(
+            directory: any(named: 'directory'),
+            format: any(named: 'format'),
+            pattern: any(named: 'pattern'),
+          ),
+        ).thenThrow(const ProcessException('git', ['for-each-ref']));
+        await runWithOverrides(() async {
+          installPin();
+          expect(await shorebirdFlutter.getInstalledVersions(), [version]);
+          for (final input in [version, revision]) {
+            expect(
+              await shorebirdFlutter.resolveInstalledFlutterRevision(input),
+              revision,
+            );
+          }
+          expect(shorebirdEnv.flutterRefsDirectory.existsSync(), isFalse);
+        });
+        verifyNever(() => git.fetch(directory: any(named: 'directory')));
+        verifyNever(
+          () => git.revParse(
+            revision: any(named: 'revision'),
+            directory: any(named: 'directory'),
+          ),
+        );
+      });
+
+      test('finds the installed source pin under a project override', () async {
+        runWithOverrides(installPin);
+        shorebirdEnv = shorebirdEnv.copyWith(flutterRevisionOverride: other);
+        await runWithOverrides(() async {
+          expect(await shorebirdFlutter.getInstalledVersions(), [version]);
+          expect(
+            await shorebirdFlutter.resolveInstalledFlutterRevision(version),
+            revision,
+          );
+        });
+        verifyZeroInteractions(git);
+      });
+
+      test('uses Git for overrides, short hashes and other releases', () async {
+        shorebirdEnv = shorebirdEnv.copyWith(flutterRevisionOverride: other);
+        await runWithOverrides(() async {
+          shorebirdEnv.flutterRefsDirectory.createSync(recursive: true);
+          expect(await shorebirdFlutter.getVersionString(), '3.10.6');
+          expect(
+            await shorebirdFlutter.getVersionForRevision(
+              flutterRevision: revision,
+            ),
+            version,
+          );
+          for (final input in [
+            revision.substring(0, 8),
+            other,
+            '3.50.4-sb.1',
+            '3.50.4-lts.1',
+            '3.50.5',
+          ]) {
+            expect(
+              await shorebirdFlutter.resolveFlutterRevision(input),
+              flutterRevision,
+            );
+          }
+        });
+      });
+
+      for (final invalid in ['missing', 'malformed', 'stale']) {
+        test('falls back to Git for $invalid mapping', () async {
+          switch (invalid) {
+            case 'missing':
+              metadata.deleteSync();
+            case 'malformed':
+              metadata.writeAsStringSync('{');
+            case 'stale':
+              enginePin.writeAsStringSync(other);
+          }
+          await runWithOverrides(() async {
+            shorebirdEnv.flutterRefsDirectory.createSync(recursive: true);
+            expect(await shorebirdFlutter.getVersionString(), '3.10.6');
+            expect(
+              await shorebirdFlutter.getRevisionForVersion(version),
+              flutterRevision,
+            );
+          });
+        });
+      }
+
+      for (final inGit in [false, true]) {
+        test('lists the pin once in version order (in Git: $inGit)', () async {
+          when(
+            () => git.forEachRef(
+              directory: any(named: 'directory'),
+              format: any(named: 'format'),
+              pattern: any(named: 'pattern'),
+            ),
+          ).thenAnswer(
+            (_) async => [
+              'origin/flutter_release/3.51.0',
+              'origin/flutter_release/3.50.5-sb.1',
+              'origin/flutter_release/3.50.5-lts.1',
+              if (inGit) 'origin/flutter_release/$version',
+              'origin/flutter_release/3.50.3',
+            ].join('\n'),
+          );
+          await runWithOverrides(() async {
+            shorebirdEnv.flutterRefsDirectory.createSync(recursive: true);
+            final versions = await shorebirdFlutter.getVersions();
+            expect(versions, ['3.50.3', version, '3.50.5-lts.1', '3.51.0']);
+            expect(const FlutterPin.flag('3.50').newestIn(versions), version);
+            expect(
+              const FlutterPin.flag('3.50-lts').newestIn(versions),
+              '3.50.5-lts.1',
+            );
+            final installed = await shorebirdFlutter.getInstalledVersions();
+            expect(installed, ['3.50.3', '3.50.5-lts.1', '3.51.0']);
+            expect(
+              await shorebirdFlutter.resolveInstalledFlutterRevision(version),
+              isNull,
+            );
+            expect(
+              await shorebirdFlutter.resolveInstalledFlutterRevision(revision),
+              isNull,
+            );
+            installPin();
+            expect(await shorebirdFlutter.getInstalledVersions(), versions);
+            expect(
+              await shorebirdFlutter.resolveInstalledFlutterRevision(version),
+              revision,
+            );
+          });
+        });
+      }
     });
 
     group('resolveInstalledFlutterRevision', () {

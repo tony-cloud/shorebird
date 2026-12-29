@@ -6,6 +6,7 @@ import 'package:checked_yaml/checked_yaml.dart';
 import 'package:cli_util/cli_util.dart';
 import 'package:crypto/crypto.dart';
 import 'package:path/path.dart' as p;
+import 'package:pub_semver/pub_semver.dart';
 import 'package:pubspec_parse/pubspec_parse.dart';
 import 'package:scoped_deps/scoped_deps.dart';
 import 'package:shorebird_cli/src/cache.dart';
@@ -270,8 +271,7 @@ class ShorebirdEnv {
 
   void _assertPinnedFlutterRevision(String revision) {
     final installed = _installedFlutterRevision;
-    if (revision != installed ||
-        !RegExp(r'^[a-f0-9]{40}$').hasMatch(installed)) {
+    if (revision != installed || !_revisionPattern.hasMatch(installed)) {
       throw ToolchainSecurityException(
         'Flutter revision $revision disagrees with the installed pin '
         '$installed. Select an authenticated installation for that revision.',
@@ -289,6 +289,43 @@ class ShorebirdEnv {
       throw CacheCorruptedException('Could not read ${file.path}.');
     }
   }
+
+  /// The source distribution's release, bound to both pins shipped with it.
+  /// A project override or a cached checkout may name a different SDK.
+  ({String version, String revision})? get pinnedFlutterRelease {
+    final root = shorebirdRoot;
+    if (ToolchainSecurity.load(root).profile.isHardened) return null;
+    String readInternal(String name) =>
+        File(p.join(root.path, 'bin', 'internal', name)).readAsStringSync();
+
+    try {
+      final release = decodeJsonWithoutDuplicateKeys(
+        readInternal('flutter.release.json'),
+      );
+      if (release is! Map<String, Object?> || release.length != 3) return null;
+      final version = release['flutter_version'];
+      final revision = release['flutter_revision'];
+      final engine = release['engine_revision'];
+      if (version is! String || revision is! String || engine is! String) {
+        return null;
+      }
+      final parsed = Version.parse(version);
+      if (version != '${parsed.major}.${parsed.minor}.${parsed.patch}' ||
+          !_revisionPattern.hasMatch(revision) ||
+          !_revisionPattern.hasMatch(engine) ||
+          revision != readInternal('flutter.version').trim() ||
+          engine != readInternal('engine.version').trim()) {
+        return null;
+      }
+      return (version: version, revision: revision);
+    } on FileSystemException {
+      return null;
+    } on FormatException {
+      return null;
+    }
+  }
+
+  static final _revisionPattern = RegExp(r'^[a-f0-9]{40}$');
 
   /// The catalog digest supplied by the installed hardened distribution.
   String? get artifactCatalogSha256 => _artifactPins()?.digest;

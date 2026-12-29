@@ -232,6 +232,22 @@ void main() {
         expect(error['hint'], contains('shorebird flutter versions list'));
       });
 
+      test(
+        'does not use an uninstalled source release without --install',
+        () async {
+          when(() => shorebirdEnv.pinnedFlutterRelease).thenReturn(
+            (version: '3.38.5', revision: pinnedRevision),
+          );
+          when(
+            () => shorebirdFlutter.resolveInstalledFlutterRevision('3.38.5'),
+          ).thenAnswer((_) async => null);
+          final result = await runCommand();
+          expect(result.exitCode, ExitCode.unavailable.code);
+          expect(result.stdout, isEmpty);
+          verifyNever(() => shorebirdFlutter.fetchRemoteRefs());
+        },
+      );
+
       test('fails when resolving throws', () async {
         when(
           () => shorebirdFlutter.resolveInstalledFlutterRevision(any()),
@@ -404,6 +420,61 @@ flutter_version: $value
         when(
           () => shorebirdFlutter.resolveFlutterRevision(any()),
         ).thenAnswer((_) async => requestedRevision);
+      });
+
+      group('with a source release pin', () {
+        setUp(() {
+          when(() => shorebirdEnv.pinnedFlutterRelease).thenReturn(
+            (version: '3.50.4', revision: pinnedRevision),
+          );
+        });
+
+        for (final value in ['3.50.4', pinnedRevision]) {
+          test('installs $value without looking up refs', () async {
+            when(() => argResults['flutter-version']).thenReturn(value);
+            final result = await runCommand();
+            expect(result.stdout, [pinnedPath]);
+            verify(
+              () => shorebirdFlutter.installRevision(revision: pinnedRevision),
+            ).called(1);
+            verifyNever(() => shorebirdFlutter.getInstalledVersions());
+            verifyNever(
+              () => shorebirdFlutter.resolveInstalledFlutterRevision(any()),
+            );
+            verifyNever(() => shorebirdFlutter.fetchRemoteRefs());
+          });
+        }
+
+        for (final local in [null, '3.50.3', '3.50.10']) {
+          test(
+            'chooses the newest 3.50 release with local ref $local',
+            () async {
+              when(() => argResults['flutter-version']).thenReturn('3.50');
+              when(() => shorebirdFlutter.getInstalledVersions()).thenAnswer(
+                (_) async => local == null ? null : [local],
+              );
+              final result = await runCommand();
+              expect(result.stdout, [
+                if (local == '3.50.10') requestedPath else pinnedPath,
+              ]);
+              verifyNever(() => shorebirdFlutter.fetchRemoteRefs());
+            },
+          );
+        }
+
+        test('keeps the mapped stock release out of LTS selection', () async {
+          when(() => argResults['flutter-version']).thenReturn('3.50-lts');
+          when(() => shorebirdFlutter.getInstalledVersions()).thenAnswer(
+            (_) async => ['3.50.3-lts.1'],
+          );
+          expect((await runCommand()).stdout, [requestedPath]);
+          verify(
+            () => shorebirdFlutter.resolveInstalledFlutterRevision(
+              '3.50.3-lts.1',
+            ),
+          ).called(1);
+          verifyNever(() => shorebirdFlutter.fetchRemoteRefs());
+        });
       });
 
       test("installs and prints the CLI's own Flutter", () async {

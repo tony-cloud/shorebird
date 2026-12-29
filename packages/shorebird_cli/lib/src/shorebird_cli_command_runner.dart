@@ -372,8 +372,13 @@ class ShorebirdCliCommandRunner extends CompletionCommandRunner<int> {
     // A declined prompt already said what was not done, so it gets no
     // "re-run with --verbose" footer.
     var declined = false;
+    String? localVersion;
     if (topLevelResults['version'] == true) {
-      final flutterVersion = await tryGetFlutterVersion();
+      final release = shorebirdEnv.pinnedFlutterRelease;
+      if (release != null && release.revision == shorebirdEnv.flutterRevision) {
+        localVersion = release.version;
+      }
+      final flutterVersion = localVersion ?? await tryGetFlutterVersion();
       if (isJsonMode) {
         JsonResult.success(
           data: versionJson(flutterVersion: flutterVersion),
@@ -574,7 +579,9 @@ ${currentRunLogFile.absolute.path}
       _pruneUnusedCaches();
     }
 
-    if (!isJsonMode &&
+    // A source pin can answer --version offline, even on the stable branch.
+    if (localVersion == null &&
+        !isJsonMode &&
         topLevelResults.command?.name != UpgradeCommand.commandName) {
       if (reservesStdout) {
         await runWithStdoutOnStderr(_checkForUpdates);

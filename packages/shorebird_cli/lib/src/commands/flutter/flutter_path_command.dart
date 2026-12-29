@@ -11,8 +11,8 @@ import 'package:shorebird_cli/src/flutter_pin_cache.dart';
 import 'package:shorebird_cli/src/flutter_version_constraints.dart';
 import 'package:shorebird_cli/src/json_output.dart';
 import 'package:shorebird_cli/src/logging/logging.dart';
-import 'package:shorebird_cli/src/shorebird_command.dart';
 import 'package:shorebird_cli/src/security_profile.dart';
+import 'package:shorebird_cli/src/shorebird_command.dart';
 import 'package:shorebird_cli/src/shorebird_env.dart';
 import 'package:shorebird_cli/src/shorebird_flutter.dart';
 
@@ -364,7 +364,13 @@ shorebird.yaml, then the version this Shorebird uses when building with
     FlutterPin pin, {
     required bool install,
   }) async {
-    final onDisk = await _resolveWith(pin, fetched: false);
+    final onDisk = await _resolveWith(
+      pin,
+      fetched: false,
+      availableRelease: install && !toolchainSecurity.profile.isHardened
+          ? shorebirdEnv.pinnedFlutterRelease
+          : null,
+    );
     if (onDisk != null || !install) return onDisk;
     await shorebirdFlutter.fetchRemoteRefs();
     return _resolveWith(pin, fetched: true);
@@ -373,13 +379,27 @@ shorebird.yaml, then the version this Shorebird uses when building with
   Future<({String version, String revision})?> _resolveWith(
     FlutterPin pin, {
     required bool fetched,
+    ({String version, String revision})? availableRelease,
   }) async {
     var version = pin.value;
+    if (availableRelease != null &&
+        (version == availableRelease.version ||
+            version == availableRelease.revision)) {
+      return availableRelease;
+    }
     if (pin.isPrefix) {
       final versions = fetched
           ? await shorebirdFlutter.getVersions()
           : await shorebirdFlutter.getInstalledVersions();
       final newest = pin.newestIn(versions ?? const []);
+      // The source pin can be installed even before Git knows its release.
+      if (availableRelease != null &&
+          pin.newestIn([availableRelease.version]) != null &&
+          (newest == null ||
+              Version.parse(availableRelease.version) >=
+                  Version.parse(newest))) {
+        return availableRelease;
+      }
       if (newest == null) return null;
       version = newest;
     }
