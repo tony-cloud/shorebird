@@ -907,13 +907,34 @@ void main() {
   }, timeout: const Timeout.factor(3));
 }
 
-Future<ProcessResult> _runTool(List<String> args) async {
+Future<ProcessResult> _invokeTool(List<String> args) {
   final packageDir = _packageDir();
-  final result = await Process.run(
-    Platform.resolvedExecutable,
-    ['bin/open_aot_patch_tools.dart', ...args],
-    workingDirectory: packageDir.path,
-  );
+  const variable = 'SHOREBIRD_TEST_AOT_TOOLS_EXECUTABLE';
+  final executable = Platform.environment[variable];
+  if (executable == null) {
+    return Process.run(
+      Platform.resolvedExecutable,
+      ['bin/open_aot_patch_tools.dart', ...args],
+      workingDirectory: packageDir.path,
+    );
+  }
+
+  final file = File(executable);
+  if (!file.isAbsolute) {
+    fail('$variable must be an absolute path. Got "$executable".');
+  }
+  final stat = file.statSync();
+  final canExecute = Platform.isWindows
+      ? executable.toLowerCase().endsWith('.exe')
+      : (stat.mode & 0x49) != 0;
+  if (stat.type != FileSystemEntityType.file || !canExecute) {
+    fail('$variable must point to an executable file. Got "$executable".');
+  }
+  return Process.run(executable, args, workingDirectory: packageDir.path);
+}
+
+Future<ProcessResult> _runTool(List<String> args) async {
+  final result = await _invokeTool(args);
   if (result.exitCode != 0) {
     final output = [
       result.exitCode,
@@ -928,12 +949,7 @@ Future<ProcessResult> _runTool(List<String> args) async {
 }
 
 Future<ProcessResult> _runToolExpectFailure(List<String> args) async {
-  final packageDir = _packageDir();
-  final result = await Process.run(
-    Platform.resolvedExecutable,
-    ['bin/open_aot_patch_tools.dart', ...args],
-    workingDirectory: packageDir.path,
-  );
+  final result = await _invokeTool(args);
   if (result.exitCode == 0) {
     fail('open_aot_patch_tools ${args.join(' ')} unexpectedly succeeded');
   }
