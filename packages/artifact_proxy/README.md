@@ -90,7 +90,8 @@ files listed by this manifest. Copy the contents of that subtree to
 artifacts.
 
 Host `font-subset.zip` archives must also come from the custom engine mirror.
-They contain `const_finder.dart.snapshot`, which reads the app's kernel and must
-match the custom Dart SDK. The proxy rejects missing overrides for these tools
-instead of redirecting to an incompatible upstream snapshot. Static font assets
-can continue to use the upstream Flutter origin.
+Flutter 3.50.4 uses `recorded_uses` during compilation to identify icons and
+still needs the matching `font-subset` binary to trim fonts. Older archives may
+also include `const_finder.dart.snapshot`, which must match the Dart SDK.
+The proxy rejects missing archive overrides. Static font assets can still
+come from the upstream Flutter origin.

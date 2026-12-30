@@ -184,7 +184,7 @@ Uri _joinUri(Uri base, String path) {
 }
 
 /// Runtime binaries and kernel tools must match the custom VM revision.
-/// font-subset.zip includes const_finder.dart.snapshot, which reads kernels.
+/// Icon tree shaking requires the matching host `font-subset` binary.
 /// Static font assets and debug-only artifacts may still use upstream files.
 bool _requiresCustomSdkArtifact(String path) {
   return RegExp(r'/dart-sdk-[^/]+\.zip$').hasMatch(path) ||
